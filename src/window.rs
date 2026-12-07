@@ -54,26 +54,46 @@ const PGWATCH_CSS: &str = r#"
     background-color: color-mix(in srgb, @error_bg_color 20%, transparent);
     color: @error_color;
 }
+textview.pg-editor-view,
+textview.pg-editor-view text {
+    font-family: "JetBrains Mono", "Adwaita Mono", "Cantarell", monospace;
+    font-size: 14px;
+    line-height: 1.5;
+    background-color: alpha(currentColor, 0.02);
+}
+.pg-result-toolbar {
+    padding: 6px 14px;
+    background-color: alpha(currentColor, 0.035);
+    border-bottom: 1px solid alpha(currentColor, 0.12);
+}
 .pg-grid-header {
-    padding: 8px 12px;
+    padding: 9px 14px;
     font-weight: 700;
-    font-family: monospace;
+    font-family: "JetBrains Mono", monospace;
     background-color: alpha(currentColor, 0.06);
     border-bottom: 1px solid alpha(currentColor, 0.14);
     border-right: 1px solid alpha(currentColor, 0.08);
 }
 .pg-grid-cell {
-    padding: 6px 12px;
-    font-family: monospace;
+    padding: 7px 14px;
+    font-family: "JetBrains Mono", monospace;
     border-bottom: 1px solid alpha(currentColor, 0.07);
     border-right: 1px solid alpha(currentColor, 0.06);
 }
 .pg-grid-cell-alt {
     background-color: alpha(currentColor, 0.025);
 }
+.pg-grid-rownum {
+    color: alpha(currentColor, 0.45);
+    min-width: 36px;
+}
 .pg-null-badge {
     opacity: 0.55;
     font-style: italic;
+}
+.pg-bool-badge {
+    color: @accent_color;
+    font-weight: 600;
 }
 "#;
 
@@ -107,8 +127,165 @@ fn format_bytes(bytes: i64) -> String {
     }
 }
 
+fn format_cell_display(cell: &Option<String>) -> (String, &'static str, bool) {
+    match cell {
+        None => ("NULL".to_string(), "pg-null-badge", true),
+        Some(s) if s.is_empty() => ("\"\" (empty)".to_string(), "pg-null-badge", true),
+        Some(s) if s == "true" || s == "false" => (s.clone(), "pg-bool-badge", false),
+        Some(s) => (s.clone(), "", false),
+    }
+}
+
+fn is_numeric_like(cell: &Option<String>) -> bool {
+    let Some(s) = cell else {
+        return false;
+    };
+    let t = s.trim();
+    !t.is_empty() && t.parse::<f64>().is_ok()
+}
+
+fn grid_to_tsv(grid_data: &TextResultSet) -> String {
+    let mut out = String::new();
+    if !grid_data.columns.is_empty() {
+        out.push_str(&grid_data.columns.join("\t"));
+        out.push('\n');
+    }
+    for row in &grid_data.rows {
+        let cells: Vec<String> = row
+            .iter()
+            .map(|c| match c {
+                None => "NULL".to_string(),
+                Some(v) => v.replace(['\t', '\r', '\n'], " "),
+            })
+            .collect();
+        out.push_str(&cells.join("\t"));
+        out.push('\n');
+    }
+    out
+}
+
+fn build_result_panel(
+    window: &PgwatchWindow,
+    grid_data: &TextResultSet,
+    max_render_rows: usize,
+) -> gtk::Box {
+    let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    container.set_hexpand(true);
+    container.set_vexpand(true);
+
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    bar.add_css_class("pg-result-toolbar");
+    bar.set_margin_top(6);
+    bar.set_margin_bottom(6);
+    bar.set_margin_start(10);
+    bar.set_margin_end(10);
+
+    let shown = grid_data.rows.len().min(max_render_rows);
+    let summary_text = if grid_data.rows.len() > max_render_rows {
+        format!(
+            "Showing {shown} of {} rows • {} columns",
+            grid_data.rows.len(),
+            grid_data.columns.len()
+        )
+    } else {
+        format!(
+            "{} rows • {} columns",
+            grid_data.rows.len(),
+            grid_data.columns.len()
+        )
+    };
+    let summary = gtk::Label::new(Some(&summary_text));
+    summary.set_hexpand(true);
+    summary.set_xalign(0.0);
+    summary.add_css_class("dim-label");
+
+    let copy_btn = gtk::Button::with_label("Copy TSV");
+    copy_btn.add_css_class("flat");
+    let tsv = grid_to_tsv(grid_data);
+    let win_weak = window.downgrade();
+    copy_btn.connect_clicked(move |btn| {
+        if let Some(display) = gdk::Display::default() {
+            display.clipboard().set_text(&tsv);
+        }
+        if let Some(win) = win_weak.upgrade() {
+            win.imp()
+                .toast_overlay
+                .add_toast(adw::Toast::new("Copied result set as TSV"));
+        }
+        btn.set_label("Copied");
+    });
+
+    bar.append(&summary);
+    bar.append(&copy_btn);
+    container.append(&bar);
+
+    if grid_data.columns.is_empty() && grid_data.rows.is_empty() {
+        let empty = gtk::Label::new(Some("Statement executed with no returned rows."));
+        empty.set_vexpand(true);
+        empty.set_hexpand(true);
+        empty.add_css_class("dim-label");
+        container.append(&empty);
+        return container;
+    }
+
+    let table = gtk::Grid::new();
+    table.set_hexpand(true);
+    table.set_row_homogeneous(false);
+    table.set_column_homogeneous(false);
+
+    let idx_hdr = gtk::Label::new(Some("#"));
+    idx_hdr.set_xalign(1.0);
+    idx_hdr.add_css_class("pg-grid-header");
+    idx_hdr.add_css_class("pg-grid-rownum");
+    table.attach(&idx_hdr, 0, 0, 1, 1);
+
+    for (col_idx, col_name) in grid_data.columns.iter().enumerate() {
+        let lbl = gtk::Label::new(Some(col_name));
+        lbl.set_xalign(0.0);
+        lbl.set_selectable(true);
+        lbl.add_css_class("pg-grid-header");
+        table.attach(&lbl, (col_idx + 1) as i32, 0, 1, 1);
+    }
+
+    for (row_idx, row) in grid_data.rows.iter().take(max_render_rows).enumerate() {
+        let is_alt = row_idx % 2 == 1;
+        let r_num = (row_idx + 1) as i32;
+
+        let num_lbl = gtk::Label::new(Some(&(row_idx + 1).to_string()));
+        num_lbl.set_xalign(1.0);
+        num_lbl.add_css_class("pg-grid-cell");
+        num_lbl.add_css_class("pg-grid-rownum");
+        if is_alt {
+            num_lbl.add_css_class("pg-grid-cell-alt");
+        }
+        table.attach(&num_lbl, 0, r_num, 1, 1);
+
+        for (col_idx, cell) in row.iter().enumerate() {
+            let (text, badge_class, is_null) = format_cell_display(cell);
+            let lbl = gtk::Label::new(Some(&text));
+            let numeric = !is_null && is_numeric_like(cell);
+            lbl.set_xalign(if numeric { 1.0 } else { 0.0 });
+            lbl.set_selectable(true);
+            lbl.set_max_width_chars(64);
+            lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            lbl.add_css_class("pg-grid-cell");
+            if is_alt {
+                lbl.add_css_class("pg-grid-cell-alt");
+            }
+            if !badge_class.is_empty() {
+                lbl.add_css_class(badge_class);
+            }
+            table.attach(&lbl, (col_idx + 1) as i32, r_num, 1, 1);
+        }
+    }
+
+    container.append(&table);
+    container
+}
+
 fn build_result_table(grid_data: &TextResultSet, max_render_rows: usize) -> gtk::Grid {
     let table = gtk::Grid::new();
+    table.set_hexpand(true);
     table.set_row_homogeneous(false);
     table.set_column_homogeneous(false);
 
@@ -123,13 +300,10 @@ fn build_result_table(grid_data: &TextResultSet, max_render_rows: usize) -> gtk:
     for (row_idx, row) in grid_data.rows.iter().take(max_render_rows).enumerate() {
         let is_alt = row_idx % 2 == 1;
         for (col_idx, cell) in row.iter().enumerate() {
-            let (text, is_null) = match cell {
-                Some(s) if s.is_empty() => ("\"\" (empty)".to_string(), true),
-                Some(s) => (s.clone(), false),
-                None => ("NULL".to_string(), true),
-            };
+            let (text, badge_class, is_null) = format_cell_display(cell);
             let lbl = gtk::Label::new(Some(&text));
-            lbl.set_xalign(0.0);
+            let numeric = !is_null && is_numeric_like(cell);
+            lbl.set_xalign(if numeric { 1.0 } else { 0.0 });
             lbl.set_selectable(true);
             lbl.set_max_width_chars(64);
             lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -137,8 +311,8 @@ fn build_result_table(grid_data: &TextResultSet, max_render_rows: usize) -> gtk:
             if is_alt {
                 lbl.add_css_class("pg-grid-cell-alt");
             }
-            if is_null {
-                lbl.add_css_class("pg-null-badge");
+            if !badge_class.is_empty() {
+                lbl.add_css_class(badge_class);
             }
             table.attach(&lbl, col_idx as i32, (row_idx + 1) as i32, 1, 1);
         }
@@ -149,6 +323,7 @@ fn build_result_table(grid_data: &TextResultSet, max_render_rows: usize) -> gtk:
 
 fn build_plan_table(lines: &[String]) -> gtk::Grid {
     let table = gtk::Grid::new();
+    table.set_hexpand(true);
     let header = gtk::Label::new(Some("QUERY PLAN — EXPLAIN (ANALYZE, BUFFERS)"));
     header.set_xalign(0.0);
     header.set_hexpand(true);
@@ -319,6 +494,7 @@ mod imp {
             install_css();
             let obj = self.obj();
 
+            self.sql_text_view.add_css_class("pg-editor-view");
             self.query_status_pill.add_css_class("pg-pill");
             self.query_status_pill.add_css_class("pg-pill-accent");
             obj.render_connection_status();
@@ -600,8 +776,8 @@ impl PgwatchWindow {
 
                 match handle.await {
                     Ok(Ok(grid)) => {
-                        let table = build_result_table(&grid, 500);
-                        obj.imp().query_result_scroller.set_child(Some(&table));
+                        let panel = build_result_panel(&obj, &grid, 500);
+                        obj.imp().query_result_scroller.set_child(Some(&panel));
                         let cap = if grid.truncated {
                             format!(" (capped at {GRID_MAX_ROWS})")
                         } else {
@@ -762,73 +938,112 @@ impl PgwatchWindow {
             PgConnectionConfig::new("Local Postgres", "127.0.0.1", 5432, "postgres", "postgres")
         });
 
-        let dialog = adw::AlertDialog::new(
-            Some("Connect to PostgreSQL"),
-            Some("Enter connection parameters for this session."),
-        );
-        dialog.add_response("cancel", "Cancel");
-        dialog.add_response("connect", "Connect");
-        dialog.set_response_appearance("connect", adw::ResponseAppearance::Suggested);
-        dialog.set_default_response(Some("connect"));
-        dialog.set_close_response("cancel");
+        let dialog = adw::Dialog::builder()
+            .title("Connect to PostgreSQL")
+            .content_width(600)
+            .content_height(620)
+            .build();
 
-        let box_layout = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        let name_entry = gtk::Entry::builder()
-            .placeholder_text("Connection Name")
+        let toolbar = adw::ToolbarView::new();
+        let header = adw::HeaderBar::builder()
+            .show_end_title_buttons(false)
+            .build();
+
+        let cancel_btn = gtk::Button::with_label("Cancel");
+        let connect_btn = gtk::Button::builder().label("Connect").build();
+        connect_btn.add_css_class("suggested-action");
+
+        header.pack_start(&cancel_btn);
+        header.pack_end(&connect_btn);
+        toolbar.add_top_bar(&header);
+
+        let page = adw::PreferencesPage::new();
+
+        let target_group = adw::PreferencesGroup::builder()
+            .title("Server Target")
+            .description("Enter connection parameters for this session.")
+            .build();
+
+        let name_row = adw::EntryRow::builder()
+            .title("Connection Name")
             .text(&default_cfg.name)
             .build();
-        let host_entry = gtk::Entry::builder()
-            .placeholder_text("Host (e.g. 127.0.0.1)")
+        let host_row = adw::EntryRow::builder()
+            .title("Host")
             .text(&default_cfg.host)
             .build();
-        let port_entry = gtk::Entry::builder()
-            .placeholder_text("Port (e.g. 5432)")
+        let port_row = adw::EntryRow::builder()
+            .title("Port")
             .text(&default_cfg.port.to_string())
+            .input_purpose(gtk::InputPurpose::Digits)
             .build();
-        let db_entry = gtk::Entry::builder()
-            .placeholder_text("Database Name")
+        let db_row = adw::EntryRow::builder()
+            .title("Database")
             .text(&default_cfg.dbname)
             .build();
-        let user_entry = gtk::Entry::builder()
-            .placeholder_text("Username")
+
+        target_group.add(&name_row);
+        target_group.add(&host_row);
+        target_group.add(&port_row);
+        target_group.add(&db_row);
+        page.add(&target_group);
+
+        let auth_group = adw::PreferencesGroup::builder()
+            .title("Authentication & Session")
+            .build();
+
+        let user_row = adw::EntryRow::builder()
+            .title("Username")
             .text(&default_cfg.user)
             .build();
-        let pass_entry = gtk::PasswordEntry::builder()
-            .placeholder_text("Password (optional)")
-            .show_peek_icon(true)
+        let pass_row = adw::PasswordEntryRow::builder()
+            .title("Password")
             .build();
         if let Some(ref pw) = *self.imp().active_password.borrow() {
-            pass_entry.set_text(pw);
-        }
-        let ro_check = gtk::CheckButton::with_label("Session Read-Only Mode");
-        ro_check.set_active(default_cfg.read_only);
-
-        for w in [
-            name_entry.upcast_ref::<gtk::Widget>(),
-            host_entry.upcast_ref(),
-            port_entry.upcast_ref(),
-            db_entry.upcast_ref(),
-            user_entry.upcast_ref(),
-            pass_entry.upcast_ref(),
-            ro_check.upcast_ref(),
-        ] {
-            box_layout.append(w);
+            pass_row.set_text(pw);
         }
 
-        dialog.set_extra_child(Some(&box_layout));
+        let ro_row = adw::SwitchRow::builder()
+            .title("Session Read-Only Mode")
+            .subtitle("Sets default_transaction_read_only = on for this session")
+            .active(default_cfg.read_only)
+            .build();
+
+        auth_group.add(&user_row);
+        auth_group.add(&pass_row);
+        auth_group.add(&ro_row);
+        page.add(&auth_group);
+
+        toolbar.set_content(Some(&page));
+        dialog.set_child(Some(&toolbar));
+
+        let dlg_cancel = dialog.clone();
+        cancel_btn.connect_clicked(move |_| {
+            dlg_cancel.close();
+        });
 
         let obj = self.clone();
-        dialog.connect_response(None, move |_, response| {
-            if response != "connect" {
+        let dlg_connect = dialog.clone();
+        connect_btn.connect_clicked(move |_| {
+            let port_str = port_row.text();
+            let Ok(port) = port_str.trim().parse::<u16>() else {
+                obj.imp()
+                    .toast_overlay
+                    .add_toast(adw::Toast::new("Port must be a number between 1 and 65535"));
+                return;
+            };
+            if port == 0 {
+                obj.imp()
+                    .toast_overlay
+                    .add_toast(adw::Toast::new("Port must be greater than 0"));
                 return;
             }
 
-            let port: u16 = port_entry.text().trim().parse().unwrap_or(5432);
-            let name_txt = name_entry.text().trim().to_string();
-            let host_txt = host_entry.text().trim().to_string();
-            let db_txt = db_entry.text().trim().to_string();
-            let user_txt = user_entry.text().trim().to_string();
-            let pw_txt = pass_entry.text().to_string();
+            let name_txt = name_row.text().trim().to_string();
+            let host_txt = host_row.text().trim().to_string();
+            let db_txt = db_row.text().trim().to_string();
+            let user_txt = user_row.text().trim().to_string();
+            let pw_txt = pass_row.text().to_string();
 
             let mut cfg = PgConnectionConfig::new(
                 if name_txt.is_empty() {
@@ -853,7 +1068,7 @@ impl PgwatchWindow {
                     &user_txt
                 },
             );
-            cfg.read_only = ro_check.is_active();
+            cfg.read_only = ro_row.is_active();
 
             let pw_opt = if pw_txt.is_empty() {
                 None
@@ -863,6 +1078,7 @@ impl PgwatchWindow {
             *obj.imp().active_config.borrow_mut() = Some(cfg);
             *obj.imp().active_password.borrow_mut() = pw_opt;
 
+            dlg_connect.close();
             obj.render_connection_status();
             obj.refresh_schemas_async();
         });

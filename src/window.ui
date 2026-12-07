@@ -146,16 +146,16 @@
                                     <property name="child">
                                       <object class="GtkBox">
                                         <property name="orientation">vertical</property>
-                                        <property name="spacing">10</property>
+                                        <property name="spacing">12</property>
                                         <property name="margin-top">12</property>
-                                        <property name="margin-bottom">12</property>
-                                        <property name="margin-start">14</property>
-                                        <property name="margin-end">14</property>
+                                        <property name="margin-bottom">14</property>
+                                        <property name="margin-start">16</property>
+                                        <property name="margin-end">16</property>
 
                                         <child>
                                           <object class="GtkBox">
                                             <property name="orientation">horizontal</property>
-                                            <property name="spacing">8</property>
+                                            <property name="spacing">10</property>
                                             <child>
                                               <object class="GtkButton" id="run_sql_button">
                                                 <property name="label" translatable="yes">Run Query</property>
@@ -166,23 +166,31 @@
                                               </object>
                                             </child>
                                             <child>
-                                              <object class="GtkButton" id="explain_sql_button">
-                                                <property name="label" translatable="yes">EXPLAIN (ANALYZE, BUFFERS)</property>
-                                              </object>
-                                            </child>
-                                            <child>
-                                              <object class="GtkButton" id="sample_sql_button">
-                                                <property name="label" translatable="yes">Sample SQL</property>
-                                              </object>
-                                            </child>
-                                            <child>
-                                              <object class="GtkButton" id="clear_sql_button">
-                                                <property name="label" translatable="yes">Clear</property>
+                                              <object class="GtkBox">
+                                                <property name="orientation">horizontal</property>
+                                                <style>
+                                                  <class name="linked"/>
+                                                </style>
+                                                <child>
+                                                  <object class="GtkButton" id="explain_sql_button">
+                                                    <property name="label" translatable="yes">EXPLAIN (ANALYZE, BUFFERS)</property>
+                                                  </object>
+                                                </child>
+                                                <child>
+                                                  <object class="GtkButton" id="sample_sql_button">
+                                                    <property name="label" translatable="yes">Sample SQL</property>
+                                                  </object>
+                                                </child>
+                                                <child>
+                                                  <object class="GtkButton" id="clear_sql_button">
+                                                    <property name="label" translatable="yes">Clear</property>
+                                                  </object>
+                                                </child>
                                               </object>
                                             </child>
                                             <child>
                                               <object class="GtkLabel" id="query_status_pill">
-                                                <property name="label" translatable="yes">Ready</property>
+                                                <property name="label" translatable="yes">Ready • Ctrl+Enter</property>
                                                 <property name="hexpand">True</property>
                                                 <property name="halign">end</property>
                                                 <property name="valign">center</property>
@@ -192,33 +200,49 @@
                                         </child>
 
                                         <child>
-                                          <object class="GtkFrame">
-                                            <child>
-                                              <object class="GtkScrolledWindow">
-                                                <property name="height-request">170</property>
+                                          <object class="GtkPaned" id="sql_output_paned">
+                                            <property name="orientation">vertical</property>
+                                            <property name="vexpand">True</property>
+                                            <property name="position">230</property>
+                                            <property name="wide-handle">True</property>
+                                            <property name="shrink-start-child">False</property>
+                                            <property name="shrink-end-child">False</property>
+
+                                            <property name="start-child">
+                                              <object class="GtkFrame">
+                                                <property name="vexpand">True</property>
+                                                <property name="margin-bottom">4</property>
                                                 <child>
-                                                  <object class="GtkTextView" id="sql_text_view">
-                                                    <property name="monospace">True</property>
-                                                    <property name="top-margin">10</property>
-                                                    <property name="bottom-margin">10</property>
-                                                    <property name="left-margin">12</property>
-                                                    <property name="right-margin">12</property>
+                                                  <object class="GtkScrolledWindow">
+                                                    <property name="vexpand">True</property>
+                                                    <property name="hexpand">True</property>
+                                                    <child>
+                                                      <object class="GtkTextView" id="sql_text_view">
+                                                        <property name="top-margin">14</property>
+                                                        <property name="bottom-margin">14</property>
+                                                        <property name="left-margin">16</property>
+                                                        <property name="right-margin">16</property>
+                                                        <property name="pixels-above-lines">3</property>
+                                                        <property name="pixels-below-lines">3</property>
+                                                      </object>
+                                                    </child>
                                                   </object>
                                                 </child>
                                               </object>
-                                            </child>
-                                          </object>
-                                        </child>
+                                            </property>
 
-                                        <child>
-                                          <object class="GtkFrame">
-                                            <property name="vexpand">True</property>
-                                            <child>
-                                              <object class="GtkScrolledWindow" id="query_result_scroller">
+                                            <property name="end-child">
+                                              <object class="GtkFrame">
                                                 <property name="vexpand">True</property>
-                                                <property name="hexpand">True</property>
+                                                <property name="margin-top">4</property>
+                                                <child>
+                                                  <object class="GtkScrolledWindow" id="query_result_scroller">
+                                                    <property name="vexpand">True</property>
+                                                    <property name="hexpand">True</property>
+                                                  </object>
+                                                </child>
                                               </object>
-                                            </child>
+                                            </property>
                                           </object>
                                         </child>
                                       </object>
