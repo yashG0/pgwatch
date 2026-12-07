@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="128" height="128" viewBox="0 0 128 128" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="pgCardBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="pgBlue" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#62a0ea"/>
+      <stop offset="100%" stop-color="#2563eb"/>
+    </linearGradient>
+    <linearGradient id="pgPulse" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#2ec27e"/>
+      <stop offset="100%" stop-color="#57e389"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="104" height="104" rx="24" fill="url(#pgCardBg)" stroke="#334155" stroke-width="2.5"/>
+  <circle cx="64" cy="60" r="38" fill="none" stroke="#3584e4" stroke-width="1.5" stroke-opacity="0.25"/>
+  <path d="M30 42 C30 35 66 35 66 42 L66 78 C66 85 30 85 30 78 Z" fill="#1e3a5f" stroke="url(#pgBlue)" stroke-width="2.6"/>
+  <ellipse cx="48" cy="42" rx="18" ry="6.5" fill="#2563eb" fill-opacity="0.45" stroke="#62a0ea" stroke-width="2.2"/>
+  <path d="M30 54 C30 60 66 60 66 54" fill="none" stroke="#62a0ea" stroke-width="2"/>
+  <path d="M30 66 C30 72 66 72 66 66" fill="none" stroke="#62a0ea" stroke-width="2"/>
+  <circle cx="38" cy="48.5" r="2.2" fill="#57e389"/>
+  <circle cx="38" cy="60.5" r="2.2" fill="#57e389"/>
+  <circle cx="38" cy="72.5" r="2.2" fill="#f8e45c"/>
+  <circle cx="81" cy="71" r="23" fill="#0f172a" fill-opacity="0.95" stroke="url(#pgBlue)" stroke-width="3.8"/>
+  <circle cx="81" cy="71" r="16.5" fill="none" stroke="#3584e4" stroke-width="1.2" stroke-opacity="0.4"/>
+  <polyline points="68,71 73,71 76,62 80,80 84,65 87,71 94,71" fill="none" stroke="url(#pgPulse)" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="98" y1="88" x2="111" y2="101" stroke="#62a0ea" stroke-width="6.5" stroke-linecap="round"/>
+</svg>

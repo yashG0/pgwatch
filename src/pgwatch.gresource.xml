@@ -3,5 +3,6 @@
   <gresource prefix="/me/yashgaurkar/PgWatch">
     <file preprocess="xml-stripblanks">window.ui</file>
     <file preprocess="xml-stripblanks">shortcuts-dialog.ui</file>
+    <file>icons/scalable/apps/me.yashgaurkar.PgWatch.svg</file>
   </gresource>
 </gresources>
