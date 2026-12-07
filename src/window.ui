@@ -8,7 +8,7 @@
     <property name="default-height">720</property>
     <property name="content">
       <object class="AdwToastOverlay" id="toast_overlay">
-        <child>
+        <property name="child">
           <object class="AdwNavigationSplitView" id="split_view">
             <property name="sidebar-width-fraction">0.28</property>
             <property name="min-sidebar-width">240</property>
@@ -16,7 +16,7 @@
 
             <property name="sidebar">
               <object class="AdwNavigationPage">
-                <property name="title" translatable="yes">Connections &amp; Schema</property>
+                <property name="title" translatable="yes">Connections and Schema</property>
                 <property name="child">
                   <object class="AdwToolbarView">
                     <child type="top">
@@ -47,20 +47,15 @@
                             </child>
                             <child>
                               <object class="AdwPreferencesGroup" id="schema_group">
-                                <property name="title" translatable="yes">Schemas &amp; Relations</property>
+                                <property name="title" translatable="yes">Schemas and Relations</property>
                               </object>
                             </child>
                             <child>
-  <object class="AdwPreferencesGroup" id="relations_group">
-    <property name="title" translatable="yes">Tables &amp; Views</property>
-  </object>
-</child>
+                              <object class="AdwPreferencesGroup" id="relations_group">
+                                <property name="title" translatable="yes">Tables and Views</property>
+                              </object>
+                            </child>
                           </object>
-                          <child>
-  <object class="AdwPreferencesGroup" id="relations_group">
-    <property name="title" translatable="yes">Tables &amp; Views</property>
-  </object>
-</child>
                         </child>
                       </object>
                     </property>
@@ -113,6 +108,30 @@
                             </child>
                           </object>
                         </child>
+
+                        <child>
+                          <object class="GtkBox" id="inspector_box">
+                            <property name="orientation">vertical</property>
+                            <property name="spacing">12</property>
+                            <property name="vexpand">True</property>
+                            <property name="visible">False</property>
+                            <child>
+                              <object class="AdwPreferencesGroup" id="columns_group">
+                                <property name="title" translatable="yes">Columns</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwPreferencesGroup" id="indexes_group">
+                                <property name="title" translatable="yes">Indexes</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwPreferencesGroup" id="preview_group">
+                                <property name="title" translatable="yes">Row Preview (Text Mode)</property>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
                       </object>
                     </property>
                   </object>
@@ -121,7 +140,7 @@
             </property>
 
           </object>
-        </child>
+        </property>
       </object>
     </property>
   </template>

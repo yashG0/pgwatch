@@ -307,6 +307,53 @@ pub fn fetch_relations_blocking(
     })
 }
 
+/// Connects to PostgreSQL on a worker thread and fetches columns, indexes,
+/// and a text-mode row preview (up to `GRID_MAX_ROWS`) for `schema.relation`.
+pub fn fetch_relation_inspector_blocking(
+    cfg: &PgConnectionConfig,
+    password: Option<&str>,
+    schema: &str,
+    relation: &str,
+    kind: &str,
+) -> Result<(Vec<ColumnInfo>, Vec<IndexInfo>, Option<TextResultSet>), String> {
+    let schema_owned = schema.to_string();
+    let rel_owned = relation.to_string();
+    let is_view = kind == "view";
+    let rt = tokio::runtime::Runtime::new().map_err(|e| format!("Tokio runtime error: {e}"))?;
+    rt.block_on(async move {
+        let client = connect_postgres(cfg, password)
+            .await
+            .map_err(|e| e.to_string())?;
+        let cols = list_columns(&client, &schema_owned, &rel_owned)
+            .await
+            .map_err(|e| e.to_string())?;
+        let idxs = list_indexes(&client, &schema_owned, &rel_owned)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let quoted = format!(
+            "SELECT * FROM \"{}\".\"{}\" LIMIT {}",
+            schema_owned.replace('"', "\"\""),
+            rel_owned.replace('"', "\"\""),
+            GRID_MAX_ROWS
+        );
+        let preview = if is_view {
+            // Views can be expensive; still safe with LIMIT, or execute directly
+            execute_text_query_batched(&client, &quoted, |_| {})
+                .await
+                .map(Some)
+                .map_err(|e| e.to_string())?
+        } else {
+            execute_text_query_batched(&client, &quoted, |_| {})
+                .await
+                .map(Some)
+                .map_err(|e| e.to_string())?
+        };
+
+        Ok((cols, idxs, preview))
+    })
+}
+
 /// Lists tables, views, and materialized views inside `schema`.
 pub async fn list_relations(
     client: &Client,
