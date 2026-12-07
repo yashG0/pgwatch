@@ -178,6 +178,16 @@
                                         <property name="label" translatable="yes">Active Sessions</property>
                                       </object>
                                     </child>
+                                    <child>
+  <object class="GtkToggleButton" id="auto_refresh_sessions_toggle">
+    <property name="label" translatable="yes">Auto-Refresh Sessions (3s)</property>
+  </object>
+</child>
+<child>
+  <object class="GtkButton" id="sample_sql_button">
+    <property name="label" translatable="yes">Load Sample SQL</property>
+  </object>
+</child>
                                   </object>
                                 </child>
                               </object>

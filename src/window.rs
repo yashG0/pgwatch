@@ -19,6 +19,7 @@
  */
 
 use std::cell::RefCell;
+use std::time::Duration;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
@@ -100,6 +101,10 @@ mod imp {
         #[template_child]
         pub refresh_sessions_button: TemplateChild<gtk::Button>,
         #[template_child]
+        pub auto_refresh_sessions_toggle: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        pub sample_sql_button: TemplateChild<gtk::Button>,
+        #[template_child]
         pub query_output_group: TemplateChild<adw::PreferencesGroup>,
         #[template_child]
         pub sessions_group: TemplateChild<adw::PreferencesGroup>,
@@ -115,6 +120,7 @@ mod imp {
         pub preview_rows: RefCell<Vec<adw::ActionRow>>,
         pub output_rows: RefCell<Vec<adw::ActionRow>>,
         pub session_rows: RefCell<Vec<adw::ActionRow>>,
+        pub session_timer: RefCell<Option<glib::SourceId>>,
     }
 
     impl Default for PgwatchWindow {
@@ -138,6 +144,8 @@ mod imp {
                 run_sql_button: TemplateChild::default(),
                 explain_sql_button: TemplateChild::default(),
                 refresh_sessions_button: TemplateChild::default(),
+                auto_refresh_sessions_toggle: TemplateChild::default(),
+                sample_sql_button: TemplateChild::default(),
                 query_output_group: TemplateChild::default(),
                 sessions_group: TemplateChild::default(),
                 active_config: RefCell::new(None),
@@ -151,6 +159,7 @@ mod imp {
                 preview_rows: RefCell::new(Vec::new()),
                 output_rows: RefCell::new(Vec::new()),
                 session_rows: RefCell::new(Vec::new()),
+                session_timer: RefCell::new(None),
             }
         }
     }
@@ -218,6 +227,31 @@ mod imp {
                     obj.refresh_sessions_async();
                 }
             ));
+
+            self.sample_sql_button.connect_clicked(glib::clone!(
+                #[weak]
+                obj,
+                move |_| {
+                    obj.imp()
+                        .sql_text_view
+                        .buffer()
+                        .set_text("SELECT current_database(), current_user, version();");
+                }
+            ));
+
+            self.auto_refresh_sessions_toggle.connect_toggled(glib::clone!(
+                #[weak]
+                obj,
+                move |btn| {
+                    obj.set_session_auto_refresh(btn.is_active());
+                }
+            ));
+        }
+
+        fn dispose(&self) {
+            if let Some(id) = self.session_timer.borrow_mut().take() {
+                id.remove();
+            }
         }
     }
 
@@ -238,6 +272,27 @@ impl PgwatchWindow {
         glib::Object::builder()
             .property("application", application)
             .build()
+    }
+
+    fn set_session_auto_refresh(&self, enabled: bool) {
+        let imp = self.imp();
+        if let Some(id) = imp.session_timer.borrow_mut().take() {
+            id.remove();
+        }
+
+        if enabled {
+            let obj = self.clone();
+            let id = glib::timeout_add_local(Duration::from_secs(3), move || {
+                obj.refresh_sessions_async();
+                glib::ControlFlow::Continue
+            });
+            *imp.session_timer.borrow_mut() = Some(id);
+            imp.toast_overlay
+                .add_toast(adw::Toast::new("Auto-refreshing sessions every 3s"));
+        } else {
+            imp.toast_overlay
+                .add_toast(adw::Toast::new("Session auto-refresh paused"));
+        }
     }
 
     fn sql_editor_text(&self) -> String {
@@ -296,7 +351,11 @@ impl PgwatchWindow {
                 let pw_clone = password.clone();
                 dialog.connect_response(None, move |_, resp| {
                     if resp == "run" {
-                        obj.execute_statement_list_async(cfg.clone(), pw_clone.clone(), stmts_clone.clone());
+                        obj.execute_statement_list_async(
+                            cfg.clone(),
+                            pw_clone.clone(),
+                            stmts_clone.clone(),
+                        );
                     }
                 });
                 dialog.present(Some(self));
@@ -388,8 +447,9 @@ impl PgwatchWindow {
 
         let obj = self.clone();
         glib::spawn_future_local(async move {
-            let handle =
-                gio::spawn_blocking(move || run_explain_analyze_blocking(&cfg, password.as_deref(), &sql));
+            let handle = gio::spawn_blocking(move || {
+                run_explain_analyze_blocking(&cfg, password.as_deref(), &sql)
+            });
 
             match handle.await {
                 Ok(Ok(lines)) => {
@@ -431,8 +491,9 @@ impl PgwatchWindow {
 
         let obj = self.clone();
         glib::spawn_future_local(async move {
-            let handle =
-                gio::spawn_blocking(move || fetch_active_sessions_blocking(&cfg, password.as_deref()));
+            let handle = gio::spawn_blocking(move || {
+                fetch_active_sessions_blocking(&cfg, password.as_deref())
+            });
 
             match handle.await {
                 Ok(Ok(sessions)) => {
