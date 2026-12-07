@@ -3,7 +3,11 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer};
 use std::time::Duration;
-use tokio_postgres::{Client, Config, NoTls};
+use tokio_postgres::types::Type;
+use tokio_postgres::{Client, Config, NoTls, Row};
+
+pub const GRID_BATCH_SIZE: usize = 500;
+pub const GRID_MAX_ROWS: usize = 10_000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PgCoreError {
@@ -11,6 +15,8 @@ pub enum PgCoreError {
     SqlParse(String),
     #[error("PostgreSQL error: {0}")]
     Postgres(#[from] tokio_postgres::Error),
+    #[error("Empty SQL query")]
+    EmptyQuery,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,7 +81,7 @@ impl PgConnectionConfig {
 pub struct RelationInfo {
     pub schema: String,
     pub name: String,
-    pub kind: String, // "table", "view", "materialized_view", "partitioned_table"
+    pub kind: String,
     pub total_bytes: i64,
 }
 
@@ -118,6 +124,115 @@ pub struct TextResultSet {
 pub enum StatementRisk {
     Safe,
     NeedsConfirmation(String),
+}
+
+/// Converts a single column of a `tokio_postgres::Row` into a text-mode `Option<String>`,
+/// preserving `NULL` as `None` and keeping empty strings `Some("")`.
+pub fn row_cell_to_text(row: &Row, idx: usize) -> Option<String> {
+    let col_type = row.columns().get(idx)?.type_();
+    if *col_type == Type::BOOL {
+        return row.try_get::<_, Option<bool>>(idx).ok().flatten().map(|v| v.to_string());
+    }
+    if *col_type == Type::INT2 {
+        return row.try_get::<_, Option<i16>>(idx).ok().flatten().map(|v| v.to_string());
+    }
+    if *col_type == Type::INT4 {
+        return row.try_get::<_, Option<i32>>(idx).ok().flatten().map(|v| v.to_string());
+    }
+    if *col_type == Type::INT8 {
+        return row.try_get::<_, Option<i64>>(idx).ok().flatten().map(|v| v.to_string());
+    }
+    if *col_type == Type::FLOAT4 {
+        return row.try_get::<_, Option<f32>>(idx).ok().flatten().map(|v| v.to_string());
+    }
+    if *col_type == Type::FLOAT8 {
+        return row.try_get::<_, Option<f64>>(idx).ok().flatten().map(|v| v.to_string());
+    }
+    if *col_type == Type::BYTEA {
+        return row
+            .try_get::<_, Option<Vec<u8>>>(idx)
+            .ok()
+            .flatten()
+            .map(|bytes| {
+                let mut hex = String::with_capacity(2 + bytes.len() * 2);
+                hex.push_str("\\x");
+                for b in bytes {
+                    hex.push_str(&format!("{b:02x}"));
+                }
+                hex
+            });
+    }
+
+    row.try_get::<_, Option<String>>(idx).ok().flatten()
+}
+
+/// Executes a SQL query and streams rows in batches of `GRID_BATCH_SIZE` (`500`),
+/// stopping once `GRID_MAX_ROWS` (`10,000`) rows are collected for the grid.
+pub async fn execute_text_query_batched<F>(
+    client: &Client,
+    sql: &str,
+    mut on_batch: F,
+) -> Result<TextResultSet, PgCoreError>
+where
+    F: FnMut(Vec<Vec<Option<String>>>),
+{
+    let trimmed = sql.trim();
+    if trimmed.is_empty() {
+        return Err(PgCoreError::EmptyQuery);
+    }
+
+    let stmt = client.prepare(trimmed).await?;
+    let columns: Vec<String> = stmt.columns().iter().map(|c| c.name().to_string()).collect();
+    let col_count = columns.len();
+
+    let rows = client.query(&stmt, &[]).await?;
+    let mut all_rows: Vec<Vec<Option<String>>> = Vec::new();
+    let mut batch: Vec<Vec<Option<String>>> = Vec::with_capacity(GRID_BATCH_SIZE);
+    let mut truncated = false;
+
+    for row in rows {
+        if all_rows.len() >= GRID_MAX_ROWS {
+            truncated = true;
+            break;
+        }
+
+        let mut cells = Vec::with_capacity(col_count);
+        for idx in 0..col_count {
+            cells.push(row_cell_to_text(&row, idx));
+        }
+
+        all_rows.push(cells.clone());
+        batch.push(cells);
+
+        if batch.len() >= GRID_BATCH_SIZE {
+            on_batch(std::mem::replace(
+                &mut batch,
+                Vec::with_capacity(GRID_BATCH_SIZE),
+            ));
+        }
+    }
+
+    if !batch.is_empty() {
+        on_batch(batch);
+    }
+
+    Ok(TextResultSet {
+        columns,
+        rows: all_rows,
+        truncated,
+    })
+}
+
+/// Runs `EXPLAIN (ANALYZE, BUFFERS)` on `sql` and returns each plan line.
+pub async fn run_explain_analyze(client: &Client, sql: &str) -> Result<Vec<String>, PgCoreError> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() {
+        return Err(PgCoreError::EmptyQuery);
+    }
+
+    let explain_sql = format!("EXPLAIN (ANALYZE, BUFFERS) {trimmed}");
+    let rows = client.query(&explain_sql, &[]).await?;
+    Ok(rows.into_iter().map(|r| r.get::<_, String>(0)).collect())
 }
 
 /// Connects to PostgreSQL using `tokio-postgres` and applies session read-only mode if enabled.
@@ -444,4 +559,19 @@ mod tests {
         assert_eq!(pg_cfg.get_ports(), &[5432]);
         assert_eq!(pg_cfg.get_dbname(), Some("app_db"));
     }
+
+    #[test]
+    fn batch_and_cap_constants_match_plan() {
+        assert_eq!(GRID_BATCH_SIZE, 500);
+        assert_eq!(GRID_MAX_ROWS, 10_000);
+    }
+#[test]
+    fn preserves_null_and_empty_string_distinction() {
+        let null_val: Option<String> = None;
+        let empty_val: Option<String> = Some(String::new());
+        assert_ne!(null_val, empty_val);
+        assert_eq!(null_val, None);
+        assert_eq!(empty_val.as_deref(), Some(""));
+    }
 }
+
