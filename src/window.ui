@@ -4,33 +4,118 @@
   <requires lib="Adw" version="1.0"/>
   <template class="PgwatchWindow" parent="AdwApplicationWindow">
     <property name="title" translatable="yes">PgWatch</property>
-    <property name="default-width">800</property>
-    <property name="default-height">600</property>
+    <property name="default-width">1120</property>
+    <property name="default-height">720</property>
     <property name="content">
-      <object class="AdwToolbarView">
-        <child type="top">
-          <object class="AdwHeaderBar">
-            <child type="end">
-              <object class="GtkMenuButton">
-                <property name="primary">True</property>
-                <property name="icon-name">open-menu-symbolic</property>
-                <property name="tooltip-text" translatable="yes">Main Menu</property>
-                <property name="menu-model">primary_menu</property>
+      <object class="AdwToastOverlay" id="toast_overlay">
+        <child>
+          <object class="AdwNavigationSplitView" id="split_view">
+            <property name="sidebar-width-fraction">0.28</property>
+            <property name="min-sidebar-width">240</property>
+            <property name="max-sidebar-width">360</property>
+
+            <property name="sidebar">
+              <object class="AdwNavigationPage">
+                <property name="title" translatable="yes">Connections &amp; Schema</property>
+                <property name="child">
+                  <object class="AdwToolbarView">
+                    <child type="top">
+                      <object class="AdwHeaderBar">
+                        <child type="start">
+                          <object class="GtkButton" id="connect_button">
+                            <property name="icon-name">network-server-symbolic</property>
+                            <property name="tooltip-text" translatable="yes">Connect to PostgreSQL</property>
+                          </object>
+                        </child>
+                        <child type="end">
+                          <object class="GtkButton" id="refresh_schema_button">
+                            <property name="icon-name">view-refresh-symbolic</property>
+                            <property name="tooltip-text" translatable="yes">Refresh Schema</property>
+                          </object>
+                        </child>
+                      </object>
+                    </child>
+                    <property name="content">
+                      <object class="GtkScrolledWindow">
+                        <property name="vexpand">True</property>
+                        <child>
+                          <object class="AdwPreferencesPage">
+                            <child>
+                              <object class="AdwPreferencesGroup" id="connection_group">
+                                <property name="title" translatable="yes">Active Connection</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwPreferencesGroup" id="schema_group">
+                                <property name="title" translatable="yes">Schemas &amp; Relations</property>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                      </object>
+                    </property>
+                  </object>
+                </property>
               </object>
-            </child>
+            </property>
+
+            <property name="content">
+              <object class="AdwNavigationPage">
+                <property name="title" translatable="yes">Workspace</property>
+                <property name="child">
+                  <object class="AdwToolbarView">
+                    <child type="top">
+                      <object class="AdwHeaderBar">
+                        <child type="end">
+                          <object class="GtkMenuButton">
+                            <property name="primary">True</property>
+                            <property name="icon-name">open-menu-symbolic</property>
+                            <property name="tooltip-text" translatable="yes">Main Menu</property>
+                            <property name="menu-model">primary_menu</property>
+                          </object>
+                        </child>
+                      </object>
+                    </child>
+                    <property name="content">
+                      <object class="GtkBox" id="workspace_box">
+                        <property name="orientation">vertical</property>
+                        <property name="spacing">12</property>
+                        <property name="margin-top">18</property>
+                        <property name="margin-bottom">18</property>
+                        <property name="margin-start">18</property>
+                        <property name="margin-end">18</property>
+
+                        <child>
+                          <object class="AdwStatusPage" id="status_page">
+                            <property name="vexpand">True</property>
+                            <property name="icon-name">network-server-symbolic</property>
+                            <property name="title" translatable="yes">No Database Connected</property>
+                            <property name="description" translatable="yes">Connect to a PostgreSQL instance to browse schemas, inspect indexes, and run queries.</property>
+                            <child>
+                              <object class="GtkButton" id="empty_connect_button">
+                                <property name="label" translatable="yes">Configure Local Connection</property>
+                                <property name="halign">center</property>
+                                <style>
+                                  <class name="suggested-action"/>
+                                  <class name="pill"/>
+                                </style>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                      </object>
+                    </property>
+                  </object>
+                </property>
+              </object>
+            </property>
+
           </object>
         </child>
-        <property name="content">
-          <object class="GtkLabel" id="label">
-            <property name="label" translatable="yes">Hello, World!</property>
-            <style>
-              <class name="title-1"/>
-            </style>
-          </object>
-        </property>
       </object>
     </property>
   </template>
+
   <menu id="primary_menu">
     <section>
       <item>
