@@ -1,0 +1,6 @@
+# List of source files containing translatable strings.
+# Please keep this file sorted alphabetically.
+data/me.yashgaurkar.PgWatch.desktop.in
+data/me.yashgaurkar.PgWatch.metainfo.xml.in
+data/me.yashgaurkar.PgWatch.gschema.xml
+src/window.ui

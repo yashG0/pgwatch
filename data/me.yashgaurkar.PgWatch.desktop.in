@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=PgWatch
+Exec=pgwatch
+Icon=me.yashgaurkar.PgWatch
+Terminal=false
+Type=Application
+Categories=Utility;
+Keywords=GTK;
+StartupNotify=true
+DBusActivatable=true
