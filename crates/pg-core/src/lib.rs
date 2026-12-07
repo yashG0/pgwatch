@@ -289,6 +289,24 @@ pub fn fetch_schemas_blocking(
     })
 }
 
+/// Connects to PostgreSQL on a blocking/worker thread and lists relations inside `schema`.
+pub fn fetch_relations_blocking(
+    cfg: &PgConnectionConfig,
+    password: Option<&str>,
+    schema: &str,
+) -> Result<Vec<RelationInfo>, String> {
+    let schema_owned = schema.to_string();
+    let rt = tokio::runtime::Runtime::new().map_err(|e| format!("Tokio runtime error: {e}"))?;
+    rt.block_on(async move {
+        let client = connect_postgres(cfg, password)
+            .await
+            .map_err(|e| e.to_string())?;
+        list_relations(&client, &schema_owned)
+            .await
+            .map_err(|e| e.to_string())
+    })
+}
+
 /// Lists tables, views, and materialized views inside `schema`.
 pub async fn list_relations(
     client: &Client,

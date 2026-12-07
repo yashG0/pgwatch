@@ -50,7 +50,17 @@
                                 <property name="title" translatable="yes">Schemas &amp; Relations</property>
                               </object>
                             </child>
+                            <child>
+  <object class="AdwPreferencesGroup" id="relations_group">
+    <property name="title" translatable="yes">Tables &amp; Views</property>
+  </object>
+</child>
                           </object>
+                          <child>
+  <object class="AdwPreferencesGroup" id="relations_group">
+    <property name="title" translatable="yes">Tables &amp; Views</property>
+  </object>
+</child>
                         </child>
                       </object>
                     </property>
