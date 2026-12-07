@@ -23,7 +23,9 @@ use std::cell::RefCell;
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use gtk::{gio, glib};
-use pgwatch_core::{PgConnectionConfig, GRID_BATCH_SIZE, GRID_MAX_ROWS};
+use pgwatch_core::{
+    fetch_schemas_blocking, PgConnectionConfig, GRID_BATCH_SIZE, GRID_MAX_ROWS,
+};
 
 mod imp {
     use super::*;
@@ -49,7 +51,9 @@ mod imp {
         pub empty_connect_button: TemplateChild<gtk::Button>,
 
         pub active_config: RefCell<Option<PgConnectionConfig>>,
+        pub active_password: RefCell<Option<String>>,
         pub conn_row: RefCell<Option<adw::ActionRow>>,
+        pub schema_rows: RefCell<Vec<adw::ActionRow>>,
     }
 
     impl Default for PgwatchWindow {
@@ -64,7 +68,9 @@ mod imp {
                 status_page: TemplateChild::default(),
                 empty_connect_button: TemplateChild::default(),
                 active_config: RefCell::new(None),
+                active_password: RefCell::new(None),
                 conn_row: RefCell::new(None),
+                schema_rows: RefCell::new(Vec::new()),
             }
         }
     }
@@ -96,7 +102,7 @@ mod imp {
                     #[weak]
                     obj,
                     move |_| {
-                        obj.prepare_default_local_config();
+                        obj.open_connection_dialog();
                     }
                 ));
             }
@@ -105,10 +111,7 @@ mod imp {
                 #[weak]
                 obj,
                 move |_| {
-                    obj.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
-                        "Engine ready (batch {}, max {} rows)",
-                        GRID_BATCH_SIZE, GRID_MAX_ROWS
-                    )));
+                    obj.refresh_schemas_async();
                 }
             ));
         }
@@ -133,14 +136,172 @@ impl PgwatchWindow {
             .build()
     }
 
-    fn prepare_default_local_config(&self) {
-        let cfg = PgConnectionConfig::new("Local Postgres", "127.0.0.1", 5432, "postgres", "postgres");
+    fn open_connection_dialog(&self) {
+        let existing = self.imp().active_config.borrow().clone();
+        let default_cfg = existing.unwrap_or_else(|| {
+            PgConnectionConfig::new("Local Postgres", "127.0.0.1", 5432, "postgres", "postgres")
+        });
+
+        let dialog = adw::AlertDialog::new(
+            Some("Connect to PostgreSQL"),
+            Some("Enter connection parameters for this session."),
+        );
+        dialog.add_response("cancel", "Cancel");
+        dialog.add_response("connect", "Connect");
+        dialog.set_response_appearance("connect", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("connect"));
+        dialog.set_close_response("cancel");
+
+        let box_layout = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let name_entry = gtk::Entry::builder()
+            .placeholder_text("Connection Name")
+            .text(&default_cfg.name)
+            .build();
+        let host_entry = gtk::Entry::builder()
+            .placeholder_text("Host (e.g. 127.0.0.1)")
+            .text(&default_cfg.host)
+            .build();
+        let port_entry = gtk::Entry::builder()
+            .placeholder_text("Port (e.g. 5432)")
+            .text(&default_cfg.port.to_string())
+            .build();
+        let db_entry = gtk::Entry::builder()
+            .placeholder_text("Database Name")
+            .text(&default_cfg.dbname)
+            .build();
+        let user_entry = gtk::Entry::builder()
+            .placeholder_text("Username")
+            .text(&default_cfg.user)
+            .build();
+        let pass_entry = gtk::PasswordEntry::builder()
+            .placeholder_text("Password (optional)")
+            .show_peek_icon(true)
+            .build();
+        if let Some(ref pw) = *self.imp().active_password.borrow() {
+            pass_entry.set_text(pw);
+        }
+        let ro_check = gtk::CheckButton::with_label("Session Read-Only Mode");
+        ro_check.set_active(default_cfg.read_only);
+
+        for w in [
+            name_entry.upcast_ref::<gtk::Widget>(),
+            host_entry.upcast_ref(),
+            port_entry.upcast_ref(),
+            db_entry.upcast_ref(),
+            user_entry.upcast_ref(),
+            pass_entry.upcast_ref(),
+            ro_check.upcast_ref(),
+        ] {
+            box_layout.append(w);
+        }
+
+        dialog.set_extra_child(Some(&box_layout));
+
+        let obj = self.clone();
+        dialog.connect_response(None, move |_, response| {
+            if response != "connect" {
+                return;
+            }
+
+            let port: u16 = port_entry.text().trim().parse().unwrap_or(5432);
+            let name_txt = name_entry.text().trim().to_string();
+            let host_txt = host_entry.text().trim().to_string();
+            let db_txt = db_entry.text().trim().to_string();
+            let user_txt = user_entry.text().trim().to_string();
+            let pw_txt = pass_entry.text().to_string();
+
+            let mut cfg = PgConnectionConfig::new(
+                if name_txt.is_empty() {
+                    "PostgreSQL"
+                } else {
+                    &name_txt
+                },
+                if host_txt.is_empty() {
+                    "127.0.0.1"
+                } else {
+                    &host_txt
+                },
+                port,
+                if db_txt.is_empty() {
+                    "postgres"
+                } else {
+                    &db_txt
+                },
+                if user_txt.is_empty() {
+                    "postgres"
+                } else {
+                    &user_txt
+                },
+            );
+            cfg.read_only = ro_check.is_active();
+
+            let pw_opt = if pw_txt.is_empty() {
+                None
+            } else {
+                Some(pw_txt)
+            };
+            *obj.imp().active_config.borrow_mut() = Some(cfg);
+            *obj.imp().active_password.borrow_mut() = pw_opt;
+
+            obj.render_connection_status();
+            obj.refresh_schemas_async();
+        });
+
+        dialog.present(Some(self));
+    }
+
+    fn refresh_schemas_async(&self) {
+        let Some(cfg) = self.imp().active_config.borrow().clone() else {
+            self.imp()
+                .toast_overlay
+                .add_toast(adw::Toast::new("Configure a connection first"));
+            return;
+        };
+        let password = self.imp().active_password.borrow().clone();
         let target = cfg.display_target();
-        *self.imp().active_config.borrow_mut() = Some(cfg);
-        self.render_connection_status();
-        self.imp()
-            .toast_overlay
-            .add_toast(adw::Toast::new(&format!("Target configured: {target}")));
+
+        let obj = self.clone();
+        glib::spawn_future_local(async move {
+            let handle = gio::spawn_blocking(move || {
+                fetch_schemas_blocking(&cfg, password.as_deref())
+            });
+
+            match handle.await {
+                Ok(Ok(schemas)) => {
+                    obj.render_schemas(&schemas);
+                    obj.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
+                        "Connected to {target} ({} schemas)",
+                        schemas.len()
+                    )));
+                }
+                Ok(Err(err_msg)) => {
+                    obj.imp()
+                        .toast_overlay
+                        .add_toast(adw::Toast::new(&format!("Connection failed: {err_msg}")));
+                }
+                Err(join_err) => {
+                    obj.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
+                        "Background connection task failed: {join_err:?}"
+                    )));
+                }
+            }
+        });
+    }
+
+    fn render_schemas(&self, schemas: &[String]) {
+        let imp = self.imp();
+        for row in imp.schema_rows.borrow_mut().drain(..) {
+            imp.schema_group.remove(&row);
+        }
+
+        for schema in schemas {
+            let row = adw::ActionRow::builder()
+                .title(glib::markup_escape_text(schema))
+                .subtitle("Schema")
+                .build();
+            imp.schema_group.add(&row);
+            imp.schema_rows.borrow_mut().push(row);
+        }
     }
 
     fn render_connection_status(&self) {
@@ -152,16 +313,20 @@ impl PgwatchWindow {
 
         match &*imp.active_config.borrow() {
             Some(cfg) => {
+                let ro_tag = if cfg.read_only { " [Read-Only]" } else { "" };
                 let row = adw::ActionRow::builder()
                     .title(glib::markup_escape_text(&cfg.name))
-                    .subtitle(glib::markup_escape_text(&cfg.display_target()))
+                    .subtitle(glib::markup_escape_text(&format!(
+                        "{}{ro_tag}",
+                        cfg.display_target()
+                    )))
                     .build();
                 imp.connection_group.add(&row);
                 *imp.conn_row.borrow_mut() = Some(row);
 
-                imp.status_page.set_title("Ready to Query");
+                imp.status_page.set_title("Connected Workspace");
                 imp.status_page.set_description(Some(&format!(
-                    "Target {} • Grid cap: {} rows (chunks of {})",
+                    "Target {}{ro_tag} • Grid cap: {} rows (chunks of {})",
                     cfg.display_target(),
                     GRID_MAX_ROWS,
                     GRID_BATCH_SIZE

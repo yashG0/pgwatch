@@ -275,6 +275,20 @@ pub async fn list_schemas(client: &Client) -> Result<Vec<String>, PgCoreError> {
     Ok(rows.into_iter().map(|r| r.get::<_, String>(0)).collect())
 }
 
+/// Connects to PostgreSQL on a blocking/worker thread and returns schema names.
+pub fn fetch_schemas_blocking(
+    cfg: &PgConnectionConfig,
+    password: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let rt = tokio::runtime::Runtime::new().map_err(|e| format!("Tokio runtime error: {e}"))?;
+    rt.block_on(async move {
+        let client = connect_postgres(cfg, password)
+            .await
+            .map_err(|e| e.to_string())?;
+        list_schemas(&client).await.map_err(|e| e.to_string())
+    })
+}
+
 /// Lists tables, views, and materialized views inside `schema`.
 pub async fn list_relations(
     client: &Client,
