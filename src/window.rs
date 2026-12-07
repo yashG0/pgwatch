@@ -24,8 +24,10 @@ use adw::prelude::*;
 use adw::subclass::prelude::*;
 use gtk::{gio, glib};
 use pgwatch_core::{
+    classify_statement_risk, execute_text_query_blocking, fetch_active_sessions_blocking,
     fetch_relation_inspector_blocking, fetch_relations_blocking, fetch_schemas_blocking,
-    ColumnInfo, IndexInfo, PgConnectionConfig, RelationInfo, TextResultSet, GRID_BATCH_SIZE,
+    run_explain_analyze_blocking, split_sql_statements, ActiveSessionInfo, ColumnInfo, IndexInfo,
+    PgConnectionConfig, RelationInfo, StatementRisk, TextResultSet, GRID_BATCH_SIZE,
     GRID_MAX_ROWS,
 };
 
@@ -44,6 +46,14 @@ fn format_bytes(bytes: i64) -> String {
         format!("{bytes} B")
     } else {
         format!("{val:.1} {}", UNITS[idx])
+    }
+}
+
+fn format_cell(cell: &Option<String>) -> String {
+    match cell {
+        Some(s) if s.is_empty() => "\"\"".to_string(),
+        Some(s) => s.clone(),
+        None => "NULL".to_string(),
     }
 }
 
@@ -79,6 +89,20 @@ mod imp {
         pub indexes_group: TemplateChild<adw::PreferencesGroup>,
         #[template_child]
         pub preview_group: TemplateChild<adw::PreferencesGroup>,
+        #[template_child]
+        pub sql_box: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub sql_text_view: TemplateChild<gtk::TextView>,
+        #[template_child]
+        pub run_sql_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub explain_sql_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub refresh_sessions_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub query_output_group: TemplateChild<adw::PreferencesGroup>,
+        #[template_child]
+        pub sessions_group: TemplateChild<adw::PreferencesGroup>,
 
         pub active_config: RefCell<Option<PgConnectionConfig>>,
         pub active_password: RefCell<Option<String>>,
@@ -89,6 +113,8 @@ mod imp {
         pub column_rows: RefCell<Vec<adw::ActionRow>>,
         pub index_rows: RefCell<Vec<adw::ActionRow>>,
         pub preview_rows: RefCell<Vec<adw::ActionRow>>,
+        pub output_rows: RefCell<Vec<adw::ActionRow>>,
+        pub session_rows: RefCell<Vec<adw::ActionRow>>,
     }
 
     impl Default for PgwatchWindow {
@@ -107,6 +133,13 @@ mod imp {
                 columns_group: TemplateChild::default(),
                 indexes_group: TemplateChild::default(),
                 preview_group: TemplateChild::default(),
+                sql_box: TemplateChild::default(),
+                sql_text_view: TemplateChild::default(),
+                run_sql_button: TemplateChild::default(),
+                explain_sql_button: TemplateChild::default(),
+                refresh_sessions_button: TemplateChild::default(),
+                query_output_group: TemplateChild::default(),
+                sessions_group: TemplateChild::default(),
                 active_config: RefCell::new(None),
                 active_password: RefCell::new(None),
                 selected_schema: RefCell::new(None),
@@ -116,6 +149,8 @@ mod imp {
                 column_rows: RefCell::new(Vec::new()),
                 index_rows: RefCell::new(Vec::new()),
                 preview_rows: RefCell::new(Vec::new()),
+                output_rows: RefCell::new(Vec::new()),
+                session_rows: RefCell::new(Vec::new()),
             }
         }
     }
@@ -159,6 +194,30 @@ mod imp {
                     obj.refresh_schemas_async();
                 }
             ));
+
+            self.run_sql_button.connect_clicked(glib::clone!(
+                #[weak]
+                obj,
+                move |_| {
+                    obj.run_sql_statements();
+                }
+            ));
+
+            self.explain_sql_button.connect_clicked(glib::clone!(
+                #[weak]
+                obj,
+                move |_| {
+                    obj.run_explain_async();
+                }
+            ));
+
+            self.refresh_sessions_button.connect_clicked(glib::clone!(
+                #[weak]
+                obj,
+                move |_| {
+                    obj.refresh_sessions_async();
+                }
+            ));
         }
     }
 
@@ -179,6 +238,252 @@ impl PgwatchWindow {
         glib::Object::builder()
             .property("application", application)
             .build()
+    }
+
+    fn sql_editor_text(&self) -> String {
+        let buf = self.imp().sql_text_view.buffer();
+        let (start, end) = buf.bounds();
+        buf.text(&start, &end, false).to_string()
+    }
+
+    fn clear_output_rows(&self) {
+        let imp = self.imp();
+        for row in imp.output_rows.borrow_mut().drain(..) {
+            imp.query_output_group.remove(&row);
+        }
+    }
+
+    fn run_sql_statements(&self) {
+        let Some(cfg) = self.imp().active_config.borrow().clone() else {
+            self.imp()
+                .toast_overlay
+                .add_toast(adw::Toast::new("Configure a connection first"));
+            return;
+        };
+        let password = self.imp().active_password.borrow().clone();
+        let raw_sql = self.sql_editor_text();
+
+        let statements = match split_sql_statements(&raw_sql) {
+            Ok(stmts) if !stmts.is_empty() => stmts,
+            Ok(_) => {
+                self.imp()
+                    .toast_overlay
+                    .add_toast(adw::Toast::new("Enter a SQL statement first"));
+                return;
+            }
+            Err(err) => {
+                self.imp()
+                    .toast_overlay
+                    .add_toast(adw::Toast::new(&format!("SQL parse error: {err}")));
+                return;
+            }
+        };
+
+        for stmt in &statements {
+            if let StatementRisk::NeedsConfirmation(reason) = classify_statement_risk(stmt) {
+                let dialog = adw::AlertDialog::builder()
+                    .heading("Confirm Destructive SQL")
+                    .body(&format!("{reason}\n\nStatement:\n{stmt}"))
+                    .build();
+                dialog.add_response("cancel", "Cancel");
+                dialog.add_response("run", "Execute Anyway");
+                dialog.set_response_appearance("run", adw::ResponseAppearance::Destructive);
+                dialog.set_default_response(Some("cancel"));
+                dialog.set_close_response("cancel");
+
+                let obj = self.clone();
+                let stmts_clone = statements.clone();
+                let pw_clone = password.clone();
+                dialog.connect_response(None, move |_, resp| {
+                    if resp == "run" {
+                        obj.execute_statement_list_async(cfg.clone(), pw_clone.clone(), stmts_clone.clone());
+                    }
+                });
+                dialog.present(Some(self));
+                return;
+            }
+        }
+
+        self.execute_statement_list_async(cfg, password, statements);
+    }
+
+    fn execute_statement_list_async(
+        &self,
+        cfg: PgConnectionConfig,
+        password: Option<String>,
+        statements: Vec<String>,
+    ) {
+        let obj = self.clone();
+        glib::spawn_future_local(async move {
+            obj.clear_output_rows();
+            for (idx, sql) in statements.into_iter().enumerate() {
+                let c = cfg.clone();
+                let pw = password.clone();
+                let s = sql.clone();
+                let handle =
+                    gio::spawn_blocking(move || execute_text_query_blocking(&c, pw.as_deref(), &s));
+
+                match handle.await {
+                    Ok(Ok(grid)) => {
+                        obj.render_query_result(idx + 1, &grid);
+                    }
+                    Ok(Err(err_msg)) => {
+                        obj.imp()
+                            .toast_overlay
+                            .add_toast(adw::Toast::new(&format!("Query error: {err_msg}")));
+                        break;
+                    }
+                    Err(join_err) => {
+                        obj.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
+                            "Query worker failed: {join_err:?}"
+                        )));
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    fn render_query_result(&self, stmt_num: usize, grid: &TextResultSet) {
+        let imp = self.imp();
+        let cap_note = if grid.truncated {
+            format!(" (capped at {GRID_MAX_ROWS} rows)")
+        } else {
+            String::new()
+        };
+        imp.query_output_group.set_title(&format!(
+            "Statement #{stmt_num} — {} rows{cap_note}",
+            grid.rows.len()
+        ));
+
+        if !grid.columns.is_empty() {
+            let header = adw::ActionRow::builder()
+                .title("Columns")
+                .subtitle(glib::markup_escape_text(&grid.columns.join(" | ")))
+                .build();
+            imp.query_output_group.add(&header);
+            imp.output_rows.borrow_mut().push(header);
+        }
+
+        for r in grid.rows.iter().take(50) {
+            let line = r.iter().map(format_cell).collect::<Vec<_>>().join(" | ");
+            let row = adw::ActionRow::builder()
+                .title(glib::markup_escape_text(&line))
+                .title_selectable(true)
+                .build();
+            imp.query_output_group.add(&row);
+            imp.output_rows.borrow_mut().push(row);
+        }
+    }
+
+    fn run_explain_async(&self) {
+        let Some(cfg) = self.imp().active_config.borrow().clone() else {
+            self.imp()
+                .toast_overlay
+                .add_toast(adw::Toast::new("Configure a connection first"));
+            return;
+        };
+        let password = self.imp().active_password.borrow().clone();
+        let sql = self.sql_editor_text();
+
+        let obj = self.clone();
+        glib::spawn_future_local(async move {
+            let handle =
+                gio::spawn_blocking(move || run_explain_analyze_blocking(&cfg, password.as_deref(), &sql));
+
+            match handle.await {
+                Ok(Ok(lines)) => {
+                    obj.clear_output_rows();
+                    obj.imp()
+                        .query_output_group
+                        .set_title("EXPLAIN (ANALYZE, BUFFERS)");
+                    for line in lines {
+                        let row = adw::ActionRow::builder()
+                            .title(glib::markup_escape_text(&line))
+                            .title_selectable(true)
+                            .build();
+                        obj.imp().query_output_group.add(&row);
+                        obj.imp().output_rows.borrow_mut().push(row);
+                    }
+                }
+                Ok(Err(err_msg)) => {
+                    obj.imp()
+                        .toast_overlay
+                        .add_toast(adw::Toast::new(&format!("EXPLAIN failed: {err_msg}")));
+                }
+                Err(join_err) => {
+                    obj.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
+                        "EXPLAIN worker failed: {join_err:?}"
+                    )));
+                }
+            }
+        });
+    }
+
+    fn refresh_sessions_async(&self) {
+        let Some(cfg) = self.imp().active_config.borrow().clone() else {
+            self.imp()
+                .toast_overlay
+                .add_toast(adw::Toast::new("Configure a connection first"));
+            return;
+        };
+        let password = self.imp().active_password.borrow().clone();
+
+        let obj = self.clone();
+        glib::spawn_future_local(async move {
+            let handle =
+                gio::spawn_blocking(move || fetch_active_sessions_blocking(&cfg, password.as_deref()));
+
+            match handle.await {
+                Ok(Ok(sessions)) => {
+                    obj.render_sessions(&sessions);
+                }
+                Ok(Err(err_msg)) => {
+                    obj.imp()
+                        .toast_overlay
+                        .add_toast(adw::Toast::new(&format!("Sessions failed: {err_msg}")));
+                }
+                Err(join_err) => {
+                    obj.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
+                        "Sessions worker failed: {join_err:?}"
+                    )));
+                }
+            }
+        });
+    }
+
+    fn render_sessions(&self, sessions: &[ActiveSessionInfo]) {
+        let imp = self.imp();
+        for row in imp.session_rows.borrow_mut().drain(..) {
+            imp.sessions_group.remove(&row);
+        }
+        imp.sessions_group
+            .set_title(&format!("Active Sessions and Locks ({})", sessions.len()));
+
+        for s in sessions {
+            let state = s.state.as_deref().unwrap_or("unknown");
+            let wait = match (&s.wait_event_type, &s.wait_event) {
+                (Some(wt), Some(we)) => format!(" • wait: {wt}/{we}"),
+                _ => String::new(),
+            };
+            let blockers = if s.blocked_by_pids.is_empty() {
+                String::new()
+            } else {
+                format!(" • BLOCKED BY {:?}", s.blocked_by_pids)
+            };
+            let query = s.query.as_deref().unwrap_or("<idle>");
+
+            let row = adw::ActionRow::builder()
+                .title(glib::markup_escape_text(&format!(
+                    "PID {} ({}) — {state}{wait}{blockers}",
+                    s.pid, s.user
+                )))
+                .subtitle(glib::markup_escape_text(query))
+                .subtitle_selectable(true)
+                .build();
+            imp.sessions_group.add(&row);
+            imp.session_rows.borrow_mut().push(row);
+        }
     }
 
     fn open_connection_dialog(&self) {
@@ -462,6 +767,7 @@ impl PgwatchWindow {
         let imp = self.imp();
         imp.status_page.set_visible(false);
         imp.inspector_box.set_visible(true);
+        imp.sql_box.set_visible(true);
 
         for row in imp.column_rows.borrow_mut().drain(..) {
             imp.columns_group.remove(&row);
@@ -513,7 +819,7 @@ impl PgwatchWindow {
 
         if let Some(grid) = preview {
             let cap_note = if grid.truncated {
-                format!(" (capped at {} rows)", GRID_MAX_ROWS)
+                format!(" (capped at {GRID_MAX_ROWS} rows)")
             } else {
                 String::new()
             };
@@ -530,15 +836,7 @@ impl PgwatchWindow {
             imp.preview_rows.borrow_mut().push(header_row);
 
             for r in grid.rows.iter().take(25) {
-                let formatted = r
-                    .iter()
-                    .map(|cell| match cell {
-                        Some(s) if s.is_empty() => "\"\"".to_string(),
-                        Some(s) => s.clone(),
-                        None => "NULL".to_string(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" | ");
+                let formatted = r.iter().map(format_cell).collect::<Vec<_>>().join(" | ");
                 let row = adw::ActionRow::builder()
                     .title(glib::markup_escape_text(&formatted))
                     .build();
@@ -557,6 +855,7 @@ impl PgwatchWindow {
 
         match &*imp.active_config.borrow() {
             Some(cfg) => {
+                imp.sql_box.set_visible(true);
                 let ro_tag = if cfg.read_only { " [Read-Only]" } else { "" };
                 let row = adw::ActionRow::builder()
                     .title(glib::markup_escape_text(&cfg.name))
@@ -570,13 +869,12 @@ impl PgwatchWindow {
 
                 imp.status_page.set_title("Connected Workspace");
                 imp.status_page.set_description(Some(&format!(
-                    "Target {}{ro_tag} • Grid cap: {} rows (chunks of {})",
-                    cfg.display_target(),
-                    GRID_MAX_ROWS,
-                    GRID_BATCH_SIZE
+                    "Target {}{ro_tag} • Grid cap: {GRID_MAX_ROWS} rows (chunks of {GRID_BATCH_SIZE})",
+                    cfg.display_target()
                 )));
             }
             None => {
+                imp.sql_box.set_visible(false);
                 let row = adw::ActionRow::builder()
                     .title("Not Connected")
                     .subtitle("Click the server icon to configure a PostgreSQL target")
