@@ -1,0 +1,8 @@
+[package]
+name = "pgwatch-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+sqlparser = "0.52"
+thiserror = "2"
