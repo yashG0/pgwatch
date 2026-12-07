@@ -28,8 +28,7 @@ use pgwatch_core::{
     classify_statement_risk, execute_text_query_blocking, fetch_active_sessions_blocking,
     fetch_relation_inspector_blocking, fetch_relations_blocking, fetch_schemas_blocking,
     run_explain_analyze_blocking, split_sql_statements, ActiveSessionInfo, ColumnInfo, IndexInfo,
-    PgConnectionConfig, RelationInfo, StatementRisk, TextResultSet, GRID_BATCH_SIZE,
-    GRID_MAX_ROWS,
+    PgConnectionConfig, RelationInfo, StatementRisk, TextResultSet, GRID_MAX_ROWS,
 };
 
 fn format_bytes(bytes: i64) -> String {
@@ -718,6 +717,14 @@ impl PgwatchWindow {
             imp.schema_group.add(&row);
             imp.schema_rows.borrow_mut().push(row);
         }
+
+        if let Some(default_schema) = schemas
+            .iter()
+            .find(|s| s.as_str() == "public")
+            .or_else(|| schemas.first())
+        {
+            self.load_relations_for_schema(default_schema);
+        }
     }
 
     fn load_relations_for_schema(&self, schema: &str) {
@@ -916,6 +923,7 @@ impl PgwatchWindow {
 
         match &*imp.active_config.borrow() {
             Some(cfg) => {
+                imp.status_page.set_visible(false);
                 imp.sql_box.set_visible(true);
                 let ro_tag = if cfg.read_only { " [Read-Only]" } else { "" };
                 let row = adw::ActionRow::builder()
@@ -927,14 +935,9 @@ impl PgwatchWindow {
                     .build();
                 imp.connection_group.add(&row);
                 *imp.conn_row.borrow_mut() = Some(row);
-
-                imp.status_page.set_title("Connected Workspace");
-                imp.status_page.set_description(Some(&format!(
-                    "Target {}{ro_tag} • Grid cap: {GRID_MAX_ROWS} rows (chunks of {GRID_BATCH_SIZE})",
-                    cfg.display_target()
-                )));
             }
             None => {
+                imp.status_page.set_visible(true);
                 imp.sql_box.set_visible(false);
                 let row = adw::ActionRow::builder()
                     .title("Not Connected")
