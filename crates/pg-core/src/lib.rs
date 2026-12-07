@@ -354,6 +354,64 @@ pub fn fetch_relation_inspector_blocking(
     })
 }
 
+
+
+/// Runs `EXPLAIN (ANALYZE, BUFFERS)` on `sql` on a worker thread and returns plan lines.
+pub fn run_explain_analyze_blocking(
+    cfg: &PgConnectionConfig,
+    password: Option<&str>,
+    sql: &str,
+) -> Result<Vec<String>, String> {
+    let sql_owned = sql.to_string();
+    let rt = tokio::runtime::Runtime::new().map_err(|e| format!("Tokio runtime error: {e}"))?;
+    rt.block_on(async move {
+        let client = connect_postgres(cfg, password)
+            .await
+            .map_err(|e| e.to_string())?;
+        run_explain_analyze(&client, &sql_owned)
+            .await
+            .map_err(|e| e.to_string())
+    })
+}
+
+
+/// Executes a single SQL statement in text mode with batched streaming (`GRID_BATCH_SIZE`),
+/// enforcing `GRID_MAX_ROWS` on a worker thread.
+pub fn execute_text_query_blocking(
+    cfg: &PgConnectionConfig,
+    password: Option<&str>,
+    sql: &str,
+) -> Result<TextResultSet, String> {
+    let sql_owned = sql.to_string();
+    let rt = tokio::runtime::Runtime::new().map_err(|e| format!("Tokio runtime error: {e}"))?;
+    rt.block_on(async move {
+        let client = connect_postgres(cfg, password)
+            .await
+            .map_err(|e| e.to_string())?;
+        execute_text_query_batched(&client, &sql_owned, |_| {})
+            .await
+            .map_err(|e| e.to_string())
+    })
+}
+
+
+
+/// Fetches active PostgreSQL sessions and blocking PIDs on a worker thread.
+pub fn fetch_active_sessions_blocking(
+    cfg: &PgConnectionConfig,
+    password: Option<&str>,
+) -> Result<Vec<ActiveSessionInfo>, String> {
+    let rt = tokio::runtime::Runtime::new().map_err(|e| format!("Tokio runtime error: {e}"))?;
+    rt.block_on(async move {
+        let client = connect_postgres(cfg, password)
+            .await
+            .map_err(|e| e.to_string())?;
+        list_active_sessions(&client)
+            .await
+            .map_err(|e| e.to_string())
+    })
+}
+
 /// Lists tables, views, and materialized views inside `schema`.
 pub async fn list_relations(
     client: &Client,
@@ -644,7 +702,8 @@ mod tests {
         assert_eq!(GRID_BATCH_SIZE, 500);
         assert_eq!(GRID_MAX_ROWS, 10_000);
     }
-#[test]
+
+    #[test]
     fn preserves_null_and_empty_string_distinction() {
         let null_val: Option<String> = None;
         let empty_val: Option<String> = Some(String::new());
@@ -653,4 +712,3 @@ mod tests {
         assert_eq!(empty_val.as_deref(), Some(""));
     }
 }
-

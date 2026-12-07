@@ -132,6 +132,68 @@
                             </child>
                           </object>
                         </child>
+
+                        <child>
+                          <object class="GtkBox" id="sql_box">
+                            <property name="orientation">vertical</property>
+                            <property name="spacing">10</property>
+                            <property name="visible">False</property>
+                            <child>
+                              <object class="AdwPreferencesGroup">
+                                <property name="title" translatable="yes">SQL Query and Plan</property>
+                                <child>
+                                  <object class="GtkFrame">
+                                    <child>
+                                      <object class="GtkTextView" id="sql_text_view">
+                                        <property name="height-request">120</property>
+                                        <property name="monospace">True</property>
+                                        <property name="top-margin">8</property>
+                                        <property name="bottom-margin">8</property>
+                                        <property name="left-margin">8</property>
+                                        <property name="right-margin">8</property>
+                                      </object>
+                                    </child>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkBox">
+                                    <property name="orientation">horizontal</property>
+                                    <property name="spacing">8</property>
+                                    <property name="margin-top">8</property>
+                                    <child>
+                                      <object class="GtkButton" id="run_sql_button">
+                                        <property name="label" translatable="yes">Run Query</property>
+                                        <style>
+                                          <class name="suggested-action"/>
+                                        </style>
+                                      </object>
+                                    </child>
+                                    <child>
+                                      <object class="GtkButton" id="explain_sql_button">
+                                        <property name="label" translatable="yes">EXPLAIN (ANALYZE, BUFFERS)</property>
+                                      </object>
+                                    </child>
+                                    <child>
+                                      <object class="GtkButton" id="refresh_sessions_button">
+                                        <property name="label" translatable="yes">Active Sessions</property>
+                                      </object>
+                                    </child>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwPreferencesGroup" id="query_output_group">
+                                <property name="title" translatable="yes">Query / Plan Output</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwPreferencesGroup" id="sessions_group">
+                                <property name="title" translatable="yes">Active Sessions and Locks</property>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
                       </object>
                     </property>
                   </object>
