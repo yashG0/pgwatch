@@ -1,22 +1,7 @@
 <div align="center">
-  <svg xmlns="http://www.w3.org/2000/svg" width="84" height="84" viewBox="0 0 84 84" role="img" aria-label="PgWatch Logo">
-    <defs>
-      <linearGradient id="pgwatchBadgeGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-        <stop offset="0%" stop-color="#3584e4" />
-        <stop offset="100%" stop-color="#1a5fb4" />
-      </linearGradient>
-      <linearGradient id="pgwatchDialGrad" x1="0%" y1="0%" x2="0%" y2="100%">
-        <stop offset="0%" stop-color="#ffffff" stop-opacity="0.98" />
-        <stop offset="100%" stop-color="#e5f0ff" stop-opacity="0.92" />
-      </linearGradient>
-    </defs>
-    <rect x="6" y="6" width="72" height="72" rx="18" fill="url(#pgwatchBadgeGrad)" />
-    <circle cx="42" cy="43" r="19" fill="none" stroke="url(#pgwatchDialGrad)" stroke-width="3.6" />
-    <path d="M 27 33 A 18 18 0 0 1 56 32" fill="none" stroke="#99c1f1" stroke-width="2.6" stroke-linecap="round" />
-    <line x1="42" y1="43" x2="42" y2="32" stroke="#ffffff" stroke-width="3.4" stroke-linecap="round" />
-    <line x1="42" y1="43" x2="51" y2="48" stroke="#99c1f1" stroke-width="3.4" stroke-linecap="round" />
-    <circle cx="42" cy="43" r="3.2" fill="#ffffff" />
-  </svg>
+  <p align="center">
+    <img src="data/icons/hicolor/scalable/apps/me.yashgaurkar.PgWatch.svg" width="84" height="84" alt="PgWatch Logo" />
+  </p>
 
   <h1>PgWatch</h1>
   <p><strong>Inspect PostgreSQL catalogs, analyze query plans, monitor sessions and locks, and run guarded SQL natively on GNOME.</strong></p>
