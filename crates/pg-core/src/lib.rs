@@ -192,6 +192,8 @@ pub struct RelationInfo {
     pub name: String,
     pub kind: String,
     pub total_bytes: i64,
+    pub estimated_rows: Option<i64>,
+    pub stats_updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,11 +206,20 @@ pub struct ColumnInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstraintInfo {
+    pub name: String,
+    pub kind: String,
+    pub definition: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexInfo {
     pub name: String,
     pub definition: String,
     pub is_unique: bool,
     pub is_primary: bool,
+    pub columns: String,
+    pub access_method: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -370,11 +381,29 @@ impl PgSession {
         })
     }
 
+    pub fn fetch_all_relations_blocking(&self) -> Result<Vec<RelationInfo>, String> {
+        let client = Arc::clone(&self.client);
+        runtime()?.block_on(async move {
+            let guard = client.lock().await;
+            list_all_relations(&guard)
+                .await
+                .map_err(|error| error.classified_message())
+        })
+    }
+
     pub fn fetch_relation_inspector_blocking(
         &self,
         schema: &str,
         relation: &str,
-    ) -> Result<(Vec<ColumnInfo>, Vec<IndexInfo>, Option<TextResultSet>), String> {
+    ) -> Result<
+        (
+            Vec<ColumnInfo>,
+            Vec<ConstraintInfo>,
+            Vec<IndexInfo>,
+            Result<TextResultSet, String>,
+        ),
+        String,
+    > {
         let client = Arc::clone(&self.client);
         let schema = schema.to_string();
         let relation = relation.to_string();
@@ -383,22 +412,45 @@ impl PgSession {
             let cols = list_columns(&guard, &schema, &relation)
                 .await
                 .map_err(|error| error.classified_message())?;
+            let constraints = list_constraints(&guard, &schema, &relation)
+                .await
+                .map_err(|error| error.classified_message())?;
             let idxs = list_indexes(&guard, &schema, &relation)
                 .await
                 .map_err(|error| error.classified_message())?;
 
             let quoted = format!(
-                "SELECT * FROM \"{}\".\"{}\" LIMIT {}",
-                schema.replace('"', "\"\""),
-                relation.replace('"', "\"\""),
-                INSPECTOR_PREVIEW_LIMIT
+                "SELECT * FROM {} LIMIT {}",
+                qualified_relation_identifier(&schema, &relation),
+                INSPECTOR_PREVIEW_LIMIT + 1
             );
             let preview = execute_simple_text_query(&guard, &quoted, INSPECTOR_PREVIEW_LIMIT)
                 .await
-                .map(Some)
-                .map_err(|error| error.classified_message())?;
+                .map_err(|error| error.classified_message());
 
-            Ok((cols, idxs, preview))
+            Ok((cols, constraints, idxs, preview))
+        })
+    }
+
+    pub fn count_relation_rows_blocking(
+        &self,
+        schema: &str,
+        relation: &str,
+    ) -> Result<i64, String> {
+        let client = Arc::clone(&self.client);
+        let schema = schema.to_string();
+        let relation = relation.to_string();
+        runtime()?.block_on(async move {
+            let guard = client.lock().await;
+            let sql = format!(
+                "SELECT COUNT(*) FROM {}",
+                qualified_relation_identifier(&schema, &relation)
+            );
+            let row = guard
+                .query_one(&sql, &[])
+                .await
+                .map_err(|error| PgCoreError::Postgres(error).classified_message())?;
+            Ok(row.get(0))
         })
     }
 
@@ -718,6 +770,14 @@ pub async fn run_explain_analyze(client: &Client, sql: &str) -> Result<Vec<Strin
     Ok(lines)
 }
 
+fn qualified_relation_identifier(schema: &str, relation: &str) -> String {
+    format!(
+        "\"{}\".\"{}\"",
+        schema.replace('"', "\"\""),
+        relation.replace('"', "\"\"")
+    )
+}
+
 pub async fn list_schemas(client: &Client) -> Result<Vec<String>, PgCoreError> {
     let rows = client
         .query(
@@ -738,6 +798,17 @@ pub async fn list_relations(
     client: &Client,
     schema: &str,
 ) -> Result<Vec<RelationInfo>, PgCoreError> {
+    list_relations_in_schema(client, Some(schema)).await
+}
+
+pub async fn list_all_relations(client: &Client) -> Result<Vec<RelationInfo>, PgCoreError> {
+    list_relations_in_schema(client, None).await
+}
+
+async fn list_relations_in_schema(
+    client: &Client,
+    schema: Option<&str>,
+) -> Result<Vec<RelationInfo>, PgCoreError> {
     let rows = client
         .query(
             "SELECT
@@ -753,12 +824,21 @@ pub async fn list_relations(
                 CASE WHEN c.relkind IN ('r', 'p', 'm')
                     THEN pg_total_relation_size(c.oid)::bigint
                     ELSE 0::bigint
-                END AS total_bytes
+                END AS total_bytes,
+                CASE WHEN c.relkind IN ('r', 'm')
+                    THEN NULLIF(c.reltuples, -1)::bigint
+                    ELSE NULL
+                END AS estimated_rows,
+                GREATEST(s.last_analyze, s.last_autoanalyze)::text AS stats_updated_at
              FROM pg_class c
              JOIN pg_namespace n ON n.oid = c.relnamespace
-             WHERE n.nspname = $1
+             LEFT JOIN pg_stat_all_tables s ON s.relid = c.oid
+             WHERE ($1::text IS NULL OR n.nspname = $1)
+               AND n.nspname NOT IN ('pg_toast', 'information_schema')
+               AND n.nspname NOT LIKE 'pg_temp_%'
+               AND n.nspname NOT LIKE 'pg_toast_temp_%'
                AND c.relkind IN ('r', 'p', 'v', 'm')
-             ORDER BY c.relname",
+             ORDER BY n.nspname, c.relname",
             &[&schema],
         )
         .await?;
@@ -770,6 +850,8 @@ pub async fn list_relations(
             name: r.get(1),
             kind: r.get(2),
             total_bytes: r.get(3),
+            estimated_rows: r.get(4),
+            stats_updated_at: r.get(5),
         })
         .collect())
 }
@@ -815,6 +897,43 @@ pub async fn list_columns(
         .collect())
 }
 
+pub async fn list_constraints(
+    client: &Client,
+    schema: &str,
+    table: &str,
+) -> Result<Vec<ConstraintInfo>, PgCoreError> {
+    let rows = client
+        .query(
+            "SELECT
+                con.conname,
+                CASE con.contype
+                    WHEN 'p' THEN 'PRIMARY KEY'
+                    WHEN 'f' THEN 'FOREIGN KEY'
+                    WHEN 'u' THEN 'UNIQUE'
+                    WHEN 'c' THEN 'CHECK'
+                END AS kind,
+                pg_get_constraintdef(con.oid, true)
+             FROM pg_constraint con
+             JOIN pg_class c ON c.oid = con.conrelid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = $1
+               AND c.relname = $2
+               AND con.contype IN ('p', 'f', 'u', 'c')
+             ORDER BY con.conname",
+            &[&schema, &table],
+        )
+        .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| ConstraintInfo {
+            name: r.get(0),
+            kind: r.get(1),
+            definition: r.get(2),
+        })
+        .collect())
+}
+
 pub async fn list_indexes(
     client: &Client,
     schema: &str,
@@ -826,11 +945,20 @@ pub async fn list_indexes(
                 ic.relname,
                 pg_get_indexdef(i.indexrelid),
                 i.indisunique,
-                i.indisprimary
+                i.indisprimary,
+                array_to_string(
+                    ARRAY(
+                        SELECT pg_get_indexdef(i.indexrelid, position, true)
+                        FROM generate_series(1, i.indnatts::int) AS position
+                    ),
+                    ', '
+                ) AS indexed_columns,
+                am.amname
              FROM pg_index i
              JOIN pg_class tc ON tc.oid = i.indrelid
              JOIN pg_namespace n ON n.oid = tc.relnamespace
              JOIN pg_class ic ON ic.oid = i.indexrelid
+             JOIN pg_am am ON am.oid = ic.relam
              WHERE n.nspname = $1
                AND tc.relname = $2
              ORDER BY ic.relname",
@@ -845,6 +973,8 @@ pub async fn list_indexes(
             definition: r.get(1),
             is_unique: r.get(2),
             is_primary: r.get(3),
+            columns: r.get(4),
+            access_method: r.get(5),
         })
         .collect())
 }
@@ -1042,6 +1172,14 @@ mod tests {
         assert_eq!(parts.len(), 3);
         assert!(parts[1].contains("RETURN x + 1;"));
         assert_eq!(parts[2], "SELECT 2");
+    }
+
+    #[test]
+    fn relation_identifiers_are_quoted_as_single_postgres_identifiers() {
+        assert_eq!(
+            qualified_relation_identifier("odd\"schema", "table.name"),
+            "\"odd\"\"schema\".\"table.name\""
+        );
     }
 
     #[test]

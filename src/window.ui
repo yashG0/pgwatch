@@ -62,12 +62,7 @@
                                 </child>
                                 <child>
                                   <object class="AdwPreferencesGroup" id="schema_group">
-                                    <property name="title" translatable="yes">Schemas</property>
-                                  </object>
-                                </child>
-                                <child>
-                                  <object class="AdwPreferencesGroup" id="relations_group">
-                                    <property name="title" translatable="yes">Tables and Views</property>
+                                    <property name="title" translatable="yes">Schemas and Tables</property>
                                   </object>
                                 </child>
                               </object>
@@ -394,8 +389,20 @@
                                             </child>
 
                                             <child>
+                                              <object class="AdwPreferencesGroup" id="overview_group">
+                                                <property name="title" translatable="yes">Overview</property>
+                                              </object>
+                                            </child>
+
+                                            <child>
                                               <object class="AdwPreferencesGroup" id="columns_group">
                                                 <property name="title" translatable="yes">Columns</property>
+                                              </object>
+                                            </child>
+
+                                            <child>
+                                              <object class="AdwPreferencesGroup" id="constraints_group">
+                                                <property name="title" translatable="yes">Constraints</property>
                                               </object>
                                             </child>
 
@@ -411,7 +418,7 @@
                                                 <property name="spacing">6</property>
                                                 <child>
                                                   <object class="GtkLabel" id="preview_header_label">
-                                                    <property name="label" translatable="yes">Row Preview</property>
+                                                    <property name="label" translatable="yes">Data Preview — first 100 rows; sort loaded rows</property>
                                                     <property name="xalign">0</property>
                                                     <style>
                                                       <class name="heading"/>

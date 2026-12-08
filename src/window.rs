@@ -19,6 +19,7 @@
  */
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Once;
 use std::time::{Duration, Instant};
@@ -28,8 +29,8 @@ use adw::subclass::prelude::*;
 use gtk::{gdk, gio, glib};
 use pgwatch_core::{
     classify_statement_risk, redact_sensitive_sql, split_sql_statements, test_connection_blocking,
-    ActiveSessionInfo, ColumnInfo, IndexInfo, PgConnectionConfig, PgSession, RelationInfo, SslMode,
-    StatementRisk, TextResultSet, GRID_MAX_ROWS,
+    ActiveSessionInfo, ColumnInfo, ConstraintInfo, IndexInfo, PgConnectionConfig, PgSession,
+    RelationInfo, SslMode, StatementRisk, TextResultSet, GRID_MAX_ROWS, INSPECTOR_PREVIEW_LIMIT,
 };
 
 use crate::secrets;
@@ -679,9 +680,9 @@ fn export_grid_to_file(window: &PgwatchWindow, grid_data: &TextResultSet, as_csv
                             )));
                         }
                         Err(err) => {
-                            win.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
-                                "Export failed: {err}"
-                            )));
+                            win.imp()
+                                .toast_overlay
+                                .add_toast(adw::Toast::new(&format!("Export failed: {err}")));
                         }
                     }
                 }
@@ -980,7 +981,44 @@ fn initial_column_width(grid_data: &TextResultSet, column: usize, title: &str) -
     (title.chars().count().max(widest_value) as i32 * 8 + 32).clamp(120, 360)
 }
 
-fn build_result_table(grid_data: &TextResultSet, max_render_rows: usize) -> gtk::Grid {
+fn sort_preview_rows(source: &TextResultSet, column: usize, descending: bool) -> TextResultSet {
+    let mut sorted = source.clone();
+    let numeric_column = is_numeric_column(source, column);
+    sorted.rows.sort_by(|left, right| {
+        let left_value = left.get(column).and_then(Option::as_deref);
+        let right_value = right.get(column).and_then(Option::as_deref);
+        match (left_value, right_value) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (Some(left), Some(right)) => {
+                let ordering = if numeric_column {
+                    match (left.trim().parse::<f64>(), right.trim().parse::<f64>()) {
+                        (Ok(left), Ok(right)) => left.total_cmp(&right),
+                        (Err(_), Ok(_)) => std::cmp::Ordering::Less,
+                        (Ok(_), Err(_)) => std::cmp::Ordering::Greater,
+                        (Err(_), Err(_)) => left.to_lowercase().cmp(&right.to_lowercase()),
+                    }
+                } else {
+                    left.to_lowercase().cmp(&right.to_lowercase())
+                };
+                if descending {
+                    ordering.reverse()
+                } else {
+                    ordering
+                }
+            }
+        }
+    });
+    sorted
+}
+
+fn build_result_table(
+    grid_data: &TextResultSet,
+    max_render_rows: usize,
+    window: &PgwatchWindow,
+    sorted_column: Option<(usize, bool)>,
+) -> gtk::Grid {
     let table = gtk::Grid::new();
     table.set_halign(gtk::Align::Start);
     table.set_row_homogeneous(false);
@@ -989,11 +1027,23 @@ fn build_result_table(grid_data: &TextResultSet, max_render_rows: usize) -> gtk:
     let render_limit = max_render_rows.min(MAX_GRID_RENDER_ROWS);
 
     for (col_idx, col_name) in grid_data.columns.iter().enumerate() {
-        let lbl = gtk::Label::new(Some(col_name));
-        lbl.set_xalign(0.0);
-        lbl.set_selectable(true);
-        lbl.add_css_class("pg-grid-header");
-        table.attach(&lbl, col_idx as i32, 0, 1, 1);
+        let title = match sorted_column {
+            Some((sorted, descending)) if sorted == col_idx => {
+                format!("{col_name} {}", if descending { "↓" } else { "↑" })
+            }
+            _ => col_name.clone(),
+        };
+        let header = gtk::Button::with_label(&title);
+        header.set_halign(gtk::Align::Fill);
+        header.set_hexpand(true);
+        header.add_css_class("flat");
+        header.add_css_class("pg-grid-header");
+        header.set_tooltip_text(Some(
+            "Sort the loaded preview rows only; this does not sort the full table.",
+        ));
+        let obj = window.clone();
+        header.connect_clicked(move |_| obj.sort_inspector_preview(col_idx));
+        table.attach(&header, col_idx as i32, 0, 1, 1);
     }
 
     for (row_idx, row) in grid_data.rows.iter().take(render_limit).enumerate() {
@@ -1073,8 +1123,6 @@ mod imp {
         #[template_child]
         pub schema_group: TemplateChild<adw::PreferencesGroup>,
         #[template_child]
-        pub relations_group: TemplateChild<adw::PreferencesGroup>,
-        #[template_child]
         pub workspace_title_stack: TemplateChild<gtk::Stack>,
         #[template_child]
         pub workspace_switcher: TemplateChild<adw::ViewSwitcher>,
@@ -1113,7 +1161,11 @@ mod imp {
         #[template_child]
         pub open_in_sql_button: TemplateChild<gtk::Button>,
         #[template_child]
+        pub overview_group: TemplateChild<adw::PreferencesGroup>,
+        #[template_child]
         pub columns_group: TemplateChild<adw::PreferencesGroup>,
+        #[template_child]
+        pub constraints_group: TemplateChild<adw::PreferencesGroup>,
         #[template_child]
         pub indexes_group: TemplateChild<adw::PreferencesGroup>,
         #[template_child]
@@ -1145,11 +1197,25 @@ mod imp {
         pub selected_schema: RefCell<Option<String>>,
         pub all_relations: RefCell<Vec<RelationInfo>>,
         pub inspected_relation: RefCell<Option<RelationInfo>>,
+        pub expanded_schemas: RefCell<std::collections::HashSet<String>>,
+        pub explorer_request_id: Cell<u64>,
+        pub inspector_request_id: Cell<u64>,
+        pub relation_metadata_loading: Cell<bool>,
+        pub preview_result: RefCell<Option<TextResultSet>>,
+        pub preview_sort: Cell<Option<(usize, bool)>>,
+        pub exact_count_row: RefCell<Option<adw::ActionRow>>,
+        pub exact_count_button: RefCell<Option<gtk::Button>>,
+        pub exact_count_in_flight: Cell<bool>,
+        pub exact_count_cancel_requested: Cell<bool>,
+        pub exact_count_generation: Cell<u64>,
+        pub sql_query_in_flight: Cell<bool>,
         pub(super) history_entries: RefCell<Vec<QueryHistoryEntry>>,
         pub conn_row: RefCell<Option<adw::ActionRow>>,
-        pub schema_rows: RefCell<Vec<adw::ActionRow>>,
-        pub relation_rows: RefCell<Vec<adw::ActionRow>>,
+        pub schema_expander_rows: RefCell<Vec<adw::ExpanderRow>>,
+        pub schema_empty_row: RefCell<Option<adw::ActionRow>>,
+        pub overview_rows: RefCell<Vec<adw::ActionRow>>,
         pub column_rows: RefCell<Vec<adw::ActionRow>>,
+        pub constraint_rows: RefCell<Vec<adw::ActionRow>>,
         pub index_rows: RefCell<Vec<adw::ActionRow>>,
         pub session_store: RefCell<Option<gio::ListStore>>,
         pub session_last_refreshed: RefCell<Option<String>>,
@@ -1173,7 +1239,6 @@ mod imp {
                 sidebar_search_entry: TemplateChild::default(),
                 connection_group: TemplateChild::default(),
                 schema_group: TemplateChild::default(),
-                relations_group: TemplateChild::default(),
                 workspace_title_stack: TemplateChild::default(),
                 workspace_switcher: TemplateChild::default(),
                 workspace_title: TemplateChild::default(),
@@ -1193,7 +1258,9 @@ mod imp {
                 query_result_scroller: TemplateChild::default(),
                 inspector_title_label: TemplateChild::default(),
                 open_in_sql_button: TemplateChild::default(),
+                overview_group: TemplateChild::default(),
                 columns_group: TemplateChild::default(),
+                constraints_group: TemplateChild::default(),
                 indexes_group: TemplateChild::default(),
                 preview_header_label: TemplateChild::default(),
                 preview_grid_scroller: TemplateChild::default(),
@@ -1215,11 +1282,25 @@ mod imp {
                 selected_schema: RefCell::new(None),
                 all_relations: RefCell::new(Vec::new()),
                 inspected_relation: RefCell::new(None),
+                expanded_schemas: RefCell::new(std::collections::HashSet::new()),
+                explorer_request_id: Cell::new(0),
+                inspector_request_id: Cell::new(0),
+                relation_metadata_loading: Cell::new(false),
+                preview_result: RefCell::new(None),
+                preview_sort: Cell::new(None),
+                exact_count_row: RefCell::new(None),
+                exact_count_button: RefCell::new(None),
+                exact_count_in_flight: Cell::new(false),
+                exact_count_cancel_requested: Cell::new(false),
+                exact_count_generation: Cell::new(0),
+                sql_query_in_flight: Cell::new(false),
                 history_entries: RefCell::new(Vec::new()),
                 conn_row: RefCell::new(None),
-                schema_rows: RefCell::new(Vec::new()),
-                relation_rows: RefCell::new(Vec::new()),
+                schema_expander_rows: RefCell::new(Vec::new()),
+                schema_empty_row: RefCell::new(None),
+                overview_rows: RefCell::new(Vec::new()),
                 column_rows: RefCell::new(Vec::new()),
+                constraint_rows: RefCell::new(Vec::new()),
                 index_rows: RefCell::new(Vec::new()),
                 session_store: RefCell::new(None),
                 session_last_refreshed: RefCell::new(None),
@@ -1265,8 +1346,9 @@ mod imp {
 
             self.query_status_pill.add_css_class("pg-pill");
             self.query_status_pill.add_css_class("pg-pill-accent");
-            self.run_sql_button
-                .set_tooltip_text(Some("Run Query (Ctrl+Enter — runs selection if highlighted)"));
+            self.run_sql_button.set_tooltip_text(Some(
+                "Run Query (Ctrl+Enter — runs selection if highlighted)",
+            ));
 
             // Insert live Cancel button right next to Run Query (hidden until a query runs)
             let cancel_btn = gtk::Button::builder()
@@ -1361,13 +1443,14 @@ mod imp {
                 }
             ));
 
-            self.sidebar_search_entry.connect_search_changed(glib::clone!(
-                #[weak]
-                obj,
-                move |_| {
-                    obj.schedule_sidebar_filter();
-                }
-            ));
+            self.sidebar_search_entry
+                .connect_search_changed(glib::clone!(
+                    #[weak]
+                    obj,
+                    move |_| {
+                        obj.schedule_sidebar_filter();
+                    }
+                ));
 
             self.run_sql_button.connect_clicked(glib::clone!(
                 #[weak]
@@ -1624,6 +1707,7 @@ impl PgwatchWindow {
 
     fn set_query_running(&self, running: bool) {
         let imp = self.imp();
+        imp.sql_query_in_flight.set(running);
         imp.run_sql_button.set_sensitive(!running);
         if let Some(ref cancel_btn) = *imp.cancel_sql_button.borrow() {
             cancel_btn.set_visible(running);
@@ -1670,7 +1754,7 @@ impl PgwatchWindow {
             let empty_row = adw::ActionRow::builder()
                 .title("No queries run yet")
                 .subtitle(
-                    "Executed SQL statements and EXPLAIN plans appear here with date & time.",
+                    "Executed SQL statements and EXPLAIN plans appear here with date and time.",
                 )
                 .use_markup(false)
                 .activatable(false)
@@ -1681,11 +1765,7 @@ impl PgwatchWindow {
         }
 
         for entry in entries.iter() {
-            let compact_sql = entry
-                .sql
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
+            let compact_sql = entry.sql.split_whitespace().collect::<Vec<_>>().join(" ");
             let row = adw::ActionRow::builder()
                 .title(&compact_sql)
                 .title_lines(2)
@@ -1886,6 +1966,9 @@ impl PgwatchWindow {
 
     fn mark_disconnected_with_error(&self, err_msg: Option<String>) {
         let imp = self.imp();
+        if imp.exact_count_in_flight.get() {
+            self.cancel_exact_count_async();
+        }
         imp.is_connected.set(false);
         imp.is_connecting.set(false);
         self.stop_session_auto_refresh_timer();
@@ -1897,6 +1980,32 @@ impl PgwatchWindow {
         *imp.selected_schema.borrow_mut() = None;
         imp.all_relations.borrow_mut().clear();
         *imp.inspected_relation.borrow_mut() = None;
+        imp.expanded_schemas.borrow_mut().clear();
+        imp.explorer_request_id
+            .set(imp.explorer_request_id.get().wrapping_add(1));
+        imp.inspector_request_id
+            .set(imp.inspector_request_id.get().wrapping_add(1));
+        imp.relation_metadata_loading.set(false);
+        imp.preview_result.borrow_mut().take();
+        imp.preview_sort.set(None);
+        imp.exact_count_row.borrow_mut().take();
+        imp.exact_count_button.borrow_mut().take();
+        imp.exact_count_in_flight.set(false);
+        imp.exact_count_cancel_requested.set(false);
+        imp.exact_count_generation
+            .set(imp.exact_count_generation.get().wrapping_add(1));
+        for row in imp.overview_rows.borrow_mut().drain(..) {
+            imp.overview_group.remove(&row);
+        }
+        for row in imp.column_rows.borrow_mut().drain(..) {
+            imp.columns_group.remove(&row);
+        }
+        for row in imp.constraint_rows.borrow_mut().drain(..) {
+            imp.constraints_group.remove(&row);
+        }
+        for row in imp.index_rows.borrow_mut().drain(..) {
+            imp.indexes_group.remove(&row);
+        }
         imp.sql_catalog.set_schemas(Vec::new());
         imp.sql_catalog.set_relations(Vec::new());
         imp.open_in_sql_button.set_sensitive(false);
@@ -1949,6 +2058,12 @@ impl PgwatchWindow {
     }
 
     fn run_sql_statements(&self) {
+        if self.imp().exact_count_in_flight.get() {
+            self.imp().toast_overlay.add_toast(adw::Toast::new(
+                "Wait for the exact row count to finish or cancel it first.",
+            ));
+            return;
+        }
         let Some(session) = self.imp().active_session.borrow().clone() else {
             self.imp().toast_overlay.add_toast(adw::Toast::new(
                 "Not connected to PostgreSQL. Connect or test connection first.",
@@ -2319,9 +2434,7 @@ impl PgwatchWindow {
             .title("Username")
             .text(&default_cfg.user)
             .build();
-        let pass_row = adw::PasswordEntryRow::builder()
-            .title("Password")
-            .build();
+        let pass_row = adw::PasswordEntryRow::builder().title("Password").build();
         if let Some(ref pw) = *self.imp().active_password.borrow() {
             pass_row.set_text(pw);
         } else if let Some(ref pw) = saved_conn.legacy_password {
@@ -2619,18 +2732,8 @@ impl PgwatchWindow {
                                 obj_cb.imp().split_view.set_show_content(true);
                             }
 
-                            *obj_cb.imp().all_schemas.borrow_mut() = schemas.clone();
-                            obj_cb.imp().sql_catalog.set_schemas(schemas.clone());
                             obj_cb.render_connection_status();
-                            obj_cb.apply_sidebar_filter();
-
-                            if let Some(default_schema) = schemas
-                                .iter()
-                                .find(|s| s.as_str() == "public")
-                                .or_else(|| schemas.first())
-                            {
-                                obj_cb.load_relations_for_schema(default_schema);
-                            }
+                            obj_cb.replace_explorer_schemas(schemas.clone());
 
                             dlg_cb.close();
                             obj_cb
@@ -2818,17 +2921,8 @@ impl PgwatchWindow {
                         obj.imp().split_view.set_show_content(true);
                     }
                     *obj.imp().last_conn_error.borrow_mut() = None;
-                    *obj.imp().all_schemas.borrow_mut() = schemas.clone();
-                    obj.imp().sql_catalog.set_schemas(schemas.clone());
                     obj.render_connection_status();
-                    obj.apply_sidebar_filter();
-                    if let Some(default_schema) = schemas
-                        .iter()
-                        .find(|s| s.as_str() == "public")
-                        .or_else(|| schemas.first())
-                    {
-                        obj.load_relations_for_schema(default_schema);
-                    }
+                    obj.replace_explorer_schemas(schemas.clone());
                     obj.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
                         "Connected to {target} ({} schemas)",
                         schemas.len()
@@ -2841,9 +2935,8 @@ impl PgwatchWindow {
                         .add_toast(adw::Toast::new(&format!("Connection failed: {err_msg}")));
                 }
                 Err(join_err) => {
-                    let msg = format!(
-                        "worker/runtime: background connection task failed: {join_err:?}"
-                    );
+                    let msg =
+                        format!("worker/runtime: background connection task failed: {join_err:?}");
                     obj.mark_disconnected_with_error(Some(msg.clone()));
                     obj.imp().toast_overlay.add_toast(adw::Toast::new(&msg));
                 }
@@ -2857,17 +2950,38 @@ impl PgwatchWindow {
         let active_schema = imp.selected_schema.borrow().clone();
         let active_rel = imp.inspected_relation.borrow().clone();
 
-        for row in imp.schema_rows.borrow_mut().drain(..) {
+        for row in imp.schema_expander_rows.borrow_mut().drain(..) {
+            imp.schema_group.remove(&row);
+        }
+        if let Some(row) = imp.schema_empty_row.borrow_mut().take() {
             imp.schema_group.remove(&row);
         }
 
         let all_schemas = imp.all_schemas.borrow();
+        let all_relations = imp.all_relations.borrow();
+        let mut relations_by_schema: BTreeMap<&str, Vec<&RelationInfo>> = BTreeMap::new();
+        for relation in all_relations.iter() {
+            relations_by_schema
+                .entry(relation.schema.as_str())
+                .or_default()
+                .push(relation);
+        }
         let mut matching_schemas: Vec<&String> = all_schemas
             .iter()
-            .filter(|s| q.is_empty() || s.to_lowercase().contains(&q))
+            .filter(|schema| {
+                q.is_empty()
+                    || schema.to_lowercase().contains(&q)
+                    || relations_by_schema
+                        .get(schema.as_str())
+                        .is_some_and(|relations| {
+                            relations.iter().any(|relation| {
+                                relation.name.to_lowercase().contains(&q)
+                                    || relation.kind.to_lowercase().contains(&q)
+                            })
+                        })
+            })
             .collect();
 
-        // Keep `public` and user schemas above system catalogs (`pg_catalog`).
         matching_schemas.sort_by_key(|s| {
             if s.as_str() == "public" {
                 (0, s.as_str())
@@ -2879,18 +2993,34 @@ impl PgwatchWindow {
         });
 
         let total_schemas = matching_schemas.len();
+        let mut rendered_table_rows = 0;
         imp.schema_group
-            .set_title(&format!("Schemas ({total_schemas})"));
+            .set_title(&format!("Schemas and Tables ({total_schemas})"));
 
         for schema in matching_schemas.into_iter().take(MAX_SIDEBAR_RENDER_ROWS) {
             let is_selected = active_schema.as_deref() == Some(schema.as_str());
             let is_system = schema.starts_with("pg_");
+            let schema_matches_search = q.is_empty() || schema.to_lowercase().contains(&q);
+            let matching_relations = relations_by_schema
+                .get(schema.as_str())
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|relation| {
+                    schema_matches_search
+                        || relation.name.to_lowercase().contains(&q)
+                        || relation.kind.to_lowercase().contains(&q)
+                })
+                .collect::<Vec<_>>();
+            let has_table_match = !q.is_empty() && !matching_relations.is_empty();
+            let is_expanded =
+                imp.expanded_schemas.borrow().contains(schema.as_str()) || has_table_match;
 
-            let row = adw::ActionRow::builder()
+            let row = adw::ExpanderRow::builder()
                 .title(schema)
                 .title_lines(1)
                 .use_markup(false)
-                .activatable(true)
+                .expanded(is_expanded)
                 .build();
 
             let icon = gtk::Image::from_icon_name(if is_selected {
@@ -2920,159 +3050,304 @@ impl PgwatchWindow {
                 row.add_suffix(&check);
             }
 
+            if is_expanded {
+                if matching_relations.is_empty() && imp.relation_metadata_loading.get() {
+                    let loading = adw::ActionRow::builder()
+                        .title("Loading tables and views…")
+                        .use_markup(false)
+                        .activatable(false)
+                        .build();
+                    loading.add_css_class("dim-label");
+                    row.add_row(&loading);
+                } else if matching_relations.is_empty() {
+                    let empty = adw::ActionRow::builder()
+                        .title(if q.is_empty() {
+                            "No tables or views"
+                        } else {
+                            "No matching tables or views"
+                        })
+                        .use_markup(false)
+                        .activatable(false)
+                        .build();
+                    empty.add_css_class("dim-label");
+                    row.add_row(&empty);
+                } else {
+                    let visible_count = MAX_SIDEBAR_RENDER_ROWS
+                        .saturating_sub(rendered_table_rows)
+                        .min(matching_relations.len());
+                    for relation in matching_relations.iter().take(visible_count) {
+                        let size_summary = match relation.kind.as_str() {
+                            "view" => "view".to_string(),
+                            "partitioned_table" => "partitioned table".to_string(),
+                            _ => format!(
+                                "{} · {}",
+                                relation.kind,
+                                format_bytes(relation.total_bytes)
+                            ),
+                        };
+                        let table_row = adw::ActionRow::builder()
+                            .title(&relation.name)
+                            .title_lines(1)
+                            .subtitle(size_summary)
+                            .subtitle_lines(1)
+                            .use_markup(false)
+                            .activatable(true)
+                            .build();
+
+                        let icon_name = match relation.kind.as_str() {
+                            "view" | "materialized_view" => "view-reveal-symbolic",
+                            _ => "view-grid-symbolic",
+                        };
+                        let table_icon = gtk::Image::from_icon_name(icon_name);
+                        let is_inspected = active_rel.as_ref().is_some_and(|selected| {
+                            selected.schema == relation.schema && selected.name == relation.name
+                        });
+                        table_icon.add_css_class(if is_inspected { "accent" } else { "dim-label" });
+                        table_row.add_prefix(&table_icon);
+                        if is_inspected {
+                            table_row.add_css_class("pg-sidebar-active");
+                        }
+
+                        let run_button =
+                            gtk::Button::from_icon_name("media-playback-start-symbolic");
+                        run_button.add_css_class("flat");
+                        run_button.add_css_class("circular");
+                        run_button.set_valign(gtk::Align::Center);
+                        run_button.set_tooltip_text(Some("Query the first 100 rows in SQL Editor"));
+                        let relation_for_sql = (*relation).clone();
+                        let obj_for_sql = self.clone();
+                        run_button.connect_clicked(move |_| {
+                            let sql = format!(
+                                "SELECT *\nFROM \"{}\".\"{}\"\nLIMIT 100;",
+                                relation_for_sql.schema.replace('"', "\"\""),
+                                relation_for_sql.name.replace('"', "\"\"")
+                            );
+                            obj_for_sql.imp().sql_text_view.buffer().set_text(&sql);
+                            obj_for_sql
+                                .imp()
+                                .workspace_stack
+                                .set_visible_child_name("sql");
+                            obj_for_sql.run_sql_statements();
+                        });
+                        table_row.add_suffix(&run_button);
+
+                        let relation_for_inspector = (*relation).clone();
+                        let obj = self.clone();
+                        table_row.connect_activated(move |_| {
+                            obj.inspect_relation_async(&relation_for_inspector);
+                        });
+                        row.add_row(&table_row);
+                    }
+                    rendered_table_rows += visible_count;
+
+                    if visible_count < matching_relations.len() {
+                        let more = adw::ActionRow::builder()
+                            .title(format!(
+                                "Showing {visible_count} of {} matching tables",
+                                matching_relations.len()
+                            ))
+                            .subtitle("Refine the search to narrow down")
+                            .use_markup(false)
+                            .activatable(false)
+                            .build();
+                        more.add_css_class("dim-label");
+                        row.add_row(&more);
+                    }
+                }
+            }
+
             let schema_name = schema.clone();
             let obj = self.clone();
-            row.connect_activated(move |_| {
-                obj.load_relations_for_schema(&schema_name);
+            row.connect_expanded_notify(move |row| {
+                if row.is_expanded() {
+                    obj.imp()
+                        .expanded_schemas
+                        .borrow_mut()
+                        .insert(schema_name.clone());
+                    obj.select_schema(&schema_name);
+                } else {
+                    obj.imp().expanded_schemas.borrow_mut().remove(&schema_name);
+                }
+                obj.apply_sidebar_filter();
             });
+
             imp.schema_group.add(&row);
-            imp.schema_rows.borrow_mut().push(row);
+            imp.schema_expander_rows.borrow_mut().push(row);
         }
 
         if total_schemas > MAX_SIDEBAR_RENDER_ROWS {
-            let more_row = adw::ActionRow::builder()
+            let more = adw::ActionRow::builder()
                 .title(format!(
                     "Showing first {MAX_SIDEBAR_RENDER_ROWS} of {total_schemas} schemas"
                 ))
-                .subtitle("Refine search filter to narrow down")
+                .subtitle("Refine the search to narrow down")
                 .use_markup(false)
                 .activatable(false)
                 .build();
-            more_row.add_css_class("dim-label");
-            imp.schema_group.add(&more_row);
-            imp.schema_rows.borrow_mut().push(more_row);
-        }
-
-        let schema_label = active_schema.unwrap_or_else(|| "none".to_string());
-        for row in imp.relation_rows.borrow_mut().drain(..) {
-            imp.relations_group.remove(&row);
-        }
-
-        let all_relations = imp.all_relations.borrow();
-        let matching_rels: Vec<&RelationInfo> = all_relations
-            .iter()
-            .filter(|rel| {
-                q.is_empty()
-                    || rel.name.to_lowercase().contains(&q)
-                    || rel.kind.to_lowercase().contains(&q)
-            })
-            .collect();
-        let total_rels = matching_rels.len();
-        imp.relations_group.set_title(&format!(
-            "Tables and Views — {schema_label} ({total_rels})"
-        ));
-
-        for rel in matching_rels.into_iter().take(MAX_SIDEBAR_RENDER_ROWS) {
-            let is_inspected = active_rel
-                .as_ref()
-                .is_some_and(|r| r.schema == rel.schema && r.name == rel.name);
-            let row = adw::ActionRow::builder()
-                .title(&rel.name)
-                .title_lines(1)
-                .subtitle(format!("{} • {}", rel.kind, format_bytes(rel.total_bytes)))
-                .subtitle_lines(1)
-                .use_markup(false)
-                .activatable(true)
-                .build();
-
-            let icon_name = match rel.kind.as_str() {
-                "view" | "materialized_view" => "view-reveal-symbolic",
-                _ => "view-grid-symbolic",
-            };
-            let icon = gtk::Image::from_icon_name(icon_name);
-            icon.add_css_class(if is_inspected { "accent" } else { "dim-label" });
-            row.add_prefix(&icon);
-
-            if is_inspected {
-                row.add_css_class("pg-sidebar-active");
-            }
-
-            let run_btn = gtk::Button::from_icon_name("media-playback-start-symbolic");
-            run_btn.add_css_class("flat");
-            run_btn.add_css_class("circular");
-            run_btn.set_valign(gtk::Align::Center);
-            run_btn.set_tooltip_text(Some("Query top 100 rows in SQL Editor"));
-            let rel_for_sql = rel.clone();
-            let obj_for_sql = self.clone();
-            run_btn.connect_clicked(move |_| {
-                let sql = format!(
-                    "SELECT *\nFROM \"{}\".\"{}\"\nLIMIT 100;",
-                    rel_for_sql.schema.replace('"', "\"\""),
-                    rel_for_sql.name.replace('"', "\"\"")
-                );
-                obj_for_sql.imp().sql_text_view.buffer().set_text(&sql);
-                obj_for_sql
-                    .imp()
-                    .workspace_stack
-                    .set_visible_child_name("sql");
-                obj_for_sql.run_sql_statements();
-            });
-            row.add_suffix(&run_btn);
-
-            let rel_clone = rel.clone();
-            let obj = self.clone();
-            row.connect_activated(move |_| {
-                obj.inspect_relation_async(&rel_clone);
-            });
-
-            imp.relations_group.add(&row);
-            imp.relation_rows.borrow_mut().push(row);
-        }
-
-        if total_rels > MAX_SIDEBAR_RENDER_ROWS {
-            let more_row = adw::ActionRow::builder()
-                .title(format!(
-                    "Showing first {MAX_SIDEBAR_RENDER_ROWS} of {total_rels} relations"
-                ))
-                .subtitle("Refine search filter to narrow down")
+            more.add_css_class("dim-label");
+            imp.schema_group.add(&more);
+            imp.schema_empty_row.replace(Some(more));
+        } else if total_schemas == 0 {
+            let empty = adw::ActionRow::builder()
+                .title(if imp.relation_metadata_loading.get() {
+                    "Loading schemas and tables…"
+                } else if q.is_empty() {
+                    "No schemas available"
+                } else {
+                    "No matching schemas or tables"
+                })
                 .use_markup(false)
                 .activatable(false)
                 .build();
-            more_row.add_css_class("dim-label");
-            imp.relations_group.add(&more_row);
-            imp.relation_rows.borrow_mut().push(more_row);
+            empty.add_css_class("dim-label");
+            imp.schema_group.add(&empty);
+            imp.schema_empty_row.replace(Some(empty));
         }
     }
 
-    fn load_relations_for_schema(&self, schema: &str) {
+    fn replace_explorer_schemas(&self, schemas: Vec<String>) {
+        let imp = self.imp();
+        let selected = imp
+            .selected_schema
+            .borrow()
+            .as_ref()
+            .filter(|selected| schemas.contains(selected))
+            .cloned()
+            .or_else(|| {
+                schemas
+                    .iter()
+                    .find(|schema| schema.as_str() == "public")
+                    .or_else(|| schemas.first())
+                    .cloned()
+            });
+
+        *imp.all_schemas.borrow_mut() = schemas.clone();
+        imp.all_relations.borrow_mut().clear();
+        *imp.selected_schema.borrow_mut() = selected.clone();
+        imp.expanded_schemas
+            .borrow_mut()
+            .retain(|schema| schemas.contains(schema));
+        if let Some(schema) = selected {
+            imp.expanded_schemas.borrow_mut().insert(schema);
+        }
+        imp.sql_catalog.set_schemas(schemas);
+        imp.sql_catalog.set_relations(Vec::new());
+        self.apply_sidebar_filter();
+        self.load_all_relations_async();
+    }
+
+    fn select_schema(&self, schema: &str) {
+        let imp = self.imp();
+        *imp.selected_schema.borrow_mut() = Some(schema.to_string());
+        let relation_names = imp
+            .all_relations
+            .borrow()
+            .iter()
+            .filter(|relation| relation.schema == schema)
+            .map(|relation| relation.name.clone())
+            .collect();
+        imp.sql_catalog.set_relations(relation_names);
+    }
+
+    fn load_all_relations_async(&self) {
         let Some(session) = self.imp().active_session.borrow().clone() else {
             return;
         };
-        let schema_owned = schema.to_string();
-        *self.imp().selected_schema.borrow_mut() = Some(schema_owned.clone());
+        let request_id = self.imp().explorer_request_id.get().wrapping_add(1);
+        self.imp().explorer_request_id.set(request_id);
+        self.imp().relation_metadata_loading.set(true);
+        let session_identity = session.identity();
+        self.apply_sidebar_filter();
 
         let obj = self.clone();
         glib::spawn_future_local(async move {
-            let s_arg = schema_owned.clone();
-            let handle = gio::spawn_blocking(move || session.fetch_relations_blocking(&s_arg));
-
+            let handle = gio::spawn_blocking(move || session.fetch_all_relations_blocking());
             match handle.await {
                 Ok(Ok(relations)) => {
-                    let rel_names: Vec<String> =
-                        relations.iter().map(|r| r.name.clone()).collect();
-                    *obj.imp().all_relations.borrow_mut() = relations;
-                    obj.imp().sql_catalog.set_relations(rel_names);
-                    obj.apply_sidebar_filter();
+                    let is_current = obj.imp().explorer_request_id.get() == request_id
+                        && obj
+                            .imp()
+                            .active_session
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|active| {
+                                active.is_same_session_identity(&session_identity)
+                            });
+                    if is_current {
+                        *obj.imp().all_relations.borrow_mut() = relations;
+                        obj.imp().relation_metadata_loading.set(false);
+                        if let Some(schema) = obj.imp().selected_schema.borrow().clone() {
+                            obj.select_schema(&schema);
+                        }
+                        obj.apply_sidebar_filter();
+                    }
                 }
                 Ok(Err(err_msg)) => {
-                    obj.imp()
-                        .toast_overlay
-                        .add_toast(adw::Toast::new(&format!("Failed to list relations: {err_msg}")));
+                    let is_current = obj.imp().explorer_request_id.get() == request_id
+                        && obj
+                            .imp()
+                            .active_session
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|active| {
+                                active.is_same_session_identity(&session_identity)
+                            });
+                    if is_current {
+                        obj.imp().relation_metadata_loading.set(false);
+                        obj.apply_sidebar_filter();
+                        obj.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
+                            "Failed to load database objects: {err_msg}"
+                        )));
+                    }
                 }
                 Err(join_err) => {
-                    obj.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
-                        "worker/runtime: relation task failed: {join_err:?}"
-                    )));
+                    let is_current = obj.imp().explorer_request_id.get() == request_id
+                        && obj
+                            .imp()
+                            .active_session
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|active| {
+                                active.is_same_session_identity(&session_identity)
+                            });
+                    if is_current {
+                        obj.imp().relation_metadata_loading.set(false);
+                        obj.apply_sidebar_filter();
+                        obj.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
+                            "worker/runtime: database object task failed: {join_err:?}"
+                        )));
+                    }
                 }
             }
         });
     }
 
     fn inspect_relation_async(&self, rel: &RelationInfo) {
-        let Some(session) = self.imp().active_session.borrow().clone() else {
+        let imp = self.imp();
+        let Some(session) = imp.active_session.borrow().clone() else {
             return;
         };
+        if imp.exact_count_in_flight.get() {
+            self.cancel_exact_count_async();
+        }
+        let request_id = imp.inspector_request_id.get().wrapping_add(1);
+        imp.inspector_request_id.set(request_id);
+        *imp.inspected_relation.borrow_mut() = Some(rel.clone());
+        *imp.preview_result.borrow_mut() = None;
+        imp.preview_sort.set(None);
+        imp.open_in_sql_button.set_sensitive(false);
+        imp.inspector_title_label
+            .set_text(&format!("Loading {}.{}…", rel.schema, rel.name));
+        imp.preview_grid_scroller.set_child(None::<&gtk::Widget>);
+        self.clear_inspector_sections();
+        self.apply_sidebar_filter();
+        imp.workspace_stack.set_visible_child_name("inspector");
+        if imp.split_view.is_collapsed() {
+            imp.split_view.set_show_content(true);
+        }
+
         let rel_owned = rel.clone();
+        let session_identity = session.identity();
 
         let obj = self.clone();
         glib::spawn_future_local(async move {
@@ -3082,18 +3357,47 @@ impl PgwatchWindow {
             });
 
             match handle.await {
-                Ok(Ok((cols, idxs, preview))) => {
-                    obj.render_relation_inspector(&rel_owned, &cols, &idxs, preview.as_ref());
+                Ok(Ok((cols, constraints, idxs, preview))) => {
+                    if obj.imp().inspector_request_id.get() == request_id
+                        && obj
+                            .imp()
+                            .active_session
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|active| {
+                                active.is_same_session_identity(&session_identity)
+                            })
+                    {
+                        obj.render_relation_inspector(
+                            &rel_owned,
+                            &cols,
+                            &constraints,
+                            &idxs,
+                            preview,
+                        );
+                    }
                 }
                 Ok(Err(err_msg)) => {
-                    obj.imp()
-                        .toast_overlay
-                        .add_toast(adw::Toast::new(&format!("Inspect failed: {err_msg}")));
+                    if obj.imp().inspector_request_id.get() == request_id {
+                        obj.imp()
+                            .toast_overlay
+                            .add_toast(adw::Toast::new(&format!("Inspect failed: {err_msg}")));
+                        obj.imp().inspector_title_label.set_text(&format!(
+                            "Could not load {}.{}",
+                            rel_owned.schema, rel_owned.name
+                        ));
+                    }
                 }
                 Err(join_err) => {
-                    obj.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
-                        "worker/runtime: inspector task failed: {join_err:?}"
-                    )));
+                    if obj.imp().inspector_request_id.get() == request_id {
+                        obj.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
+                            "worker/runtime: inspector task failed: {join_err:?}"
+                        )));
+                        obj.imp().inspector_title_label.set_text(&format!(
+                            "Could not load {}.{}",
+                            rel_owned.schema, rel_owned.name
+                        ));
+                    }
                 }
             }
         });
@@ -3103,45 +3407,42 @@ impl PgwatchWindow {
         &self,
         rel: &RelationInfo,
         cols: &[ColumnInfo],
+        constraints: &[ConstraintInfo],
         idxs: &[IndexInfo],
-        preview: Option<&TextResultSet>,
+        preview: Result<TextResultSet, String>,
     ) {
         let imp = self.imp();
         *imp.inspected_relation.borrow_mut() = Some(rel.clone());
         self.apply_sidebar_filter();
         imp.open_in_sql_button.set_sensitive(true);
-        imp.inspector_title_label.set_text(&format!(
-            "{}.{} ({} • {})",
-            rel.schema,
-            rel.name,
-            rel.kind,
-            format_bytes(rel.total_bytes)
-        ));
-        imp.workspace_stack.set_visible_child_name("inspector");
-        if imp.split_view.is_collapsed() {
-            imp.split_view.set_show_content(true);
-        }
+        imp.inspector_title_label
+            .set_text(&format!("{}.{} · {}", rel.schema, rel.name, rel.kind));
 
-        for row in imp.column_rows.borrow_mut().drain(..) {
-            imp.columns_group.remove(&row);
-        }
-        for row in imp.index_rows.borrow_mut().drain(..) {
-            imp.indexes_group.remove(&row);
-        }
+        self.render_relation_overview(rel);
 
         imp.columns_group
             .set_title(&format!("Columns ({})", cols.len()));
+        if cols.is_empty() {
+            let empty = adw::ActionRow::builder()
+                .title("No columns")
+                .use_markup(false)
+                .activatable(false)
+                .build();
+            empty.add_css_class("dim-label");
+            imp.columns_group.add(&empty);
+            imp.column_rows.borrow_mut().push(empty);
+        }
         for col in cols {
             let null_str = if col.nullable { "NULL" } else { "NOT NULL" };
             let def_str = col
                 .default_expr
                 .as_deref()
-                .map(|d| format!(" • DEFAULT {d}"))
+                .map(|d| format!(" · DEFAULT {d}"))
                 .unwrap_or_default();
             let row = adw::ActionRow::builder()
                 .title(&col.name)
                 .title_lines(1)
-                .subtitle(format!("{} • {null_str}{def_str}", col.data_type))
+                .subtitle(format!("{} · {null_str}{def_str}", col.data_type))
                 .subtitle_lines(1)
                 .use_markup(false)
                 .build();
@@ -3158,22 +3459,69 @@ impl PgwatchWindow {
             imp.column_rows.borrow_mut().push(row);
         }
 
+        imp.constraints_group
+            .set_title(&format!("Constraints ({})", constraints.len()));
+        if constraints.is_empty() {
+            let empty = adw::ActionRow::builder()
+                .title("No primary key, foreign key, unique, or check constraints")
+                .use_markup(false)
+                .activatable(false)
+                .build();
+            empty.add_css_class("dim-label");
+            imp.constraints_group.add(&empty);
+            imp.constraint_rows.borrow_mut().push(empty);
+        }
+        for constraint in constraints {
+            let row = adw::ActionRow::builder()
+                .title(&constraint.name)
+                .title_lines(1)
+                .subtitle(&constraint.definition)
+                .subtitle_lines(2)
+                .use_markup(false)
+                .subtitle_selectable(true)
+                .build();
+            let badge = gtk::Label::new(Some(&constraint.kind));
+            badge.add_css_class("pg-pill");
+            badge.add_css_class(match constraint.kind.as_str() {
+                "PRIMARY KEY" => "pg-pill-accent",
+                "FOREIGN KEY" => "pg-pill-warning",
+                "UNIQUE" => "pg-pill-success",
+                _ => "pg-pill-accent",
+            });
+            badge.set_valign(gtk::Align::Center);
+            row.add_suffix(&badge);
+            imp.constraints_group.add(&row);
+            imp.constraint_rows.borrow_mut().push(row);
+        }
+
         imp.indexes_group
             .set_title(&format!("Indexes ({})", idxs.len()));
+        if idxs.is_empty() {
+            let empty = adw::ActionRow::builder()
+                .title("No indexes")
+                .use_markup(false)
+                .activatable(false)
+                .build();
+            empty.add_css_class("dim-label");
+            imp.indexes_group.add(&empty);
+            imp.index_rows.borrow_mut().push(empty);
+        }
         for idx in idxs {
             let flags = match (idx.is_primary, idx.is_unique) {
                 (true, _) => "PRIMARY KEY",
                 (false, true) => "UNIQUE",
                 _ => "INDEX",
             };
+            let subtitle = format!("{} · {}", idx.access_method, idx.columns);
             let row = adw::ActionRow::builder()
                 .title(&idx.name)
                 .title_lines(1)
-                .subtitle(&idx.definition)
+                .subtitle(&subtitle)
                 .subtitle_lines(2)
                 .use_markup(false)
                 .subtitle_selectable(true)
                 .build();
+            row.set_tooltip_text(Some(&idx.definition));
 
             let badge = gtk::Label::new(Some(flags));
             badge.add_css_class("pg-pill");
@@ -3189,22 +3537,310 @@ impl PgwatchWindow {
             imp.index_rows.borrow_mut().push(row);
         }
 
-        if let Some(grid) = preview {
-            self.update_preview_scroller_height();
-
-            let shown = grid.rows.len().min(MAX_GRID_RENDER_ROWS);
-            let cap_note = if grid.truncated {
-                format!(" (capped at {GRID_MAX_ROWS} rows)")
-            } else if grid.rows.len() > MAX_GRID_RENDER_ROWS {
-                format!(" (showing first {MAX_GRID_RENDER_ROWS} rows)")
-            } else {
-                String::new()
-            };
-            imp.preview_header_label
-                .set_text(&format!("Row Preview — {shown} rows{cap_note}"));
-            let preview_table = build_result_table(grid, MAX_GRID_RENDER_ROWS);
-            imp.preview_grid_scroller.set_child(Some(&preview_table));
+        *imp.preview_result.borrow_mut() = preview.as_ref().ok().cloned();
+        imp.preview_sort.set(None);
+        match preview {
+            Ok(grid) => self.render_preview_grid(&grid),
+            Err(error) => {
+                imp.preview_header_label
+                    .set_text("Data Preview · unavailable");
+                imp.preview_grid_scroller.set_child(None::<&gtk::Widget>);
+                imp.toast_overlay.add_toast(adw::Toast::new(&format!(
+                    "Could not load preview rows: {error}"
+                )));
+            }
         }
+    }
+
+    fn clear_inspector_sections(&self) {
+        let imp = self.imp();
+        for row in imp.overview_rows.borrow_mut().drain(..) {
+            imp.overview_group.remove(&row);
+        }
+        for row in imp.column_rows.borrow_mut().drain(..) {
+            imp.columns_group.remove(&row);
+        }
+        for row in imp.constraint_rows.borrow_mut().drain(..) {
+            imp.constraints_group.remove(&row);
+        }
+        for row in imp.index_rows.borrow_mut().drain(..) {
+            imp.indexes_group.remove(&row);
+        }
+        *imp.exact_count_row.borrow_mut() = None;
+        *imp.exact_count_button.borrow_mut() = None;
+    }
+
+    fn render_relation_overview(&self, relation: &RelationInfo) {
+        let imp = self.imp();
+        for row in imp.overview_rows.borrow_mut().drain(..) {
+            imp.overview_group.remove(&row);
+        }
+        imp.overview_group
+            .set_title("Overview · statistics are database estimates where noted");
+
+        let size = match relation.kind.as_str() {
+            "view" => "Not stored for an ordinary view".to_string(),
+            "partitioned_table" => {
+                "Reported on individual partitions; parent size is not shown".to_string()
+            }
+            _ => format!(
+                "{} · includes indexes and TOAST data",
+                format_bytes(relation.total_bytes)
+            ),
+        };
+        let rows = adw::ActionRow::builder()
+            .title("Total size")
+            .subtitle(size)
+            .use_markup(false)
+            .build();
+        imp.overview_group.add(&rows);
+        imp.overview_rows.borrow_mut().push(rows);
+
+        let estimate = match (relation.kind.as_str(), relation.estimated_rows) {
+            ("view", _) => "Not available for ordinary views".to_string(),
+            ("partitioned_table", _) => {
+                "Not available for the partitioned parent; inspect child partitions".to_string()
+            }
+            (_, Some(count)) => {
+                format!("~{count} rows · estimate from pg_class.reltuples")
+            }
+            (_, None) => "No estimate available yet; run ANALYZE to collect statistics".into(),
+        };
+        let estimated_row = adw::ActionRow::builder()
+            .title("Estimated rows")
+            .subtitle(estimate)
+            .use_markup(false)
+            .build();
+        let exact_row = adw::ActionRow::builder()
+            .title("Exact rows")
+            .subtitle("Not counted · exact counts are never run automatically")
+            .use_markup(false)
+            .build();
+        let count_button = gtk::Button::with_label("Count exactly");
+        count_button.add_css_class("flat");
+        count_button.set_tooltip_text(Some(
+            "Run COUNT(*) for this relation only. It may scan the full relation and can be slow; row-level security limits the count to rows visible to this connection.",
+        ));
+        let relation_for_count = relation.clone();
+        let obj = self.clone();
+        count_button.connect_clicked(move |_| {
+            obj.count_relation_rows_async(&relation_for_count);
+        });
+        exact_row.add_suffix(&count_button);
+        imp.exact_count_row.replace(Some(exact_row.clone()));
+        imp.exact_count_button.replace(Some(count_button));
+
+        imp.overview_group.add(&estimated_row);
+        imp.overview_group.add(&exact_row);
+        imp.overview_rows.borrow_mut().push(estimated_row);
+        imp.overview_rows.borrow_mut().push(exact_row);
+
+        let freshness = match (relation.kind.as_str(), relation.stats_updated_at.as_deref()) {
+            ("view", _) => "Not available for ordinary views".to_string(),
+            (_, Some(timestamp)) => {
+                format!("Last ANALYZE or autoanalyze: {timestamp} · source: pg_stat_all_tables")
+            }
+            (_, None) => "No ANALYZE timestamp recorded; the row estimate may be stale".to_string(),
+        };
+        let freshness_row = adw::ActionRow::builder()
+            .title("Statistics freshness")
+            .subtitle(freshness)
+            .subtitle_lines(2)
+            .use_markup(false)
+            .subtitle_selectable(true)
+            .build();
+        imp.overview_group.add(&freshness_row);
+        imp.overview_rows.borrow_mut().push(freshness_row);
+
+        if imp.exact_count_in_flight.get() {
+            if let Some(button) = imp.exact_count_button.borrow().as_ref() {
+                button.set_label("Waiting for previous count");
+                button.set_sensitive(false);
+            }
+        }
+    }
+
+    fn render_preview_grid(&self, preview: &TextResultSet) {
+        self.update_preview_scroller_height();
+        let imp = self.imp();
+        let label = if preview.truncated {
+            format!(
+                "Data Preview · first {INSPECTOR_PREVIEW_LIMIT} rows shown; additional rows exist"
+            )
+        } else if preview.rows.is_empty() {
+            "Data Preview · no visible rows".to_string()
+        } else {
+            format!(
+                "Data Preview · {} rows (maximum {INSPECTOR_PREVIEW_LIMIT})",
+                preview.rows.len()
+            )
+        };
+        imp.preview_header_label.set_text(&label);
+        let sorted_column = imp.preview_sort.get();
+        let displayed = sorted_column
+            .map(|(column, descending)| sort_preview_rows(preview, column, descending))
+            .unwrap_or_else(|| preview.clone());
+        let table = build_result_table(&displayed, MAX_GRID_RENDER_ROWS, self, sorted_column);
+        imp.preview_grid_scroller.set_child(Some(&table));
+    }
+
+    fn sort_inspector_preview(&self, column: usize) {
+        let Some(preview) = self.imp().preview_result.borrow().clone() else {
+            return;
+        };
+        if column >= preview.columns.len() {
+            return;
+        }
+        let descending = match self.imp().preview_sort.get() {
+            Some((current_column, descending)) if current_column == column => !descending,
+            _ => false,
+        };
+        self.imp().preview_sort.set(Some((column, descending)));
+        self.render_preview_grid(&preview);
+    }
+
+    fn count_relation_rows_async(&self, relation: &RelationInfo) {
+        let imp = self.imp();
+        if imp.exact_count_in_flight.get() {
+            self.cancel_exact_count_async();
+            return;
+        }
+        if imp.sql_query_in_flight.get() {
+            imp.toast_overlay.add_toast(adw::Toast::new(
+                "Wait for the current SQL query to finish before counting rows.",
+            ));
+            return;
+        }
+        let Some(session) = imp.active_session.borrow().clone() else {
+            return;
+        };
+        if !imp.is_connected.get() {
+            return;
+        }
+
+        let generation = imp.exact_count_generation.get().wrapping_add(1);
+        imp.exact_count_generation.set(generation);
+        imp.exact_count_in_flight.set(true);
+        imp.exact_count_cancel_requested.set(false);
+        let session_identity = session.identity();
+        let relation_owned = relation.clone();
+        if let Some(button) = imp.exact_count_button.borrow().as_ref() {
+            button.set_label("Cancel count");
+            button.set_tooltip_text(Some("Cancel the exact row count in progress"));
+        }
+        if let Some(row) = imp.exact_count_row.borrow().as_ref() {
+            row.set_subtitle("Counting visible rows; this may scan the full relation…");
+        }
+
+        let obj = self.clone();
+        glib::spawn_future_local(async move {
+            let count_relation = relation_owned.clone();
+            let handle = gio::spawn_blocking(move || {
+                session.count_relation_rows_blocking(&count_relation.schema, &count_relation.name)
+            });
+            let result = handle.await;
+            let is_current_count = obj.imp().exact_count_generation.get() == generation;
+            if is_current_count {
+                obj.imp().exact_count_in_flight.set(false);
+                let canceled = obj.imp().exact_count_cancel_requested.replace(false);
+                let same_session = obj
+                    .imp()
+                    .active_session
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|active| active.is_same_session_identity(&session_identity));
+                let same_relation =
+                    obj.imp()
+                        .inspected_relation
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|active| {
+                            active.schema == relation_owned.schema
+                                && active.name == relation_owned.name
+                        });
+                if same_session && same_relation {
+                    if let Some(button) = obj.imp().exact_count_button.borrow().as_ref() {
+                        button.set_label("Count exactly");
+                        button.set_sensitive(true);
+                        button.set_tooltip_text(Some(
+                            "Run COUNT(*) for this relation only. It may scan the full relation and can be slow.",
+                        ));
+                    }
+                    match result {
+                        Ok(Ok(count)) => {
+                            let time = current_local_timestamp();
+                            if let Some(row) = obj.imp().exact_count_row.borrow().as_ref() {
+                                row.set_subtitle(&format!(
+                                    "{count} rows · exact COUNT(*) visible to this connection · counted at {time}"
+                                ));
+                            }
+                        }
+                        Ok(Err(error)) if canceled => {
+                            if let Some(row) = obj.imp().exact_count_row.borrow().as_ref() {
+                                row.set_subtitle("Count canceled · no exact row count available");
+                            }
+                            if !error.to_lowercase().contains("cancel") {
+                                obj.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
+                                    "Exact count stopped with an error: {error}"
+                                )));
+                            }
+                        }
+                        Ok(Err(error)) => {
+                            if let Some(row) = obj.imp().exact_count_row.borrow().as_ref() {
+                                row.set_subtitle("Exact count failed · see notification");
+                            }
+                            obj.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
+                                "Exact count failed: {error}"
+                            )));
+                        }
+                        Err(error) => {
+                            if let Some(row) = obj.imp().exact_count_row.borrow().as_ref() {
+                                row.set_subtitle("Exact count failed · see notification");
+                            }
+                            obj.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
+                                "worker/runtime: exact count failed: {error:?}"
+                            )));
+                        }
+                    }
+                } else if let Some(button) = obj.imp().exact_count_button.borrow().as_ref() {
+                    button.set_label("Count exactly");
+                    button.set_sensitive(true);
+                }
+            }
+        });
+    }
+
+    fn cancel_exact_count_async(&self) {
+        let imp = self.imp();
+        if !imp.exact_count_in_flight.get() {
+            return;
+        }
+        let Some(session) = imp.active_session.borrow().clone() else {
+            return;
+        };
+        let generation = imp.exact_count_generation.get();
+        imp.exact_count_cancel_requested.set(true);
+        if let Some(button) = imp.exact_count_button.borrow().as_ref() {
+            button.set_label("Cancelling…");
+            button.set_sensitive(false);
+        }
+
+        let obj = self.clone();
+        glib::spawn_future_local(async move {
+            let handle = gio::spawn_blocking(move || session.cancel_query_blocking());
+            if let Err(error) = handle.await {
+                if obj.imp().exact_count_generation.get() == generation {
+                    obj.imp().exact_count_cancel_requested.set(false);
+                    if let Some(button) = obj.imp().exact_count_button.borrow().as_ref() {
+                        button.set_label("Cancel count");
+                        button.set_sensitive(true);
+                    }
+                    obj.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
+                        "Could not cancel exact count: {error:?}"
+                    )));
+                }
+            }
+        });
     }
 
     fn render_connection_status(&self) {
@@ -3472,6 +4108,43 @@ mod tests {
     fn null_and_empty_result_cells_have_distinct_display_values() {
         assert_eq!(format_cell_display(&None).0, "NULL");
         assert_eq!(format_cell_display(&Some(String::new())).0, "\"\" (empty)");
+    }
+
+    #[test]
+    fn preview_sort_orders_numeric_values_and_keeps_nulls_last() {
+        let result = TextResultSet {
+            columns: vec!["year".into()],
+            rows: vec![
+                vec![Some("2024".into())],
+                vec![None],
+                vec![Some("1999".into())],
+                vec![Some(String::new())],
+            ],
+            truncated: true,
+        };
+
+        let ascending = sort_preview_rows(&result, 0, false);
+        assert_eq!(
+            ascending.rows,
+            vec![
+                vec![Some(String::new())],
+                vec![Some("1999".into())],
+                vec![Some("2024".into())],
+                vec![None],
+            ]
+        );
+        assert!(ascending.truncated);
+
+        let descending = sort_preview_rows(&result, 0, true);
+        assert_eq!(
+            descending.rows,
+            vec![
+                vec![Some("2024".into())],
+                vec![Some("1999".into())],
+                vec![Some(String::new())],
+                vec![None],
+            ]
+        );
     }
 
     #[test]
