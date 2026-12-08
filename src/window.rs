@@ -558,7 +558,13 @@ mod imp {
         #[template_child]
         pub split_view: TemplateChild<adw::NavigationSplitView>,
         #[template_child]
-        pub connect_button: TemplateChild<gtk::Button>,
+        pub connection_status_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub connection_status_icon: TemplateChild<gtk::Image>,
+        #[template_child]
+        pub connection_status_spinner: TemplateChild<gtk::Spinner>,
+        #[template_child]
+        pub connection_status_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub refresh_schema_button: TemplateChild<gtk::Button>,
         #[template_child]
@@ -570,7 +576,11 @@ mod imp {
         #[template_child]
         pub relations_group: TemplateChild<adw::PreferencesGroup>,
         #[template_child]
+        pub workspace_title_stack: TemplateChild<gtk::Stack>,
+        #[template_child]
         pub workspace_switcher: TemplateChild<adw::ViewSwitcher>,
+        #[template_child]
+        pub workspace_title: TemplateChild<adw::WindowTitle>,
         #[template_child]
         pub root_stack: TemplateChild<gtk::Stack>,
         #[template_child]
@@ -628,6 +638,7 @@ mod imp {
         pub active_password: RefCell<Option<String>>,
         pub active_session: RefCell<Option<PgSession>>,
         pub is_connected: Cell<bool>,
+        pub is_connecting: Cell<bool>,
         pub last_conn_error: RefCell<Option<String>>,
         pub all_schemas: RefCell<Vec<String>>,
         pub selected_schema: RefCell<Option<String>>,
@@ -651,13 +662,18 @@ mod imp {
             Self {
                 toast_overlay: TemplateChild::default(),
                 split_view: TemplateChild::default(),
-                connect_button: TemplateChild::default(),
+                connection_status_button: TemplateChild::default(),
+                connection_status_icon: TemplateChild::default(),
+                connection_status_spinner: TemplateChild::default(),
+                connection_status_label: TemplateChild::default(),
                 refresh_schema_button: TemplateChild::default(),
                 sidebar_search_entry: TemplateChild::default(),
                 connection_group: TemplateChild::default(),
                 schema_group: TemplateChild::default(),
                 relations_group: TemplateChild::default(),
+                workspace_title_stack: TemplateChild::default(),
                 workspace_switcher: TemplateChild::default(),
+                workspace_title: TemplateChild::default(),
                 root_stack: TemplateChild::default(),
                 status_page: TemplateChild::default(),
                 empty_connect_button: TemplateChild::default(),
@@ -689,6 +705,7 @@ mod imp {
                 active_password: RefCell::new(None),
                 active_session: RefCell::new(None),
                 is_connected: Cell::new(false),
+                is_connecting: Cell::new(false),
                 last_conn_error: RefCell::new(None),
                 all_schemas: RefCell::new(Vec::new()),
                 selected_schema: RefCell::new(None),
@@ -786,8 +803,19 @@ mod imp {
             let saved = load_settings().saved_connection;
             *self.active_config.borrow_mut() = Some(saved.config);
 
+            obj.configure_responsive_layout();
             obj.render_connection_status();
             obj.render_history();
+            obj.update_compact_workspace_title();
+
+            self.workspace_stack
+                .connect_visible_child_name_notify(glib::clone!(
+                    #[weak]
+                    obj,
+                    move |_| {
+                        obj.update_compact_workspace_title();
+                    }
+                ));
 
             self.sql_output_paned.connect_realize(glib::clone!(
                 #[weak]
@@ -797,15 +825,21 @@ mod imp {
                 }
             ));
 
-            for btn in [&*self.connect_button, &*self.empty_connect_button] {
-                btn.connect_clicked(glib::clone!(
-                    #[weak]
-                    obj,
-                    move |_| {
-                        obj.open_connection_dialog();
-                    }
-                ));
-            }
+            self.connection_status_button.connect_clicked(glib::clone!(
+                #[weak]
+                obj,
+                move |_| {
+                    obj.open_connection_dialog();
+                }
+            ));
+
+            self.empty_connect_button.connect_clicked(glib::clone!(
+                #[weak]
+                obj,
+                move |_| {
+                    obj.open_connection_dialog();
+                }
+            ));
 
             self.refresh_schema_button.connect_clicked(glib::clone!(
                 #[weak]
@@ -985,10 +1019,52 @@ glib::wrapper! {
 }
 
 impl PgwatchWindow {
+    fn configure_responsive_layout(&self) {
+        let compact = adw::Breakpoint::new(
+            adw::BreakpointCondition::parse("max-width: 800px")
+                .expect("valid compact window breakpoint"),
+        );
+        let collapsed = true.to_value();
+        let show_content = true.to_value();
+        let compact_title = "compact".to_value();
+        compact.add_setter(&*self.imp().split_view, "collapsed", Some(&collapsed));
+        compact.add_setter(&*self.imp().split_view, "show-content", Some(&show_content));
+        compact.add_setter(
+            &*self.imp().workspace_title_stack,
+            "visible-child-name",
+            Some(&compact_title),
+        );
+        self.add_breakpoint(compact);
+
+        let wide = adw::Breakpoint::new(
+            adw::BreakpointCondition::parse("min-width: 801px")
+                .expect("valid wide window breakpoint"),
+        );
+        let expanded = false.to_value();
+        let wide_title = "switcher".to_value();
+        wide.add_setter(&*self.imp().split_view, "collapsed", Some(&expanded));
+        wide.add_setter(
+            &*self.imp().workspace_title_stack,
+            "visible-child-name",
+            Some(&wide_title),
+        );
+        self.add_breakpoint(wide);
+    }
+
     pub fn new<P: IsA<gtk::Application>>(application: &P) -> Self {
         glib::Object::builder()
             .property("application", application)
             .build()
+    }
+
+    fn update_compact_workspace_title(&self) {
+        let title = match self.imp().workspace_stack.visible_child_name().as_deref() {
+            Some("inspector") => "Tables",
+            Some("sessions") => "Sessions & Locks",
+            Some("history") => "History",
+            _ => "SQL Editor",
+        };
+        self.imp().workspace_title.set_title(title);
     }
 
     fn show_empty_result_state(&self) {
@@ -1218,6 +1294,7 @@ impl PgwatchWindow {
     fn mark_disconnected_with_error(&self, err_msg: Option<String>) {
         let imp = self.imp();
         imp.is_connected.set(false);
+        imp.is_connecting.set(false);
         self.stop_session_auto_refresh_timer();
         self.set_query_running(false);
         *imp.active_session.borrow_mut() = None;
@@ -1879,6 +1956,8 @@ impl PgwatchWindow {
                 status_row.set_title("Connecting...");
                 status_row.set_subtitle(&cfg.display_target());
                 status_badge.set_text("CONNECTING");
+                obj.imp().is_connecting.set(true);
+                obj.render_connection_status();
 
                 let obj_cb = obj.clone();
                 let dlg_cb = dlg_connect.clone();
@@ -1943,7 +2022,11 @@ impl PgwatchWindow {
                             obj_cb.observe_connection(&session);
                             *obj_cb.imp().active_session.borrow_mut() = Some(session);
                             *obj_cb.imp().last_conn_error.borrow_mut() = None;
+                            obj_cb.imp().is_connecting.set(false);
                             obj_cb.imp().is_connected.set(true);
+                            if obj_cb.imp().split_view.is_collapsed() {
+                                obj_cb.imp().split_view.set_show_content(true);
+                            }
 
                             *obj_cb.imp().all_schemas.borrow_mut() = schemas.clone();
                             obj_cb.imp().sql_catalog.set_schemas(schemas.clone());
@@ -1994,6 +2077,8 @@ impl PgwatchWindow {
                                 )));
                         }
                         Ok(Err(ConnectError::SecureStorage(err_msg))) => {
+                            obj_cb.imp().is_connecting.set(false);
+                            obj_cb.render_connection_status();
                             status_row_cb.set_title("Secure password storage failed");
                             status_row_cb.set_subtitle(&err_msg);
                             status_badge_cb.set_text("ERROR");
@@ -2104,6 +2189,10 @@ impl PgwatchWindow {
         let existing_session = self.imp().active_session.borrow().clone();
         let observe_connection = existing_session.is_none();
         let target = cfg.display_target();
+        if observe_connection {
+            self.imp().is_connecting.set(true);
+            self.render_connection_status();
+        }
 
         let obj = self.clone();
         glib::spawn_future_local(async move {
@@ -2134,7 +2223,11 @@ impl PgwatchWindow {
                         obj.observe_connection(&session);
                     }
                     *obj.imp().active_session.borrow_mut() = Some(session);
+                    obj.imp().is_connecting.set(false);
                     obj.imp().is_connected.set(true);
+                    if obj.imp().split_view.is_collapsed() {
+                        obj.imp().split_view.set_show_content(true);
+                    }
                     *obj.imp().last_conn_error.borrow_mut() = None;
                     *obj.imp().all_schemas.borrow_mut() = schemas.clone();
                     obj.imp().sql_catalog.set_schemas(schemas.clone());
@@ -2436,6 +2529,9 @@ impl PgwatchWindow {
             format_bytes(rel.total_bytes)
         ));
         imp.workspace_stack.set_visible_child_name("inspector");
+        if imp.split_view.is_collapsed() {
+            imp.split_view.set_show_content(true);
+        }
 
         for row in imp.column_rows.borrow_mut().drain(..) {
             imp.columns_group.remove(&row);
@@ -2530,13 +2626,58 @@ impl PgwatchWindow {
         }
 
         let connected = imp.is_connected.get();
+        let connecting = imp.is_connecting.get();
         let active_cfg = imp.active_config.borrow().clone();
         let last_err = imp.last_conn_error.borrow().clone();
+
+        imp.refresh_schema_button.set_sensitive(connected);
+        imp.connection_status_spinner.set_spinning(connecting);
+        imp.connection_status_spinner.set_visible(connecting);
+        imp.connection_status_icon.set_visible(!connecting);
+        imp.connection_status_button.set_sensitive(!connecting);
+
+        if connecting {
+            imp.connection_status_label.set_text("Connecting…");
+            imp.connection_status_button
+                .set_tooltip_text(Some("Connecting to PostgreSQL"));
+        } else if connected {
+            imp.connection_status_label.set_text("Connected");
+            imp.connection_status_button.set_tooltip_text(Some(
+                active_cfg
+                    .as_ref()
+                    .map(|cfg| format!("Connected to {}. Click to edit the connection.", cfg.name))
+                    .unwrap_or_else(|| "Connected to PostgreSQL".to_string())
+                    .as_str(),
+            ));
+        } else if last_err.is_some() {
+            imp.connection_status_label.set_text("Connection error");
+            imp.connection_status_button.set_tooltip_text(Some(
+                "The connection failed. Click to edit the connection or retry.",
+            ));
+        } else {
+            imp.connection_status_label.set_text("Connect");
+            imp.connection_status_button
+                .set_tooltip_text(Some("Connect to PostgreSQL"));
+        }
+
+        for class in ["success", "error"] {
+            imp.connection_status_icon.remove_css_class(class);
+        }
+        if connected && !connecting {
+            imp.connection_status_icon.add_css_class("success");
+        } else if !connected && last_err.is_some() && !connecting {
+            imp.connection_status_icon.add_css_class("error");
+            imp.connection_status_icon
+                .set_icon_name(Some("dialog-warning-symbolic"));
+        } else {
+            imp.connection_status_icon
+                .set_icon_name(Some("network-server-symbolic"));
+        }
 
         match (connected, active_cfg) {
             (true, Some(cfg)) => {
                 imp.root_stack.set_visible_child_name("connected");
-                imp.workspace_switcher.set_visible(true);
+                imp.workspace_title_stack.set_visible(true);
 
                 let paned = imp.sql_output_paned.get();
                 self.schedule_initial_split(&paned);
@@ -2544,25 +2685,19 @@ impl PgwatchWindow {
                 let row = adw::ActionRow::builder()
                     .title(&cfg.name)
                     .title_lines(1)
-                    .subtitle(cfg.display_target())
-                    .subtitle_lines(1)
+                    .subtitle(format!(
+                        "Connected · {}{}",
+                        cfg.display_target(),
+                        if cfg.read_only { " · Read-only" } else { "" }
+                    ))
+                    .subtitle_lines(2)
                     .use_markup(false)
                     .activatable(true)
                     .build();
 
                 let server_icon = gtk::Image::from_icon_name("network-server-symbolic");
-                server_icon.add_css_class("accent");
+                server_icon.add_css_class("success");
                 row.add_prefix(&server_icon);
-
-                let badge = gtk::Label::new(Some(if cfg.read_only { "READ-ONLY" } else { "RW" }));
-                badge.add_css_class("pg-pill");
-                badge.add_css_class(if cfg.read_only {
-                    "pg-pill-warning"
-                } else {
-                    "pg-pill-success"
-                });
-                badge.set_valign(gtk::Align::Center);
-                row.add_suffix(&badge);
 
                 let obj = self.clone();
                 row.connect_activated(move |_| {
@@ -2580,11 +2715,15 @@ impl PgwatchWindow {
             }
             (_, cfg_opt) => {
                 imp.root_stack.set_visible_child_name("disconnected");
-                imp.workspace_switcher.set_visible(false);
+                imp.workspace_title_stack.set_visible(false);
 
-                if let Some(err) = last_err {
+                if connecting {
+                    imp.status_page.set_title("Connecting to PostgreSQL");
+                    imp.status_page
+                        .set_description(Some("The connection attempt is in progress."));
+                } else if let Some(err) = last_err.as_ref() {
                     imp.status_page.set_title("Connection Failed");
-                    imp.status_page.set_description(Some(&err));
+                    imp.status_page.set_description(Some(err));
                 } else {
                     imp.status_page.set_title("Connect to PostgreSQL");
                     imp.status_page.set_description(Some(
@@ -2592,16 +2731,30 @@ impl PgwatchWindow {
                     ));
                 }
 
-                let (title, subtitle, badge_txt, badge_cls, icon_cls) = match cfg_opt {
+                let (title, subtitle, icon_cls) = match cfg_opt {
                     Some(cfg) => {
+                        let state = if connecting {
+                            "Connecting"
+                        } else if last_err.is_some() {
+                            "Connection error"
+                        } else {
+                            "Disconnected"
+                        };
                         let target = cfg.display_target();
-                        (cfg.name, target, "OFFLINE", "pg-pill-error", "error")
+                        let icon_class = if last_err.is_some() {
+                            if connecting {
+                                "accent"
+                            } else {
+                                "error"
+                            }
+                        } else {
+                            "dim-label"
+                        };
+                        (cfg.name, format!("{state} · {target}"), icon_class)
                     }
                     None => (
-                        "Not Connected".to_string(),
-                        "Click to configure connection".to_string(),
-                        "IDLE",
-                        "pg-pill-accent",
+                        "Not connected".to_string(),
+                        "Click to connect to PostgreSQL".to_string(),
                         "dim-label",
                     ),
                 };
@@ -2616,12 +2769,6 @@ impl PgwatchWindow {
                 let server_icon = gtk::Image::from_icon_name("network-server-symbolic");
                 server_icon.add_css_class(icon_cls);
                 row.add_prefix(&server_icon);
-
-                let badge = gtk::Label::new(Some(badge_txt));
-                badge.add_css_class("pg-pill");
-                badge.add_css_class(badge_cls);
-                badge.set_valign(gtk::Align::Center);
-                row.add_suffix(&badge);
 
                 let obj = self.clone();
                 row.connect_activated(move |_| {
