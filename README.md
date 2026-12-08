@@ -25,6 +25,7 @@
 - **Persistent Sessions, TLS & Connection Diagnostics**
   - Maintains a long-lived PostgreSQL session (`PgSession`) per window on a shared Tokio runtime—supporting multi-statement transactions (`BEGIN`/`COMMIT`), `SET` parameters, temp tables, and live query cancellation.
   - Configurable **SSL / TLS Mode** (`Prefer`, `Require`, `Disable`) via `postgres-native-tls`, **Test Connection** diagnostics, optional **Session Read-Only Mode** (`SET default_transaction_read_only = on`), and remembered passwords stored through the system keyring/secret portal.
+  - Connection errors are classified by category and SQLSTATE where available; structured connection logs omit error details and secret values.
   - Lifecycle guard (`is_connected`) with clean fallback to the disconnected view and error details when connecting fails.
 - **Schema & Catalog Browsing**
   - Discovers schemas (`pg_namespace`) and relations (`pg_class`)—including tables, partitioned tables, views, and materialized views—alongside relation sizes (`pg_total_relation_size`).

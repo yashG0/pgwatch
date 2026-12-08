@@ -26,7 +26,7 @@ fn runtime() -> Result<&'static Runtime, String> {
         .enable_all()
         .thread_name("pgwatch-pg")
         .build()
-        .map_err(|e| format!("Failed to initialize Tokio runtime: {e}"))?;
+        .map_err(|e| format!("worker/runtime: failed to initialize Tokio runtime: {e}"))?;
     let _ = PG_RUNTIME.set(rt);
     Ok(PG_RUNTIME.get().expect("runtime initialized"))
 }
@@ -41,6 +41,86 @@ pub enum PgCoreError {
     Tls(String),
     #[error("Empty SQL query")]
     EmptyQuery,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgErrorCategory {
+    NetworkConnectivity,
+    Authentication,
+    TlsCertificate,
+    DatabaseUnavailable,
+    SqlExecution,
+    Cancellation,
+}
+
+impl PgErrorCategory {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NetworkConnectivity => "network/connectivity",
+            Self::Authentication => "authentication",
+            Self::TlsCertificate => "TLS/certificate",
+            Self::DatabaseUnavailable => "database unavailable",
+            Self::SqlExecution => "SQL execution",
+            Self::Cancellation => "cancellation",
+        }
+    }
+}
+
+impl std::fmt::Display for PgErrorCategory {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl PgCoreError {
+    pub fn category(&self) -> PgErrorCategory {
+        match self {
+            Self::Postgres(error) => error
+                .as_db_error()
+                .map(|db_error| classify_sqlstate(db_error.code().code()))
+                .unwrap_or(PgErrorCategory::NetworkConnectivity),
+            Self::Tls(_) => PgErrorCategory::TlsCertificate,
+            Self::SqlParse(_) | Self::EmptyQuery => PgErrorCategory::SqlExecution,
+        }
+    }
+
+    pub fn classified_message(&self) -> String {
+        format!("{}: {self}", self.category())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgConnectionFailure {
+    pub category: PgErrorCategory,
+    pub message: String,
+}
+
+fn classify_sqlstate(sqlstate: &str) -> PgErrorCategory {
+    if sqlstate == "57014" {
+        PgErrorCategory::Cancellation
+    } else if sqlstate.starts_with("28") {
+        PgErrorCategory::Authentication
+    } else if sqlstate.starts_with("08") {
+        PgErrorCategory::NetworkConnectivity
+    } else if sqlstate.starts_with("53") || sqlstate.starts_with("57") || sqlstate == "3D000" {
+        PgErrorCategory::DatabaseUnavailable
+    } else {
+        PgErrorCategory::SqlExecution
+    }
+}
+
+fn log_pg_failure(event: &str, scope: &str, error: &PgCoreError) {
+    let sqlstate = match error {
+        PgCoreError::Postgres(error) => error
+            .as_db_error()
+            .map(|db_error| db_error.code().code())
+            .unwrap_or("none"),
+        _ => "none",
+    };
+    eprintln!(
+        "level=ERROR target=pgwatch::postgres event={event} scope={scope} category={} sqlstate={sqlstate}",
+        error.category()
+    );
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,7 +244,7 @@ pub struct PgSession {
     cancel_token: CancelToken,
     explain_lock: Arc<Mutex<()>>,
     explain_cancel_token: Arc<Mutex<Option<CancelToken>>>,
-    connection_events: watch::Receiver<Option<String>>,
+    connection_events: watch::Receiver<Option<PgConnectionFailure>>,
     ssl_mode: SslMode,
     connection_config: PgConnectionConfig,
     password: Option<String>,
@@ -175,7 +255,7 @@ pub struct PgSessionIdentity(Weak<Mutex<Client>>);
 
 struct MonitorConnection {
     client: Option<Client>,
-    events: Option<watch::Receiver<Option<String>>>,
+    events: Option<watch::Receiver<Option<PgConnectionFailure>>>,
 }
 
 #[derive(Default)]
@@ -213,13 +293,15 @@ impl PgSession {
         let cfg = cfg.clone();
         let pw = password.map(str::to_string);
         runtime()?.block_on(async move {
-            let (client, connection_events) = connect_postgres_with_events(&cfg, pw.as_deref())
-                .await
-                .map_err(|e| e.to_string())?;
+            let (client, connection_events) =
+                connect_postgres_with_events(&cfg, pw.as_deref(), "primary")
+                    .await
+                    .map_err(|e| e.classified_message())?;
             let mut monitor_cfg = cfg.clone();
             monitor_cfg.read_only = true;
             let monitor_connection =
-                match connect_postgres_with_events(&monitor_cfg, pw.as_deref()).await {
+                match connect_postgres_with_events(&monitor_cfg, pw.as_deref(), "monitoring").await
+                {
                     Ok((client, events)) => MonitorConnection {
                         client: Some(client),
                         events: Some(events),
@@ -249,11 +331,13 @@ impl PgSession {
         let client = Arc::clone(&self.client);
         runtime()?.block_on(async move {
             let guard = client.lock().await;
-            list_schemas(&guard).await.map_err(|e| e.to_string())
+            list_schemas(&guard)
+                .await
+                .map_err(|error| error.classified_message())
         })
     }
 
-    pub fn connection_events(&self) -> watch::Receiver<Option<String>> {
+    pub fn connection_events(&self) -> watch::Receiver<Option<PgConnectionFailure>> {
         self.connection_events.clone()
     }
 
@@ -280,7 +364,7 @@ impl PgSession {
             let guard = client.lock().await;
             list_relations(&guard, &schema)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|error| error.classified_message())
         })
     }
 
@@ -296,10 +380,10 @@ impl PgSession {
             let guard = client.lock().await;
             let cols = list_columns(&guard, &schema, &relation)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|error| error.classified_message())?;
             let idxs = list_indexes(&guard, &schema, &relation)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|error| error.classified_message())?;
 
             let quoted = format!(
                 "SELECT * FROM \"{}\".\"{}\" LIMIT {}",
@@ -310,7 +394,7 @@ impl PgSession {
             let preview = execute_simple_text_query(&guard, &quoted, INSPECTOR_PREVIEW_LIMIT)
                 .await
                 .map(Some)
-                .map_err(|e| e.to_string())?;
+                .map_err(|error| error.classified_message())?;
 
             Ok((cols, idxs, preview))
         })
@@ -323,7 +407,7 @@ impl PgSession {
             let guard = client.lock().await;
             execute_simple_text_query(&guard, &sql, GRID_MAX_ROWS)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|error| error.classified_message())
         })
     }
 
@@ -338,12 +422,12 @@ impl PgSession {
             let _guard = explain_lock.lock().await;
             let client = connect_postgres(&cfg, password.as_deref())
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|error| error.classified_message())?;
             *explain_cancel_token.lock().await = Some(client.cancel_token());
 
             let result = run_explain_analyze(&client, &sql)
                 .await
-                .map_err(|e| e.to_string());
+                .map_err(|error| error.classified_message());
             *explain_cancel_token.lock().await = None;
             result
         })
@@ -376,13 +460,17 @@ impl PgSession {
             if monitor.client.is_none() || connection_failed {
                 monitor.client.take();
                 monitor.events.take();
-                match connect_postgres_with_events(&cfg, password.as_deref()).await {
+                match connect_postgres_with_events(&cfg, password.as_deref(), "monitoring").await {
                     Ok((client, events)) => {
                         monitor.client = Some(client);
                         monitor.events = Some(events);
                     }
                     Err(err) => {
-                        let error = format!("Monitoring connection unavailable: {err}");
+                        let error = format!(
+                            "{}: monitoring-only: connection unavailable: {}",
+                            err.category(),
+                            err
+                        );
                         return Err(error);
                     }
                 }
@@ -406,25 +494,35 @@ impl PgSession {
                         .as_ref()
                         .is_some_and(|events| events.has_changed().unwrap_or(true));
                     if !connection_failed {
-                        return Err(format!("Monitoring query failed: {err}"));
+                        return Err(format!(
+                            "{}: monitoring-only: query failed: {err}",
+                            err.category()
+                        ));
                     }
 
                     monitor.client.take();
                     monitor.events.take();
-                    let (client, events) = connect_postgres_with_events(&cfg, password.as_deref())
-                        .await
-                        .map_err(|connect_error| {
-                            format!("Monitoring connection unavailable: {connect_error}")
-                        })?;
+                    let (client, events) =
+                        connect_postgres_with_events(&cfg, password.as_deref(), "monitoring")
+                            .await
+                            .map_err(|connect_error| {
+                                format!(
+                                    "{}: monitoring-only: connection unavailable: {connect_error}",
+                                    connect_error.category()
+                                )
+                            })?;
                     monitor.client = Some(client);
                     monitor.events = Some(events);
                     let client = monitor
                         .client
                         .as_ref()
                         .expect("monitor client is connected");
-                    list_active_sessions(client)
-                        .await
-                        .map_err(|query_error| format!("Monitoring query failed: {query_error}"))
+                    list_active_sessions(client).await.map_err(|query_error| {
+                        format!(
+                            "{}: monitoring-only: query failed: {query_error}",
+                            query_error.category()
+                        )
+                    })
                 }
             }
         })
@@ -441,11 +539,22 @@ impl PgSession {
                 .clone()
                 .unwrap_or(primary_cancel_token);
             match ssl_mode {
-                SslMode::Disable => token.cancel_query(NoTls).await.map_err(|e| e.to_string()),
+                SslMode::Disable => token.cancel_query(NoTls).await.map_err(|error| {
+                    format!(
+                        "cancellation failed: {}",
+                        PgCoreError::Postgres(error).classified_message()
+                    )
+                }),
                 SslMode::Prefer | SslMode::Require => {
-                    let connector = TlsConnector::new().map_err(|e| e.to_string())?;
+                    let connector =
+                        TlsConnector::new().map_err(|error| format!("TLS/certificate: {error}"))?;
                     let tls = MakeTlsConnector::new(connector);
-                    token.cancel_query(tls).await.map_err(|e| e.to_string())
+                    token.cancel_query(tls).await.map_err(|error| {
+                        format!(
+                            "cancellation failed: {}",
+                            PgCoreError::Postgres(error).classified_message()
+                        )
+                    })
                 }
             }
         })
@@ -468,41 +577,58 @@ pub async fn connect_postgres(
     cfg: &PgConnectionConfig,
     password: Option<&str>,
 ) -> Result<Client, PgCoreError> {
-    let (client, mut connection_events) = connect_postgres_with_events(cfg, password).await?;
-    tokio::spawn(async move {
-        if connection_events.changed().await.is_ok() {
-            if let Some(err) = connection_events.borrow_and_update().clone() {
-                eprintln!("PgWatch connection task ended: {err}");
-            }
-        }
-    });
+    let (client, _connection_events) =
+        connect_postgres_with_events(cfg, password, "standalone").await?;
     Ok(client)
 }
 
 async fn connect_postgres_with_events(
     cfg: &PgConnectionConfig,
     password: Option<&str>,
-) -> Result<(Client, watch::Receiver<Option<String>>), PgCoreError> {
+    scope: &'static str,
+) -> Result<(Client, watch::Receiver<Option<PgConnectionFailure>>), PgCoreError> {
     let pg_cfg = cfg.to_pg_config(password);
     let (event_sender, event_receiver) = watch::channel(None);
 
     let client = match cfg.ssl_mode {
         SslMode::Disable => {
-            let (client, connection) = pg_cfg.connect(NoTls).await?;
+            let (client, connection) = pg_cfg.connect(NoTls).await.map_err(|error| {
+                let error = PgCoreError::Postgres(error);
+                log_pg_failure("connection_attempt_failed", scope, &error);
+                error
+            })?;
             tokio::spawn(async move {
                 if let Err(err) = connection.await {
-                    let _ = event_sender.send(Some(err.to_string()));
+                    let error = PgCoreError::Postgres(err);
+                    log_pg_failure("connection_task_ended", scope, &error);
+                    let _ = event_sender.send(Some(PgConnectionFailure {
+                        category: error.category(),
+                        message: error.to_string(),
+                    }));
                 }
             });
             client
         }
         SslMode::Prefer | SslMode::Require => {
-            let connector = TlsConnector::new().map_err(|e| PgCoreError::Tls(e.to_string()))?;
+            let connector = TlsConnector::new().map_err(|error| {
+                let error = PgCoreError::Tls(error.to_string());
+                log_pg_failure("tls_initialization_failed", scope, &error);
+                error
+            })?;
             let tls = MakeTlsConnector::new(connector);
-            let (client, connection) = pg_cfg.connect(tls).await?;
+            let (client, connection) = pg_cfg.connect(tls).await.map_err(|error| {
+                let error = PgCoreError::Postgres(error);
+                log_pg_failure("connection_attempt_failed", scope, &error);
+                error
+            })?;
             tokio::spawn(async move {
                 if let Err(err) = connection.await {
-                    let _ = event_sender.send(Some(err.to_string()));
+                    let error = PgCoreError::Postgres(err);
+                    log_pg_failure("connection_task_ended", scope, &error);
+                    let _ = event_sender.send(Some(PgConnectionFailure {
+                        category: error.category(),
+                        message: error.to_string(),
+                    }));
                 }
             });
             client
@@ -512,7 +638,12 @@ async fn connect_postgres_with_events(
     if cfg.read_only {
         client
             .batch_execute("SET default_transaction_read_only = on;")
-            .await?;
+            .await
+            .map_err(|error| {
+                let error = PgCoreError::Postgres(error);
+                log_pg_failure("read_only_setup_failed", scope, &error);
+                error
+            })?;
     }
 
     Ok((client, event_receiver))
@@ -977,6 +1108,33 @@ mod tests {
     }
 
     #[test]
+    fn classifies_postgres_errors_by_sqlstate() {
+        assert_eq!(
+            classify_sqlstate("08006"),
+            PgErrorCategory::NetworkConnectivity
+        );
+        assert_eq!(classify_sqlstate("28P01"), PgErrorCategory::Authentication);
+        assert_eq!(
+            classify_sqlstate("3D000"),
+            PgErrorCategory::DatabaseUnavailable
+        );
+        assert_eq!(
+            classify_sqlstate("53300"),
+            PgErrorCategory::DatabaseUnavailable
+        );
+        assert_eq!(
+            classify_sqlstate("57P03"),
+            PgErrorCategory::DatabaseUnavailable
+        );
+        assert_eq!(classify_sqlstate("57014"), PgErrorCategory::Cancellation);
+        assert_eq!(classify_sqlstate("42601"), PgErrorCategory::SqlExecution);
+        assert_eq!(
+            PgCoreError::Tls("certificate rejected".into()).category(),
+            PgErrorCategory::TlsCertificate
+        );
+    }
+
+    #[test]
     fn builds_pg_config_with_ssl_mode_and_no_password_in_target() {
         let mut cfg = PgConnectionConfig::new("Cloud", "db.example.com", 5432, "app_db", "admin");
         cfg.ssl_mode = SslMode::Require;
@@ -1049,10 +1207,11 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), events.changed()).await
         });
         assert!(matches!(event, Ok(Ok(()))));
-        assert!(events
+        let failure = events
             .borrow_and_update()
-            .as_ref()
-            .is_some_and(|err| !err.is_empty()));
+            .clone()
+            .expect("connection task should report an error");
+        assert!(!failure.message.is_empty());
     }
 
     #[test]

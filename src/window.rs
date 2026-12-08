@@ -772,7 +772,9 @@ mod imp {
                                 obj_cb
                                     .imp()
                                     .toast_overlay
-                                    .add_toast(adw::Toast::new(&format!("Cancel failed: {err}")));
+                                    .add_toast(adw::Toast::new(&format!(
+                                        "Cancellation failed: {err}"
+                                    )));
                             }
                             Err(_) => {}
                         }
@@ -1246,6 +1248,7 @@ impl PgwatchWindow {
                 Ok(()) => events
                     .borrow_and_update()
                     .clone()
+                    .map(|failure| format!("{}: {}", failure.category, failure.message))
                     .unwrap_or_else(|| "PostgreSQL connection closed.".into()),
                 Err(_) => "PostgreSQL connection closed.".into(),
             };
@@ -1379,7 +1382,7 @@ impl PgwatchWindow {
                         break;
                     }
                     Err(join_err) => {
-                        let msg = format!("Query worker failed: {join_err:?}");
+                        let msg = format!("worker/runtime: query worker failed: {join_err:?}");
                         obj.set_status_pill("Worker Error", "pg-pill-error");
                         obj.record_history(sql, msg.clone(), true);
                         obj.imp().toast_overlay.add_toast(adw::Toast::new(&msg));
@@ -1441,7 +1444,7 @@ impl PgwatchWindow {
                         .add_toast(adw::Toast::new(&format!("EXPLAIN failed: {err_msg}")));
                 }
                 Err(join_err) => {
-                    let msg = format!("EXPLAIN worker failed: {join_err:?}");
+                    let msg = format!("worker/runtime: EXPLAIN worker failed: {join_err:?}");
                     obj.set_status_pill("Worker Error", "pg-pill-error");
                     obj.record_history(sql_for_history, msg.clone(), true);
                     obj.imp().toast_overlay.add_toast(adw::Toast::new(&msg));
@@ -2002,7 +2005,9 @@ impl PgwatchWindow {
                                 .add_toast(adw::Toast::new(&err_msg));
                         }
                         Err(join_err) => {
-                            let msg = format!("Background connection task failed: {join_err:?}");
+                            let msg = format!(
+                                "worker/runtime: background connection task failed: {join_err:?}"
+                            );
                             obj_cb.mark_disconnected_with_error(Some(msg.clone()));
                             status_row_cb.set_title("Worker error");
                             status_row_cb.set_subtitle(&msg);
@@ -2053,7 +2058,7 @@ impl PgwatchWindow {
                                 .imp()
                                 .toast_overlay
                                 .add_toast(adw::Toast::new(&format!(
-                                    "Password removal worker failed: {err:?}"
+                                    "worker/runtime: password removal worker failed: {err:?}"
                                 )));
                             button_cb.set_sensitive(true);
                         }
@@ -2080,7 +2085,7 @@ impl PgwatchWindow {
                     }
                     Err(err) => {
                         obj.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
-                            "Password lookup worker failed: {err:?}"
+                            "worker/runtime: password lookup worker failed: {err:?}"
                         )));
                     }
                 }
@@ -2154,7 +2159,9 @@ impl PgwatchWindow {
                         .add_toast(adw::Toast::new(&format!("Connection failed: {err_msg}")));
                 }
                 Err(join_err) => {
-                    let msg = format!("Background connection task failed: {join_err:?}");
+                    let msg = format!(
+                        "worker/runtime: background connection task failed: {join_err:?}"
+                    );
                     obj.mark_disconnected_with_error(Some(msg.clone()));
                     obj.imp().toast_overlay.add_toast(adw::Toast::new(&msg));
                 }
@@ -2372,7 +2379,7 @@ impl PgwatchWindow {
                 }
                 Err(join_err) => {
                     obj.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
-                        "Relation task failed: {join_err:?}"
+                        "worker/runtime: relation task failed: {join_err:?}"
                     )));
                 }
             }
@@ -2403,7 +2410,7 @@ impl PgwatchWindow {
                 }
                 Err(join_err) => {
                     obj.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
-                        "Inspector task failed: {join_err:?}"
+                        "worker/runtime: inspector task failed: {join_err:?}"
                     )));
                 }
             }
