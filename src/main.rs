@@ -20,6 +20,7 @@
 
 mod application;
 mod config;
+mod secrets;
 mod settings;
 mod sql_editor;
 mod window;

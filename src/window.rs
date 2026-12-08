@@ -31,7 +31,8 @@ use pgwatch_core::{
     StatementRisk, TextResultSet, GRID_MAX_ROWS,
 };
 
-use crate::settings::{load_settings, persist_connection};
+use crate::secrets;
+use crate::settings::{forget_saved_password, load_settings, persist_connection};
 use crate::sql_editor::{attach_sql_editor, SqlCompletionCatalog};
 
 const MAX_SIDEBAR_RENDER_ROWS: usize = 150;
@@ -39,6 +40,11 @@ const MAX_GRID_RENDER_ROWS: usize = 200;
 const MAX_HISTORY_ITEMS: usize = 250;
 
 static CSS_INSTALLED: Once = Once::new();
+
+enum ConnectError {
+    SecureStorage(String),
+    Database(String, Option<String>),
+}
 
 #[derive(Clone)]
 struct QueryHistoryEntry {
@@ -774,9 +780,6 @@ mod imp {
 
             let saved = load_settings().saved_connection;
             *self.active_config.borrow_mut() = Some(saved.config);
-            if saved.remember_password {
-                *self.active_password.borrow_mut() = saved.password;
-            }
 
             obj.render_connection_status();
             obj.render_history();
@@ -1529,15 +1532,22 @@ impl PgwatchWindow {
             .build();
         if let Some(ref pw) = *self.imp().active_password.borrow() {
             pass_row.set_text(pw);
-        } else if let Some(ref pw) = saved_conn.password {
+        } else if let Some(ref pw) = saved_conn.legacy_password {
             pass_row.set_text(pw);
         }
 
         let remember_pw_row = adw::SwitchRow::builder()
             .title("Remember Password")
-            .subtitle("Saves connection details and password locally for next launch")
+            .subtitle("Stores the password in the system keyring; use Forget to remove it")
             .active(saved_conn.remember_password)
             .build();
+        let forget_password_row = adw::ActionRow::builder()
+            .title("Forget Saved Password")
+            .subtitle("Remove this connection's password from secure storage")
+            .build();
+        let forget_password_button = gtk::Button::with_label("Forget");
+        forget_password_button.set_valign(gtk::Align::Center);
+        forget_password_row.add_suffix(&forget_password_button);
 
         let ssl_model = gtk::StringList::new(&["Prefer TLS", "Require TLS", "Disable TLS"]);
         let ssl_row = adw::ComboRow::builder()
@@ -1559,6 +1569,7 @@ impl PgwatchWindow {
         auth_group.add(&user_row);
         auth_group.add(&pass_row);
         auth_group.add(&remember_pw_row);
+        auth_group.add(&forget_password_row);
         auth_group.add(&ssl_row);
         auth_group.add(&ro_row);
         page.add(&auth_group);
@@ -1656,6 +1667,7 @@ impl PgwatchWindow {
             let status_badge = status_badge.clone();
             let test_btn_w = test_btn.clone();
             let connect_btn_w = connect_btn.clone();
+            let remember_pw_row_w = remember_pw_row.clone();
 
             test_btn.connect_clicked(move |_| {
                 let (cfg, pw_opt) = match collect_form() {
@@ -1679,10 +1691,16 @@ impl PgwatchWindow {
                 let status_badge_cb = status_badge.clone();
                 let test_btn_cb = test_btn_w.clone();
                 let connect_btn_cb = connect_btn_w.clone();
+                let remember_pw = remember_pw_row_w.is_active();
 
                 glib::spawn_future_local(async move {
                     let handle = gio::spawn_blocking(move || {
-                        test_connection_blocking(&cfg, pw_opt.as_deref())
+                        let password = match pw_opt {
+                            Some(password) => Some(password),
+                            None if remember_pw => secrets::load_password(&cfg)?,
+                            None => None,
+                        };
+                        test_connection_blocking(&cfg, password.as_deref())
                     });
 
                     match handle.await {
@@ -1720,6 +1738,7 @@ impl PgwatchWindow {
             let test_btn_w = test_btn.clone();
             let connect_btn_w = connect_btn.clone();
             let remember_pw_row_w = remember_pw_row.clone();
+            let saved_conn_for_connect = saved_conn.clone();
 
             connect_btn.connect_clicked(move |_| {
                 let (cfg, pw_opt) = match collect_form() {
@@ -1746,22 +1765,56 @@ impl PgwatchWindow {
                 let test_btn_cb = test_btn_w.clone();
                 let connect_btn_cb = connect_btn_w.clone();
                 let remember_pw = remember_pw_row_w.is_active();
+                let previous_saved = saved_conn_for_connect.clone();
                 let target = cfg.display_target();
 
                 glib::spawn_future_local(async move {
                     let cfg_bg = cfg.clone();
                     let pw_bg = pw_opt.clone();
                     let handle = gio::spawn_blocking(move || {
-                        let session = PgSession::connect_blocking(&cfg_bg, pw_bg.as_deref())?;
-                        let schemas = session.fetch_schemas_blocking()?;
-                        Ok::<(PgSession, Vec<String>), String>((session, schemas))
+                        let mut resolved_password = pw_bg;
+                        if resolved_password.is_none() && cfg_bg == previous_saved.config {
+                            resolved_password = previous_saved.legacy_password.clone();
+                        }
+                        if resolved_password.is_none() && remember_pw {
+                            resolved_password = secrets::load_password(&cfg_bg)
+                                .map_err(ConnectError::SecureStorage)?;
+                        }
+
+                        if remember_pw {
+                            if let Some(legacy_password) = previous_saved.legacy_password.as_deref()
+                            {
+                                secrets::store_password(&previous_saved.config, legacy_password)
+                                    .map_err(ConnectError::SecureStorage)?;
+                            }
+                            if let Some(password) = resolved_password.as_deref() {
+                                secrets::store_password(&cfg_bg, password)
+                                    .map_err(ConnectError::SecureStorage)?;
+                            }
+                        }
+
+                        let session =
+                            PgSession::connect_blocking(&cfg_bg, resolved_password.as_deref())
+                                .map_err(|err| {
+                                    ConnectError::Database(err, resolved_password.clone())
+                                })?;
+                        let schemas = session.fetch_schemas_blocking().map_err(|err| {
+                            ConnectError::Database(err, resolved_password.clone())
+                        })?;
+                        Ok::<(PgSession, Vec<String>, Option<String>), ConnectError>((
+                            session,
+                            schemas,
+                            resolved_password,
+                        ))
                     });
 
                     match handle.await {
-                        Ok(Ok((session, schemas))) => {
-                            persist_connection(&cfg, remember_pw, pw_opt.as_deref());
+                        Ok(Ok((session, schemas, resolved_password))) => {
+                            if let Err(err) = persist_connection(&cfg, remember_pw) {
+                                obj_cb.imp().toast_overlay.add_toast(adw::Toast::new(&err));
+                            }
                             *obj_cb.imp().active_config.borrow_mut() = Some(cfg);
-                            *obj_cb.imp().active_password.borrow_mut() = pw_opt;
+                            *obj_cb.imp().active_password.borrow_mut() = resolved_password;
                             *obj_cb.imp().active_session.borrow_mut() = Some(session);
                             *obj_cb.imp().last_conn_error.borrow_mut() = None;
                             obj_cb.imp().is_connected.set(true);
@@ -1780,15 +1833,25 @@ impl PgwatchWindow {
                             }
 
                             dlg_cb.close();
-                            obj_cb.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
-                                "Connected to {target} ({} schemas)",
-                                schemas.len()
-                            )));
+                            obj_cb
+                                .imp()
+                                .toast_overlay
+                                .add_toast(adw::Toast::new(&format!(
+                                    "Connected to {target} ({} schemas)",
+                                    schemas.len()
+                                )));
                         }
-                        Ok(Err(err_msg)) => {
-                            persist_connection(&cfg, remember_pw, pw_opt.as_deref());
+                        Ok(Err(ConnectError::Database(err_msg, resolved_password))) => {
+                            if let Err(settings_err) = persist_connection(&cfg, remember_pw) {
+                                obj_cb
+                                    .imp()
+                                    .toast_overlay
+                                    .add_toast(adw::Toast::new(&format!(
+                                        "Connection settings could not be saved: {settings_err}"
+                                    )));
+                            }
                             *obj_cb.imp().active_config.borrow_mut() = Some(cfg);
-                            *obj_cb.imp().active_password.borrow_mut() = pw_opt;
+                            *obj_cb.imp().active_password.borrow_mut() = resolved_password;
                             obj_cb.mark_disconnected_with_error(Some(err_msg.clone()));
 
                             status_row_cb.set_title("Connection failed");
@@ -1797,9 +1860,23 @@ impl PgwatchWindow {
                             test_btn_cb.set_sensitive(true);
                             connect_btn_cb.set_sensitive(true);
 
-                            obj_cb.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
-                                "Connection failed: {err_msg}"
-                            )));
+                            obj_cb
+                                .imp()
+                                .toast_overlay
+                                .add_toast(adw::Toast::new(&format!(
+                                    "Connection failed: {err_msg}"
+                                )));
+                        }
+                        Ok(Err(ConnectError::SecureStorage(err_msg))) => {
+                            status_row_cb.set_title("Secure password storage failed");
+                            status_row_cb.set_subtitle(&err_msg);
+                            status_badge_cb.set_text("ERROR");
+                            test_btn_cb.set_sensitive(true);
+                            connect_btn_cb.set_sensitive(true);
+                            obj_cb
+                                .imp()
+                                .toast_overlay
+                                .add_toast(adw::Toast::new(&err_msg));
                         }
                         Err(join_err) => {
                             let msg = format!("Background connection task failed: {join_err:?}");
@@ -1816,7 +1893,76 @@ impl PgwatchWindow {
             });
         }
 
+        {
+            let obj = self.clone();
+            let saved_cfg = saved_conn.config.clone();
+            let password_row = pass_row.clone();
+            let remember_row = remember_pw_row.clone();
+            forget_password_button.connect_clicked(move |button| {
+                button.set_sensitive(false);
+                let cfg = saved_cfg.clone();
+                let button_cb = button.clone();
+                let obj_cb = obj.clone();
+                let password_row_cb = password_row.clone();
+                let remember_row_cb = remember_row.clone();
+
+                glib::spawn_future_local(async move {
+                    let handle = gio::spawn_blocking(move || {
+                        secrets::delete_password(&cfg)?;
+                        forget_saved_password()
+                    });
+
+                    match handle.await {
+                        Ok(Ok(())) => {
+                            password_row_cb.set_text("");
+                            remember_row_cb.set_active(false);
+                            obj_cb
+                                .imp()
+                                .toast_overlay
+                                .add_toast(adw::Toast::new("Saved password forgotten"));
+                        }
+                        Ok(Err(err)) => {
+                            obj_cb.imp().toast_overlay.add_toast(adw::Toast::new(&err));
+                            button_cb.set_sensitive(true);
+                        }
+                        Err(err) => {
+                            obj_cb
+                                .imp()
+                                .toast_overlay
+                                .add_toast(adw::Toast::new(&format!(
+                                    "Password removal worker failed: {err:?}"
+                                )));
+                            button_cb.set_sensitive(true);
+                        }
+                    }
+                });
+            });
+        }
+
         dialog.present(Some(self));
+
+        if saved_conn.remember_password && saved_conn.legacy_password.is_none() {
+            let cfg = default_cfg.clone();
+            let password_row = pass_row.clone();
+            let obj = self.clone();
+            glib::spawn_future_local(async move {
+                let handle = gio::spawn_blocking(move || secrets::load_password(&cfg));
+                match handle.await {
+                    Ok(Ok(Some(password))) if password_row.text().is_empty() => {
+                        password_row.set_text(&password);
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        obj.imp().toast_overlay.add_toast(adw::Toast::new(&err));
+                    }
+                    Err(err) => {
+                        obj.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
+                            "Password lookup worker failed: {err:?}"
+                        )));
+                    }
+                }
+            });
+        }
     }
 
     fn refresh_schemas_async(&self) {
@@ -1835,7 +1981,16 @@ impl PgwatchWindow {
             let handle = gio::spawn_blocking(move || {
                 let session = match existing_session {
                     Some(s) => s,
-                    None => PgSession::connect_blocking(&cfg, password.as_deref())?,
+                    None => {
+                        let password = match password {
+                            Some(password) => Some(password),
+                            None if load_settings().saved_connection.remember_password => {
+                                secrets::load_password(&cfg)?
+                            }
+                            None => None,
+                        };
+                        PgSession::connect_blocking(&cfg, password.as_deref())?
+                    }
                 };
                 let schemas = session.fetch_schemas_blocking()?;
                 Ok::<(PgSession, Vec<String>), String>((session, schemas))

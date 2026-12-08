@@ -24,7 +24,7 @@
 
 - **Persistent Sessions, TLS & Connection Diagnostics**
   - Maintains a long-lived PostgreSQL session (`PgSession`) per window on a shared Tokio runtime—supporting multi-statement transactions (`BEGIN`/`COMMIT`), `SET` parameters, temp tables, and live query cancellation.
-  - Configurable **SSL / TLS Mode** (`Prefer`, `Require`, `Disable`) via `postgres-native-tls`, **Test Connection** diagnostics, and optional **Session Read-Only Mode** (`SET default_transaction_read_only = on`).
+  - Configurable **SSL / TLS Mode** (`Prefer`, `Require`, `Disable`) via `postgres-native-tls`, **Test Connection** diagnostics, optional **Session Read-Only Mode** (`SET default_transaction_read_only = on`), and remembered passwords stored through the system keyring/secret portal.
   - Lifecycle guard (`is_connected`) with clean fallback to the disconnected view and error details when connecting fails.
 - **Schema & Catalog Browsing**
   - Discovers schemas (`pg_namespace`) and relations (`pg_class`)—including tables, partitioned tables, views, and materialized views—alongside relation sizes (`pg_total_relation_size`).
@@ -39,7 +39,7 @@
 - **Text-Mode Result Grid, Safety Guards & Export**
   - Executes queries in PostgreSQL simple-query text mode so all PostgreSQL types (`uuid`, `numeric`, `timestamptz`, `date`, `jsonb`, arrays) render accurately while keeping `NULL` distinct from `""`, up to a `10,000`-row UI cap (`truncated` flag).
   - Fail-closed SQL risk guard via `sqlparser` (`PostgreSqlDialect`, preserving `$$...$$` dollar-quoted blocks) that prompts with `AdwAlertDialog` before `DROP`, `TRUNCATE`, unfiltered `DELETE`/`UPDATE`, or unparseable statements.
-  - Runs `EXPLAIN (ANALYZE, BUFFERS)` inside `BEGIN READ ONLY ... ROLLBACK` so mutating DML fails loudly and never commits.
+  - Runs `EXPLAIN (ANALYZE, BUFFERS)` on a separate read-only connection so it cannot roll back the user's transaction. The isolated connection does not share temporary tables or session-local `SET` values.
   - Supports one-click **Copy TSV** and a consolidated **Export** menu for **CSV** and **TSV** via `gtk::FileDialog::save`.
 - **Query History & Live Session Monitoring**
   - Records executed queries and `EXPLAIN` plans with local timestamps, elapsed duration, status badges, click-to-reload into the SQL editor, and automatic `PASSWORD '...'` redaction.

@@ -141,7 +141,9 @@ impl PgwatchApplication {
             let mut s = app_for_theme.imp().settings.borrow().clone();
             s.theme = AppTheme::from_index(row.selected());
             settings::apply_theme(s.theme);
-            settings::save_settings(&s);
+            if let Err(err) = settings::save_settings(&s) {
+                eprintln!("PgWatch settings could not be saved: {err}");
+            }
             *app_for_theme.imp().settings.borrow_mut() = s;
         });
 
@@ -164,7 +166,9 @@ impl PgwatchApplication {
             let mut s = app_for_font.imp().settings.borrow().clone();
             s.editor_font_size = row.value().round() as u32;
             settings::apply_editor_font_size(s.editor_font_size);
-            settings::save_settings(&s);
+            if let Err(err) = settings::save_settings(&s) {
+                eprintln!("PgWatch settings could not be saved: {err}");
+            }
             *app_for_font.imp().settings.borrow_mut() = s;
         });
 
@@ -190,7 +194,9 @@ impl PgwatchApplication {
             s.theme = AppTheme::System;
             s.editor_font_size = 14;
             settings::apply_all(&s);
-            settings::save_settings(&s);
+            if let Err(err) = settings::save_settings(&s) {
+                eprintln!("PgWatch settings could not be saved: {err}");
+            }
             *app_for_reset.imp().settings.borrow_mut() = s;
 
             theme_row_reset.set_selected(0);

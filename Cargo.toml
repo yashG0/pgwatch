@@ -10,7 +10,9 @@ edition = "2021"
 [dependencies]
 gettext-rs = { version = "0.7", features = ["gettext-system"] }
 gtk = { version = "0.9", package = "gtk4", features = ["gnome_47"] }
+oo7 = "0.7.3"
 pgwatch-core = { path = "crates/pg-core" }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 
 [dependencies.adw]
 package = "libadwaita"

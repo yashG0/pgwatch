@@ -6,8 +6,11 @@
  */
 
 use std::cell::RefCell;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gtk::{gdk, glib};
 use pgwatch_core::{PgConnectionConfig, SslMode};
@@ -57,7 +60,7 @@ impl AppTheme {
 pub struct SavedConnection {
     pub config: PgConnectionConfig,
     pub remember_password: bool,
-    pub password: Option<String>,
+    pub legacy_password: Option<String>,
 }
 
 impl Default for SavedConnection {
@@ -71,7 +74,7 @@ impl Default for SavedConnection {
                 "postgres",
             ),
             remember_password: true,
-            password: None,
+            legacy_password: None,
         }
     }
 }
@@ -143,7 +146,7 @@ pub fn load_settings() -> AppSettings {
     let mut conn_ssl = settings.saved_connection.config.ssl_mode;
     let mut conn_ro = settings.saved_connection.config.read_only;
     let mut remember_pw = settings.saved_connection.remember_password;
-    let mut saved_pw: Option<String> = None;
+    let mut legacy_password: Option<String> = None;
 
     for line in content.lines() {
         let Some((k, v)) = line.split_once('=') else {
@@ -177,7 +180,7 @@ pub fn load_settings() -> AppSettings {
             }
             "conn_read_only" => conn_ro = val.trim() == "true" || val.trim() == "1",
             "remember_password" => remember_pw = val.trim() == "true" || val.trim() == "1",
-            "conn_password" if !val.is_empty() => saved_pw = Some(val),
+            "conn_password" if !val.is_empty() => legacy_password = Some(val),
             _ => {}
         }
     }
@@ -189,30 +192,21 @@ pub fn load_settings() -> AppSettings {
     settings.saved_connection = SavedConnection {
         config: cfg,
         remember_password: remember_pw,
-        password: if remember_pw { saved_pw } else { None },
+        legacy_password: legacy_password.filter(|_| remember_pw),
     };
 
     settings
 }
 
-pub fn save_settings(settings: &AppSettings) {
-    let path = config_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-
+fn settings_body(settings: &AppSettings, legacy_password: Option<&str>) -> String {
     let ssl_str = match settings.saved_connection.config.ssl_mode {
         SslMode::Prefer => "prefer",
         SslMode::Require => "require",
         SslMode::Disable => "disable",
     };
-    let pw_str = if settings.saved_connection.remember_password {
-        settings.saved_connection.password.as_deref().unwrap_or("")
-    } else {
-        ""
-    };
+    let pw_str = legacy_password.unwrap_or("");
 
-    let body = format!(
+    format!(
         "theme={}\neditor_font_size={}\nconn_name={}\nconn_host={}\nconn_port={}\nconn_db={}\nconn_user={}\nconn_ssl={}\nconn_read_only={}\nremember_password={}\nconn_password={}\n",
         settings.theme.as_str(),
         settings.editor_font_size.clamp(10, 26),
@@ -225,25 +219,105 @@ pub fn save_settings(settings: &AppSettings) {
         settings.saved_connection.config.read_only,
         settings.saved_connection.remember_password,
         escape_val(pw_str),
-    );
-
-    if std::fs::write(&path, body.as_bytes()).is_ok() {
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
+    )
 }
 
-pub fn persist_connection(cfg: &PgConnectionConfig, remember_password: bool, password: Option<&str>) {
+fn legacy_password_on_disk() -> Result<Option<String>, String> {
+    let content = match fs::read_to_string(config_path()) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("Unable to read PgWatch settings: {err}")),
+    };
+
+    let mut remember_password = false;
+    let mut password = None;
+    for line in content.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "remember_password" => {
+                remember_password = value.trim() == "true" || value.trim() == "1"
+            }
+            "conn_password" if !value.is_empty() => password = Some(unescape_val(value)),
+            _ => {}
+        }
+    }
+
+    Ok(password.filter(|_| remember_password))
+}
+
+fn write_settings(settings: &AppSettings, legacy_password: Option<&str>) -> Result<(), String> {
+    let path = config_path();
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Unable to determine PgWatch settings directory.".to_string())?;
+    fs::create_dir_all(parent)
+        .map_err(|err| format!("Unable to create PgWatch settings directory: {err}"))?;
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|err| format!("Unable to prepare PgWatch settings file: {err}"))?
+        .as_nanos();
+    let temp_path = parent.join(format!(".settings-{}-{nonce}.tmp", std::process::id()));
+    let body = settings_body(settings, legacy_password);
+
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp_path)
+            .map_err(|err| format!("Unable to create PgWatch settings file: {err}"))?;
+        file.write_all(body.as_bytes())
+            .map_err(|err| format!("Unable to write PgWatch settings: {err}"))?;
+        file.sync_all()
+            .map_err(|err| format!("Unable to flush PgWatch settings: {err}"))?;
+        fs::rename(&temp_path, &path)
+            .map_err(|err| format!("Unable to replace PgWatch settings: {err}"))?;
+        Ok(())
+    })();
+
+    if let Err(err) = result {
+        return match fs::remove_file(&temp_path) {
+            Ok(()) => Err(err),
+            Err(cleanup_err) if cleanup_err.kind() == std::io::ErrorKind::NotFound => Err(err),
+            Err(cleanup_err) => Err(format!(
+                "{err}; unable to remove temporary settings file {}: {cleanup_err}",
+                temp_path.display()
+            )),
+        };
+    }
+
+    Ok(())
+}
+
+pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
+    let legacy_password = if settings.saved_connection.remember_password {
+        legacy_password_on_disk()?
+    } else {
+        None
+    };
+    write_settings(settings, legacy_password.as_deref())
+}
+
+pub fn persist_connection(cfg: &PgConnectionConfig, remember_password: bool) -> Result<(), String> {
+    legacy_password_on_disk()?;
     let mut current = load_settings();
     current.saved_connection = SavedConnection {
         config: cfg.clone(),
         remember_password,
-        password: if remember_password {
-            password.map(|s| s.to_string())
-        } else {
-            None
-        },
+        legacy_password: None,
     };
-    save_settings(&current);
+    write_settings(&current, None)
+}
+
+pub fn forget_saved_password() -> Result<(), String> {
+    legacy_password_on_disk()?;
+    let mut current = load_settings();
+    current.saved_connection.remember_password = false;
+    current.saved_connection.legacy_password = None;
+    write_settings(&current, None)
 }
 
 pub fn apply_theme(theme: AppTheme) {
@@ -257,9 +331,8 @@ pub fn apply_theme(theme: AppTheme) {
 
 pub fn apply_editor_font_size(size_px: u32) {
     let size = size_px.clamp(10, 26);
-    let css = format!(
-        "textview.pg-editor-view, textview.pg-editor-view text {{ font-size: {size}px; }}"
-    );
+    let css =
+        format!("textview.pg-editor-view, textview.pg-editor-view text {{ font-size: {size}px; }}");
 
     FONT_CSS_PROVIDER.with(|slot| {
         let mut guard = slot.borrow_mut();
@@ -281,4 +354,26 @@ pub fn apply_editor_font_size(size_px: u32) {
 pub fn apply_all(settings: &AppSettings) {
     apply_theme(settings.theme);
     apply_editor_font_size(settings.editor_font_size);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normal_settings_writes_never_include_a_password() {
+        let settings = AppSettings::default();
+        let body = settings_body(&settings, None);
+
+        assert!(body.contains("conn_password=\n"));
+        assert!(!body.contains("secret"));
+    }
+
+    #[test]
+    fn legacy_password_is_only_written_for_migration() {
+        let settings = AppSettings::default();
+        let body = settings_body(&settings, Some("legacy-secret"));
+
+        assert!(body.contains("conn_password=legacy-secret\n"));
+    }
 }

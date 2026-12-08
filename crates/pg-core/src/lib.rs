@@ -2,6 +2,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use native_tls::TlsConnector;
+use postgres_native_tls::MakeTlsConnector;
 use sqlparser::ast::{Delete, Statement};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -10,7 +11,6 @@ use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
 use tokio_postgres::config::SslMode as PgSslMode;
 use tokio_postgres::{CancelToken, Client, Config, NoTls, SimpleQueryMessage};
-use postgres_native_tls::MakeTlsConnector;
 
 pub const GRID_MAX_ROWS: usize = 10_000;
 pub const INSPECTOR_PREVIEW_LIMIT: usize = 100;
@@ -159,7 +159,11 @@ pub enum StatementRisk {
 pub struct PgSession {
     client: Arc<Mutex<Client>>,
     cancel_token: CancelToken,
+    explain_lock: Arc<Mutex<()>>,
+    explain_cancel_token: Arc<Mutex<Option<CancelToken>>>,
     ssl_mode: SslMode,
+    connection_config: PgConnectionConfig,
+    password: Option<String>,
 }
 
 impl PgSession {
@@ -177,7 +181,11 @@ impl PgSession {
             Ok(Self {
                 client: Arc::new(Mutex::new(client)),
                 cancel_token,
+                explain_lock: Arc::new(Mutex::new(())),
+                explain_cancel_token: Arc::new(Mutex::new(None)),
                 ssl_mode: cfg.ssl_mode,
+                connection_config: cfg,
+                password: pw,
             })
         })
     }
@@ -244,14 +252,25 @@ impl PgSession {
         })
     }
 
+    /// Runs EXPLAIN on a separate connection so it cannot change the user's transaction.
     pub fn run_explain_analyze_blocking(&self, sql: &str) -> Result<Vec<String>, String> {
-        let client = Arc::clone(&self.client);
+        let cfg = self.connection_config.clone();
+        let password = self.password.clone();
+        let explain_lock = Arc::clone(&self.explain_lock);
+        let explain_cancel_token = Arc::clone(&self.explain_cancel_token);
         let sql = sql.to_string();
         runtime()?.block_on(async move {
-            let guard = client.lock().await;
-            run_explain_analyze(&guard, &sql)
+            let _guard = explain_lock.lock().await;
+            let client = connect_postgres(&cfg, password.as_deref())
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            *explain_cancel_token.lock().await = Some(client.cancel_token());
+
+            let result = run_explain_analyze(&client, &sql)
+                .await
+                .map_err(|e| e.to_string());
+            *explain_cancel_token.lock().await = None;
+            result
         })
     }
 
@@ -266,9 +285,15 @@ impl PgSession {
     }
 
     pub fn cancel_query_blocking(&self) -> Result<(), String> {
-        let token = self.cancel_token.clone();
+        let primary_cancel_token = self.cancel_token.clone();
+        let explain_cancel_token = Arc::clone(&self.explain_cancel_token);
         let ssl_mode = self.ssl_mode;
         runtime()?.block_on(async move {
+            let token = explain_cancel_token
+                .lock()
+                .await
+                .clone()
+                .unwrap_or(primary_cancel_token);
             match ssl_mode {
                 SslMode::Disable => token.cancel_query(NoTls).await.map_err(|e| e.to_string()),
                 SslMode::Prefer | SslMode::Require => {
@@ -374,10 +399,7 @@ pub async fn execute_simple_text_query(
 
 /// Runs `EXPLAIN (ANALYZE, BUFFERS)` inside a `BEGIN READ ONLY ... ROLLBACK`
 /// transaction so any mutating DML fails loudly and never commits.
-pub async fn run_explain_analyze(
-    client: &Client,
-    sql: &str,
-) -> Result<Vec<String>, PgCoreError> {
+pub async fn run_explain_analyze(client: &Client, sql: &str) -> Result<Vec<String>, PgCoreError> {
     let trimmed = sql.trim().trim_end_matches(';').trim();
     if trimmed.is_empty() {
         return Err(PgCoreError::EmptyQuery);
@@ -754,6 +776,37 @@ mod tests {
         assert_eq!(pg_cfg.get_ports(), &[5432]);
         assert_eq!(pg_cfg.get_dbname(), Some("app_db"));
         assert_eq!(pg_cfg.get_ssl_mode(), PgSslMode::Require);
+    }
+
+    #[test]
+    #[ignore = "requires PGWATCH_TEST_HOST and an accessible PostgreSQL server"]
+    fn explain_preserves_an_open_primary_transaction() {
+        let host = std::env::var("PGWATCH_TEST_HOST").expect("PGWATCH_TEST_HOST must be set");
+        let port = std::env::var("PGWATCH_TEST_PORT")
+            .ok()
+            .and_then(|port| port.parse().ok())
+            .unwrap_or(5432);
+        let database = std::env::var("PGWATCH_TEST_DATABASE").unwrap_or_else(|_| "postgres".into());
+        let user = std::env::var("PGWATCH_TEST_USER").unwrap_or_else(|_| "postgres".into());
+        let password = std::env::var("PGWATCH_TEST_PASSWORD").ok();
+        let cfg = PgConnectionConfig::new("PgWatch test", host, port, database, user);
+        let session = PgSession::connect_blocking(&cfg, password.as_deref()).unwrap();
+
+        session.run_explain_analyze_blocking("SELECT 1").unwrap();
+        session
+            .execute_text_query_blocking(
+                "BEGIN; CREATE TEMP TABLE pgwatch_explain_transaction_test (id integer); \
+                 INSERT INTO pgwatch_explain_transaction_test VALUES (1)",
+            )
+            .unwrap();
+        session.run_explain_analyze_blocking("SELECT 1").unwrap();
+        assert!(session.run_explain_analyze_blocking("SELECT FROM").is_err());
+
+        let result = session
+            .execute_text_query_blocking("SELECT count(*) FROM pgwatch_explain_transaction_test")
+            .unwrap();
+        assert_eq!(result.rows[0][0].as_deref(), Some("1"));
+        session.execute_text_query_blocking("ROLLBACK").unwrap();
     }
 
     #[test]
