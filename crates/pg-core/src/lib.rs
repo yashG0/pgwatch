@@ -1,13 +1,34 @@
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use native_tls::TlsConnector;
 use sqlparser::ast::{Delete, Statement};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer};
-use std::time::Duration;
-use tokio_postgres::types::Type;
-use tokio_postgres::{Client, Config, NoTls, Row};
+use tokio::runtime::Runtime;
+use tokio::sync::Mutex;
+use tokio_postgres::config::SslMode as PgSslMode;
+use tokio_postgres::{CancelToken, Client, Config, NoTls, SimpleQueryMessage};
+use postgres_native_tls::MakeTlsConnector;
 
-pub const GRID_BATCH_SIZE: usize = 500;
 pub const GRID_MAX_ROWS: usize = 10_000;
+pub const INSPECTOR_PREVIEW_LIMIT: usize = 100;
+
+static PG_RUNTIME: OnceLock<Runtime> = OnceLock::new();
+
+fn runtime() -> Result<&'static Runtime, String> {
+    if let Some(rt) = PG_RUNTIME.get() {
+        return Ok(rt);
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("pgwatch-pg")
+        .build()
+        .map_err(|e| format!("Failed to initialize Tokio runtime: {e}"))?;
+    let _ = PG_RUNTIME.set(rt);
+    Ok(PG_RUNTIME.get().expect("runtime initialized"))
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum PgCoreError {
@@ -15,11 +36,13 @@ pub enum PgCoreError {
     SqlParse(String),
     #[error("PostgreSQL error: {0}")]
     Postgres(#[from] tokio_postgres::Error),
+    #[error("TLS initialization error: {0}")]
+    Tls(String),
     #[error("Empty SQL query")]
     EmptyQuery,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SslMode {
     Disable,
     Prefer,
@@ -69,7 +92,12 @@ impl PgConnectionConfig {
             .dbname(&self.dbname)
             .user(&self.user)
             .connect_timeout(Duration::from_secs(self.connect_timeout_secs))
-            .application_name("PgWatch");
+            .application_name("PgWatch")
+            .ssl_mode(match self.ssl_mode {
+                SslMode::Disable => PgSslMode::Disable,
+                SslMode::Prefer => PgSslMode::Prefer,
+                SslMode::Require => PgSslMode::Require,
+            });
         if let Some(pw) = password {
             cfg.password(pw);
         }
@@ -126,128 +154,173 @@ pub enum StatementRisk {
     NeedsConfirmation(String),
 }
 
-/// Converts a single column of a `tokio_postgres::Row` into a text-mode `Option<String>`,
-/// preserving `NULL` as `None` and keeping empty strings `Some("")`.
-pub fn row_cell_to_text(row: &Row, idx: usize) -> Option<String> {
-    let col_type = row.columns().get(idx)?.type_();
-    if *col_type == Type::BOOL {
-        return row.try_get::<_, Option<bool>>(idx).ok().flatten().map(|v| v.to_string());
+/// Long-lived PostgreSQL session handle shared by a workspace window/tab.
+#[derive(Clone)]
+pub struct PgSession {
+    client: Arc<Mutex<Client>>,
+    cancel_token: CancelToken,
+    ssl_mode: SslMode,
+}
+
+impl PgSession {
+    pub fn connect_blocking(
+        cfg: &PgConnectionConfig,
+        password: Option<&str>,
+    ) -> Result<Self, String> {
+        let cfg = cfg.clone();
+        let pw = password.map(str::to_string);
+        runtime()?.block_on(async move {
+            let client = connect_postgres(&cfg, pw.as_deref())
+                .await
+                .map_err(|e| e.to_string())?;
+            let cancel_token = client.cancel_token();
+            Ok(Self {
+                client: Arc::new(Mutex::new(client)),
+                cancel_token,
+                ssl_mode: cfg.ssl_mode,
+            })
+        })
     }
-    if *col_type == Type::INT2 {
-        return row.try_get::<_, Option<i16>>(idx).ok().flatten().map(|v| v.to_string());
+
+    pub fn fetch_schemas_blocking(&self) -> Result<Vec<String>, String> {
+        let client = Arc::clone(&self.client);
+        runtime()?.block_on(async move {
+            let guard = client.lock().await;
+            list_schemas(&guard).await.map_err(|e| e.to_string())
+        })
     }
-    if *col_type == Type::INT4 {
-        return row.try_get::<_, Option<i32>>(idx).ok().flatten().map(|v| v.to_string());
+
+    pub fn fetch_relations_blocking(&self, schema: &str) -> Result<Vec<RelationInfo>, String> {
+        let client = Arc::clone(&self.client);
+        let schema = schema.to_string();
+        runtime()?.block_on(async move {
+            let guard = client.lock().await;
+            list_relations(&guard, &schema)
+                .await
+                .map_err(|e| e.to_string())
+        })
     }
-    if *col_type == Type::INT8 {
-        return row.try_get::<_, Option<i64>>(idx).ok().flatten().map(|v| v.to_string());
+
+    pub fn fetch_relation_inspector_blocking(
+        &self,
+        schema: &str,
+        relation: &str,
+    ) -> Result<(Vec<ColumnInfo>, Vec<IndexInfo>, Option<TextResultSet>), String> {
+        let client = Arc::clone(&self.client);
+        let schema = schema.to_string();
+        let relation = relation.to_string();
+        runtime()?.block_on(async move {
+            let guard = client.lock().await;
+            let cols = list_columns(&guard, &schema, &relation)
+                .await
+                .map_err(|e| e.to_string())?;
+            let idxs = list_indexes(&guard, &schema, &relation)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let quoted = format!(
+                "SELECT * FROM \"{}\".\"{}\" LIMIT {}",
+                schema.replace('"', "\"\""),
+                relation.replace('"', "\"\""),
+                INSPECTOR_PREVIEW_LIMIT
+            );
+            let preview = execute_simple_text_query(&guard, &quoted, INSPECTOR_PREVIEW_LIMIT)
+                .await
+                .map(Some)
+                .map_err(|e| e.to_string())?;
+
+            Ok((cols, idxs, preview))
+        })
     }
-    if *col_type == Type::FLOAT4 {
-        return row.try_get::<_, Option<f32>>(idx).ok().flatten().map(|v| v.to_string());
+
+    pub fn execute_text_query_blocking(&self, sql: &str) -> Result<TextResultSet, String> {
+        let client = Arc::clone(&self.client);
+        let sql = sql.to_string();
+        runtime()?.block_on(async move {
+            let guard = client.lock().await;
+            execute_simple_text_query(&guard, &sql, GRID_MAX_ROWS)
+                .await
+                .map_err(|e| e.to_string())
+        })
     }
-    if *col_type == Type::FLOAT8 {
-        return row.try_get::<_, Option<f64>>(idx).ok().flatten().map(|v| v.to_string());
+
+    pub fn run_explain_analyze_blocking(&self, sql: &str) -> Result<Vec<String>, String> {
+        let client = Arc::clone(&self.client);
+        let sql = sql.to_string();
+        runtime()?.block_on(async move {
+            let guard = client.lock().await;
+            run_explain_analyze(&guard, &sql)
+                .await
+                .map_err(|e| e.to_string())
+        })
     }
-    if *col_type == Type::BYTEA {
-        return row
-            .try_get::<_, Option<Vec<u8>>>(idx)
-            .ok()
-            .flatten()
-            .map(|bytes| {
-                let mut hex = String::with_capacity(2 + bytes.len() * 2);
-                hex.push_str("\\x");
-                for b in bytes {
-                    hex.push_str(&format!("{b:02x}"));
+
+    pub fn fetch_active_sessions_blocking(&self) -> Result<Vec<ActiveSessionInfo>, String> {
+        let client = Arc::clone(&self.client);
+        runtime()?.block_on(async move {
+            let guard = client.lock().await;
+            list_active_sessions(&guard)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    pub fn cancel_query_blocking(&self) -> Result<(), String> {
+        let token = self.cancel_token.clone();
+        let ssl_mode = self.ssl_mode;
+        runtime()?.block_on(async move {
+            match ssl_mode {
+                SslMode::Disable => token.cancel_query(NoTls).await.map_err(|e| e.to_string()),
+                SslMode::Prefer | SslMode::Require => {
+                    let connector = TlsConnector::new().map_err(|e| e.to_string())?;
+                    let tls = MakeTlsConnector::new(connector);
+                    token.cancel_query(tls).await.map_err(|e| e.to_string())
                 }
-                hex
-            });
+            }
+        })
     }
-
-    row.try_get::<_, Option<String>>(idx).ok().flatten()
 }
 
-/// Executes a SQL query and streams rows in batches of `GRID_BATCH_SIZE` (`500`),
-/// stopping once `GRID_MAX_ROWS` (`10,000`) rows are collected for the grid.
-pub async fn execute_text_query_batched<F>(
-    client: &Client,
-    sql: &str,
-    mut on_batch: F,
-) -> Result<TextResultSet, PgCoreError>
-where
-    F: FnMut(Vec<Vec<Option<String>>>),
-{
-    let trimmed = sql.trim();
-    if trimmed.is_empty() {
-        return Err(PgCoreError::EmptyQuery);
-    }
-
-    let stmt = client.prepare(trimmed).await?;
-    let columns: Vec<String> = stmt.columns().iter().map(|c| c.name().to_string()).collect();
-    let col_count = columns.len();
-
-    let rows = client.query(&stmt, &[]).await?;
-    let mut all_rows: Vec<Vec<Option<String>>> = Vec::new();
-    let mut batch: Vec<Vec<Option<String>>> = Vec::with_capacity(GRID_BATCH_SIZE);
-    let mut truncated = false;
-
-    for row in rows {
-        if all_rows.len() >= GRID_MAX_ROWS {
-            truncated = true;
-            break;
-        }
-
-        let mut cells = Vec::with_capacity(col_count);
-        for idx in 0..col_count {
-            cells.push(row_cell_to_text(&row, idx));
-        }
-
-        all_rows.push(cells.clone());
-        batch.push(cells);
-
-        if batch.len() >= GRID_BATCH_SIZE {
-            on_batch(std::mem::replace(
-                &mut batch,
-                Vec::with_capacity(GRID_BATCH_SIZE),
-            ));
-        }
-    }
-
-    if !batch.is_empty() {
-        on_batch(batch);
-    }
-
-    Ok(TextResultSet {
-        columns,
-        rows: all_rows,
-        truncated,
-    })
+/// Tests connectivity on a short-lived connection using the shared Tokio runtime
+/// and returns visible schema names on success.
+pub fn test_connection_blocking(
+    cfg: &PgConnectionConfig,
+    password: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let session = PgSession::connect_blocking(cfg, password)?;
+    session.fetch_schemas_blocking()
 }
 
-/// Runs `EXPLAIN (ANALYZE, BUFFERS)` on `sql` and returns each plan line.
-pub async fn run_explain_analyze(client: &Client, sql: &str) -> Result<Vec<String>, PgCoreError> {
-    let trimmed = sql.trim().trim_end_matches(';').trim();
-    if trimmed.is_empty() {
-        return Err(PgCoreError::EmptyQuery);
-    }
-
-    let explain_sql = format!("EXPLAIN (ANALYZE, BUFFERS) {trimmed}");
-    let rows = client.query(&explain_sql, &[]).await?;
-    Ok(rows.into_iter().map(|r| r.get::<_, String>(0)).collect())
-}
-
-/// Connects to PostgreSQL using `tokio-postgres` and applies session read-only mode if enabled.
+/// Connects to PostgreSQL using `tokio-postgres` with TLS according to `cfg.ssl_mode`
+/// and applies session read-only mode if enabled.
 pub async fn connect_postgres(
     cfg: &PgConnectionConfig,
     password: Option<&str>,
 ) -> Result<Client, PgCoreError> {
     let pg_cfg = cfg.to_pg_config(password);
-    let (client, connection) = pg_cfg.connect(NoTls).await?;
 
-    tokio::spawn(async move {
-        if let Err(err) = connection.await {
-            eprintln!("PgWatch connection task ended: {err}");
+    let client = match cfg.ssl_mode {
+        SslMode::Disable => {
+            let (client, connection) = pg_cfg.connect(NoTls).await?;
+            tokio::spawn(async move {
+                if let Err(err) = connection.await {
+                    eprintln!("PgWatch connection task ended: {err}");
+                }
+            });
+            client
         }
-    });
+        SslMode::Prefer | SslMode::Require => {
+            let connector = TlsConnector::new().map_err(|e| PgCoreError::Tls(e.to_string()))?;
+            let tls = MakeTlsConnector::new(connector);
+            let (client, connection) = pg_cfg.connect(tls).await?;
+            tokio::spawn(async move {
+                if let Err(err) = connection.await {
+                    eprintln!("PgWatch TLS connection task ended: {err}");
+                }
+            });
+            client
+        }
+    };
 
     if cfg.read_only {
         client
@@ -258,7 +331,76 @@ pub async fn connect_postgres(
     Ok(client)
 }
 
-/// Lists schemas in the connected PostgreSQL database (excluding internal `pg_toast` / `pg_temp_*`).
+/// Executes SQL using PostgreSQL's simple query text protocol so all PostgreSQL
+/// types (`uuid`, `numeric`, `timestamptz`, `jsonb`, arrays, etc.) render as text
+/// and `None` strictly represents SQL `NULL`.
+pub async fn execute_simple_text_query(
+    client: &Client,
+    sql: &str,
+    max_rows: usize,
+) -> Result<TextResultSet, PgCoreError> {
+    if sql.trim().is_empty() {
+        return Err(PgCoreError::EmptyQuery);
+    }
+
+    let messages = client.simple_query(sql).await?;
+    let mut columns: Vec<String> = Vec::new();
+    let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+    let mut truncated = false;
+
+    for msg in messages {
+        if let SimpleQueryMessage::Row(row) = msg {
+            if columns.is_empty() {
+                columns = row.columns().iter().map(|c| c.name().to_string()).collect();
+            }
+            if rows.len() >= max_rows {
+                truncated = true;
+                continue;
+            }
+            let mut values = Vec::with_capacity(row.len());
+            for idx in 0..row.len() {
+                values.push(row.get(idx).map(str::to_string));
+            }
+            rows.push(values);
+        }
+    }
+
+    Ok(TextResultSet {
+        columns,
+        rows,
+        truncated,
+    })
+}
+
+/// Runs `EXPLAIN (ANALYZE, BUFFERS)` inside a `BEGIN READ ONLY ... ROLLBACK`
+/// transaction so any mutating DML fails loudly and never commits.
+pub async fn run_explain_analyze(
+    client: &Client,
+    sql: &str,
+) -> Result<Vec<String>, PgCoreError> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() {
+        return Err(PgCoreError::EmptyQuery);
+    }
+
+    client.batch_execute("BEGIN READ ONLY").await?;
+    let explain_sql = format!("EXPLAIN (ANALYZE, BUFFERS) {trimmed}");
+    let res = client.simple_query(&explain_sql).await;
+    let _ = client.batch_execute("ROLLBACK").await;
+
+    let messages = res?;
+    let mut lines = Vec::new();
+    for msg in messages {
+        if let SimpleQueryMessage::Row(row) = msg {
+            if let Some(line) = row.get(0) {
+                lines.push(line.to_string());
+            }
+        }
+    }
+
+    Ok(lines)
+}
+
 pub async fn list_schemas(client: &Client) -> Result<Vec<String>, PgCoreError> {
     let rows = client
         .query(
@@ -275,144 +417,6 @@ pub async fn list_schemas(client: &Client) -> Result<Vec<String>, PgCoreError> {
     Ok(rows.into_iter().map(|r| r.get::<_, String>(0)).collect())
 }
 
-/// Connects to PostgreSQL on a blocking/worker thread and returns schema names.
-pub fn fetch_schemas_blocking(
-    cfg: &PgConnectionConfig,
-    password: Option<&str>,
-) -> Result<Vec<String>, String> {
-    let rt = tokio::runtime::Runtime::new().map_err(|e| format!("Tokio runtime error: {e}"))?;
-    rt.block_on(async move {
-        let client = connect_postgres(cfg, password)
-            .await
-            .map_err(|e| e.to_string())?;
-        list_schemas(&client).await.map_err(|e| e.to_string())
-    })
-}
-
-/// Connects to PostgreSQL on a blocking/worker thread and lists relations inside `schema`.
-pub fn fetch_relations_blocking(
-    cfg: &PgConnectionConfig,
-    password: Option<&str>,
-    schema: &str,
-) -> Result<Vec<RelationInfo>, String> {
-    let schema_owned = schema.to_string();
-    let rt = tokio::runtime::Runtime::new().map_err(|e| format!("Tokio runtime error: {e}"))?;
-    rt.block_on(async move {
-        let client = connect_postgres(cfg, password)
-            .await
-            .map_err(|e| e.to_string())?;
-        list_relations(&client, &schema_owned)
-            .await
-            .map_err(|e| e.to_string())
-    })
-}
-
-/// Connects to PostgreSQL on a worker thread and fetches columns, indexes,
-/// and a text-mode row preview (up to `GRID_MAX_ROWS`) for `schema.relation`.
-pub fn fetch_relation_inspector_blocking(
-    cfg: &PgConnectionConfig,
-    password: Option<&str>,
-    schema: &str,
-    relation: &str,
-    kind: &str,
-) -> Result<(Vec<ColumnInfo>, Vec<IndexInfo>, Option<TextResultSet>), String> {
-    let schema_owned = schema.to_string();
-    let rel_owned = relation.to_string();
-    let is_view = kind == "view";
-    let rt = tokio::runtime::Runtime::new().map_err(|e| format!("Tokio runtime error: {e}"))?;
-    rt.block_on(async move {
-        let client = connect_postgres(cfg, password)
-            .await
-            .map_err(|e| e.to_string())?;
-        let cols = list_columns(&client, &schema_owned, &rel_owned)
-            .await
-            .map_err(|e| e.to_string())?;
-        let idxs = list_indexes(&client, &schema_owned, &rel_owned)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        let quoted = format!(
-            "SELECT * FROM \"{}\".\"{}\" LIMIT {}",
-            schema_owned.replace('"', "\"\""),
-            rel_owned.replace('"', "\"\""),
-            GRID_MAX_ROWS
-        );
-        let preview = if is_view {
-            // Views can be expensive; still safe with LIMIT, or execute directly
-            execute_text_query_batched(&client, &quoted, |_| {})
-                .await
-                .map(Some)
-                .map_err(|e| e.to_string())?
-        } else {
-            execute_text_query_batched(&client, &quoted, |_| {})
-                .await
-                .map(Some)
-                .map_err(|e| e.to_string())?
-        };
-
-        Ok((cols, idxs, preview))
-    })
-}
-
-
-
-/// Runs `EXPLAIN (ANALYZE, BUFFERS)` on `sql` on a worker thread and returns plan lines.
-pub fn run_explain_analyze_blocking(
-    cfg: &PgConnectionConfig,
-    password: Option<&str>,
-    sql: &str,
-) -> Result<Vec<String>, String> {
-    let sql_owned = sql.to_string();
-    let rt = tokio::runtime::Runtime::new().map_err(|e| format!("Tokio runtime error: {e}"))?;
-    rt.block_on(async move {
-        let client = connect_postgres(cfg, password)
-            .await
-            .map_err(|e| e.to_string())?;
-        run_explain_analyze(&client, &sql_owned)
-            .await
-            .map_err(|e| e.to_string())
-    })
-}
-
-
-/// Executes a single SQL statement in text mode with batched streaming (`GRID_BATCH_SIZE`),
-/// enforcing `GRID_MAX_ROWS` on a worker thread.
-pub fn execute_text_query_blocking(
-    cfg: &PgConnectionConfig,
-    password: Option<&str>,
-    sql: &str,
-) -> Result<TextResultSet, String> {
-    let sql_owned = sql.to_string();
-    let rt = tokio::runtime::Runtime::new().map_err(|e| format!("Tokio runtime error: {e}"))?;
-    rt.block_on(async move {
-        let client = connect_postgres(cfg, password)
-            .await
-            .map_err(|e| e.to_string())?;
-        execute_text_query_batched(&client, &sql_owned, |_| {})
-            .await
-            .map_err(|e| e.to_string())
-    })
-}
-
-
-
-/// Fetches active PostgreSQL sessions and blocking PIDs on a worker thread.
-pub fn fetch_active_sessions_blocking(
-    cfg: &PgConnectionConfig,
-    password: Option<&str>,
-) -> Result<Vec<ActiveSessionInfo>, String> {
-    let rt = tokio::runtime::Runtime::new().map_err(|e| format!("Tokio runtime error: {e}"))?;
-    rt.block_on(async move {
-        let client = connect_postgres(cfg, password)
-            .await
-            .map_err(|e| e.to_string())?;
-        list_active_sessions(&client)
-            .await
-            .map_err(|e| e.to_string())
-    })
-}
-
-/// Lists tables, views, and materialized views inside `schema`.
 pub async fn list_relations(
     client: &Client,
     schema: &str,
@@ -453,7 +457,6 @@ pub async fn list_relations(
         .collect())
 }
 
-/// Fetches column metadata and primary-key flags for `schema.table`.
 pub async fn list_columns(
     client: &Client,
     schema: &str,
@@ -495,7 +498,6 @@ pub async fn list_columns(
         .collect())
 }
 
-/// Fetches indexes and definitions for `schema.table`.
 pub async fn list_indexes(
     client: &Client,
     schema: &str,
@@ -530,7 +532,6 @@ pub async fn list_indexes(
         .collect())
 }
 
-/// Fetches active sessions and blocking PIDs from `pg_stat_activity` and `pg_blocking_pids`.
 pub async fn list_active_sessions(client: &Client) -> Result<Vec<ActiveSessionInfo>, PgCoreError> {
     let rows = client
         .query(
@@ -604,14 +605,17 @@ pub fn split_sql_statements(sql: &str) -> Result<Vec<String>, PgCoreError> {
 }
 
 /// Classifies a single SQL statement to flag destructive operations before execution.
+/// Fails CLOSED on parse errors so unparseable or comment-prefixed risky statements
+/// always require explicit user confirmation.
 pub fn classify_statement_risk(sql: &str) -> StatementRisk {
     let dialect = PostgreSqlDialect {};
-    let Ok(stmts) = Parser::parse_sql(&dialect, sql) else {
-        let upper = sql.trim().to_uppercase();
-        if upper.starts_with("DROP ") || upper.starts_with("TRUNCATE ") {
-            return StatementRisk::NeedsConfirmation("Destructive DDL statement detected".into());
+    let stmts = match Parser::parse_sql(&dialect, sql) {
+        Ok(stmts) => stmts,
+        Err(err) => {
+            return StatementRisk::NeedsConfirmation(format!(
+                "SQL could not be parsed cleanly ({err}); confirm before executing"
+            ));
         }
-        return StatementRisk::Safe;
     };
 
     for stmt in stmts {
@@ -643,6 +647,55 @@ pub fn classify_statement_risk(sql: &str) -> StatementRisk {
     StatementRisk::Safe
 }
 
+/// Redacts `PASSWORD '...'` literals (e.g. in `CREATE ROLE` / `ALTER USER`)
+/// before storing SQL in query history.
+pub fn redact_sensitive_sql(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let lower = sql.to_ascii_lowercase();
+    let lbytes = lower.as_bytes();
+    let kw = b"password";
+
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if i + kw.len() <= lbytes.len() && &lbytes[i..i + kw.len()] == kw {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+            let mut j = i + kw.len();
+            let next_ok = j < bytes.len() && bytes[j].is_ascii_whitespace();
+            if prev_ok && next_ok {
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'\'' {
+                    // Copy `PASSWORD` + whitespace verbatim, then redact the single-quoted literal.
+                    out.push_str(&sql[i..j]);
+                    out.push_str("'***'");
+                    j += 1;
+                    while j < bytes.len() {
+                        if bytes[j] == b'\'' {
+                            if j + 1 < bytes.len() && bytes[j + 1] == b'\'' {
+                                j += 2;
+                                continue;
+                            }
+                            j += 1;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -665,7 +718,7 @@ mod tests {
     }
 
     #[test]
-    fn flags_unfiltered_delete_and_drop_but_allows_filtered_select() {
+    fn flags_destructive_and_unparseable_statements_closed() {
         assert_eq!(
             classify_statement_risk("SELECT * FROM users WHERE id = 1;"),
             StatementRisk::Safe
@@ -682,6 +735,10 @@ mod tests {
             classify_statement_risk("UPDATE users SET active = false;"),
             StatementRisk::NeedsConfirmation(_)
         ));
+        assert!(matches!(
+            classify_statement_risk("-- sneaky comment\nNOT VALID SQL DELETE FROM users"),
+            StatementRisk::NeedsConfirmation(_)
+        ));
         assert_eq!(
             classify_statement_risk("UPDATE users SET active = false WHERE id = 1;"),
             StatementRisk::Safe
@@ -689,26 +746,24 @@ mod tests {
     }
 
     #[test]
-    fn builds_pg_config_without_password_in_display_target() {
-        let cfg = PgConnectionConfig::new("Local", "127.0.0.1", 5432, "app_db", "postgres");
-        assert_eq!(cfg.display_target(), "postgres@127.0.0.1:5432/app_db");
+    fn builds_pg_config_with_ssl_mode_and_no_password_in_target() {
+        let mut cfg = PgConnectionConfig::new("Cloud", "db.example.com", 5432, "app_db", "admin");
+        cfg.ssl_mode = SslMode::Require;
+        assert_eq!(cfg.display_target(), "admin@db.example.com:5432/app_db");
         let pg_cfg = cfg.to_pg_config(Some("secret"));
         assert_eq!(pg_cfg.get_ports(), &[5432]);
         assert_eq!(pg_cfg.get_dbname(), Some("app_db"));
+        assert_eq!(pg_cfg.get_ssl_mode(), PgSslMode::Require);
     }
 
     #[test]
-    fn batch_and_cap_constants_match_plan() {
-        assert_eq!(GRID_BATCH_SIZE, 500);
-        assert_eq!(GRID_MAX_ROWS, 10_000);
-    }
-
-    #[test]
-    fn preserves_null_and_empty_string_distinction() {
-        let null_val: Option<String> = None;
-        let empty_val: Option<String> = Some(String::new());
-        assert_ne!(null_val, empty_val);
-        assert_eq!(null_val, None);
-        assert_eq!(empty_val.as_deref(), Some(""));
+    fn redacts_password_literals_for_history() {
+        let sql = "ALTER USER app_user WITH PASSWORD 'super''secret';";
+        assert_eq!(
+            redact_sensitive_sql(sql),
+            "ALTER USER app_user WITH PASSWORD '***';"
+        );
+        let safe = "SELECT password_hash FROM users;";
+        assert_eq!(redact_sensitive_sql(safe), safe);
     }
 }

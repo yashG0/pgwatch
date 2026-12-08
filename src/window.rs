@@ -19,21 +19,23 @@
  */
 
 use std::cell::{Cell, RefCell};
-use std::time::Duration;
+use std::sync::Once;
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use gtk::{gdk, gio, glib};
 use pgwatch_core::{
-    classify_statement_risk, execute_text_query_blocking, fetch_active_sessions_blocking,
-    fetch_relation_inspector_blocking, fetch_relations_blocking, fetch_schemas_blocking,
-    run_explain_analyze_blocking, split_sql_statements, ActiveSessionInfo, ColumnInfo, IndexInfo,
-    PgConnectionConfig, RelationInfo, StatementRisk, TextResultSet, GRID_MAX_ROWS,
+    classify_statement_risk, redact_sensitive_sql, split_sql_statements, test_connection_blocking,
+    ActiveSessionInfo, ColumnInfo, IndexInfo, PgConnectionConfig, PgSession, RelationInfo, SslMode,
+    StatementRisk, TextResultSet, GRID_MAX_ROWS,
 };
 
 const MAX_SIDEBAR_RENDER_ROWS: usize = 150;
 const MAX_GRID_RENDER_ROWS: usize = 200;
 const MAX_HISTORY_ITEMS: usize = 250;
+
+static CSS_INSTALLED: Once = Once::new();
 
 #[derive(Clone)]
 struct QueryHistoryEntry {
@@ -66,6 +68,18 @@ const PGWATCH_CSS: &str = r#"
     background-color: color-mix(in srgb, @error_bg_color 20%, transparent);
     color: @error_color;
 }
+.pg-sidebar-active {
+    background-color: color-mix(in srgb, @accent_bg_color 14%, transparent);
+    box-shadow: inset 3px 0 0 @accent_color;
+}
+.pg-sidebar-dim-pill {
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 0.72em;
+    font-weight: 700;
+    background-color: alpha(currentColor, 0.08);
+    color: alpha(currentColor, 0.65);
+}
 textview.pg-editor-view,
 textview.pg-editor-view text {
     font-family: "JetBrains Mono", monospace;
@@ -94,6 +108,10 @@ textview.pg-editor-view text {
     font-family: "JetBrains Mono", monospace;
     border-bottom: 1px solid alpha(currentColor, 0.07);
     border-right: 1px solid alpha(currentColor, 0.06);
+    transition: background-color 120ms ease;
+}
+.pg-grid-cell:hover {
+    background-color: color-mix(in srgb, @accent_bg_color 10%, transparent);
 }
 .pg-grid-cell-alt {
     background-color: alpha(currentColor, 0.025);
@@ -113,15 +131,17 @@ textview.pg-editor-view text {
 "#;
 
 fn install_css() {
-    let provider = gtk::CssProvider::new();
-    provider.load_from_string(PGWATCH_CSS);
-    if let Some(display) = gdk::Display::default() {
-        gtk::style_context_add_provider_for_display(
-            &display,
-            &provider,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
-    }
+    CSS_INSTALLED.call_once(|| {
+        let provider = gtk::CssProvider::new();
+        provider.load_from_string(PGWATCH_CSS);
+        if let Some(display) = gdk::Display::default() {
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+    });
 }
 
 fn current_local_timestamp() -> String {
@@ -129,6 +149,17 @@ fn current_local_timestamp() -> String {
         .and_then(|dt| dt.format("%Y-%m-%d %H:%M:%S"))
         .map(|s| s.to_string())
         .unwrap_or_else(|_| "Unknown time".to_string())
+}
+
+fn format_duration(d: Duration) -> String {
+    let ms = d.as_secs_f64() * 1000.0;
+    if ms < 1.0 {
+        "< 1 ms".to_string()
+    } else if ms < 1000.0 {
+        format!("{ms:.0} ms")
+    } else {
+        format!("{:.2} s", d.as_secs_f64())
+    }
 }
 
 fn format_bytes(bytes: i64) -> String {
@@ -153,7 +184,9 @@ fn format_cell_display(cell: &Option<String>) -> (String, &'static str, bool) {
     match cell {
         None => ("NULL".to_string(), "pg-null-badge", true),
         Some(s) if s.is_empty() => ("\"\" (empty)".to_string(), "pg-null-badge", true),
-        Some(s) if s == "true" || s == "false" => (s.clone(), "pg-bool-badge", false),
+        Some(s) if s == "true" || s == "false" || s == "t" || s == "f" => {
+            (s.clone(), "pg-bool-badge", false)
+        }
         Some(s) => (s.clone(), "", false),
     }
 }
@@ -302,6 +335,7 @@ fn build_result_panel(
 
     let copy_btn = gtk::Button::with_label("Copy TSV");
     copy_btn.add_css_class("flat");
+    copy_btn.set_tooltip_text(Some("Copy all returned rows as tab-separated values"));
     let tsv = grid_to_tsv(grid_data);
     let win_weak_copy = window.downgrade();
     copy_btn.connect_clicked(move |btn| {
@@ -316,30 +350,59 @@ fn build_result_panel(
         btn.set_label("Copied");
     });
 
-    let export_csv_btn = gtk::Button::with_label("Export CSV");
+    // Consolidated Export popover menu (CSV + TSV)
+    let export_menu_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    export_menu_box.set_margin_top(6);
+    export_menu_box.set_margin_bottom(6);
+    export_menu_box.set_margin_start(6);
+    export_menu_box.set_margin_end(6);
+
+    let export_popover = gtk::Popover::new();
+    export_popover.set_child(Some(&export_menu_box));
+
+    let export_csv_btn = gtk::Button::with_label("Export as CSV (.csv)");
     export_csv_btn.add_css_class("flat");
+    export_csv_btn.set_halign(gtk::Align::Fill);
     let grid_csv = grid_data.clone();
     let win_weak_csv = window.downgrade();
+    let pop_csv = export_popover.clone();
     export_csv_btn.connect_clicked(move |_| {
+        pop_csv.popdown();
         if let Some(win) = win_weak_csv.upgrade() {
             export_grid_to_file(&win, &grid_csv, true);
         }
     });
 
-    let export_tsv_btn = gtk::Button::with_label("Export TSV");
+    let export_tsv_btn = gtk::Button::with_label("Export as TSV (.tsv)");
     export_tsv_btn.add_css_class("flat");
+    export_tsv_btn.set_halign(gtk::Align::Fill);
     let grid_tsv = grid_data.clone();
     let win_weak_tsv = window.downgrade();
+    let pop_tsv = export_popover.clone();
     export_tsv_btn.connect_clicked(move |_| {
+        pop_tsv.popdown();
         if let Some(win) = win_weak_tsv.upgrade() {
             export_grid_to_file(&win, &grid_tsv, false);
         }
     });
 
+    export_menu_box.append(&export_csv_btn);
+    export_menu_box.append(&export_tsv_btn);
+
+    let export_content = adw::ButtonContent::builder()
+        .icon_name("document-save-symbolic")
+        .label("Export")
+        .build();
+    let export_menu_btn = gtk::MenuButton::builder()
+        .child(&export_content)
+        .popover(&export_popover)
+        .tooltip_text("Export query results to CSV or TSV")
+        .build();
+    export_menu_btn.add_css_class("flat");
+
     bar.append(&summary);
     bar.append(&copy_btn);
-    bar.append(&export_csv_btn);
-    bar.append(&export_tsv_btn);
+    bar.append(&export_menu_btn);
     container.append(&bar);
 
     if grid_data.columns.is_empty() && grid_data.rows.is_empty() {
@@ -391,6 +454,9 @@ fn build_result_panel(
             lbl.set_selectable(true);
             lbl.set_max_width_chars(64);
             lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            if text.len() > 48 || text.contains('\n') {
+                lbl.set_tooltip_text(Some(&text));
+            }
             lbl.add_css_class("pg-grid-cell");
             if is_alt {
                 lbl.add_css_class("pg-grid-cell-alt");
@@ -432,6 +498,9 @@ fn build_result_table(grid_data: &TextResultSet, max_render_rows: usize) -> gtk:
             lbl.set_selectable(true);
             lbl.set_max_width_chars(64);
             lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            if text.len() > 48 || text.contains('\n') {
+                lbl.set_tooltip_text(Some(&text));
+            }
             lbl.add_css_class("pg-grid-cell");
             if is_alt {
                 lbl.add_css_class("pg-grid-cell-alt");
@@ -542,15 +611,17 @@ mod imp {
         #[template_child]
         pub history_group: TemplateChild<adw::PreferencesGroup>,
 
+        pub cancel_sql_button: RefCell<Option<gtk::Button>>,
         pub active_config: RefCell<Option<PgConnectionConfig>>,
         pub active_password: RefCell<Option<String>>,
+        pub active_session: RefCell<Option<PgSession>>,
         pub is_connected: Cell<bool>,
         pub last_conn_error: RefCell<Option<String>>,
         pub all_schemas: RefCell<Vec<String>>,
         pub selected_schema: RefCell<Option<String>>,
         pub all_relations: RefCell<Vec<RelationInfo>>,
         pub inspected_relation: RefCell<Option<RelationInfo>>,
-        pub history_entries: RefCell<Vec<QueryHistoryEntry>>,
+        pub(super) history_entries: RefCell<Vec<QueryHistoryEntry>>,
         pub conn_row: RefCell<Option<adw::ActionRow>>,
         pub schema_rows: RefCell<Vec<adw::ActionRow>>,
         pub relation_rows: RefCell<Vec<adw::ActionRow>>,
@@ -599,8 +670,10 @@ mod imp {
                 sessions_group: TemplateChild::default(),
                 clear_history_button: TemplateChild::default(),
                 history_group: TemplateChild::default(),
+                cancel_sql_button: RefCell::new(None),
                 active_config: RefCell::new(None),
                 active_password: RefCell::new(None),
+                active_session: RefCell::new(None),
                 is_connected: Cell::new(false),
                 last_conn_error: RefCell::new(None),
                 all_schemas: RefCell::new(Vec::new()),
@@ -646,6 +719,51 @@ mod imp {
             self.sql_text_view.add_css_class("pg-editor-view");
             self.query_status_pill.add_css_class("pg-pill");
             self.query_status_pill.add_css_class("pg-pill-accent");
+            self.run_sql_button
+                .set_tooltip_text(Some("Run Query (Ctrl+Enter — runs selection if highlighted)"));
+
+            // Insert live Cancel button right next to Run Query (hidden until a query runs)
+            let cancel_btn = gtk::Button::builder()
+                .label("Cancel")
+                .tooltip_text("Cancel the currently running PostgreSQL query")
+                .visible(false)
+                .build();
+            cancel_btn.add_css_class("destructive-action");
+            if let Some(action_bar) = self.run_sql_button.parent().and_downcast::<gtk::Box>() {
+                action_bar.insert_child_after(&cancel_btn, Some(&*self.run_sql_button));
+            }
+            cancel_btn.connect_clicked(glib::clone!(
+                #[weak]
+                obj,
+                move |btn| {
+                    let Some(session) = obj.imp().active_session.borrow().clone() else {
+                        return;
+                    };
+                    btn.set_sensitive(false);
+                    obj.set_status_pill("Cancelling...", "pg-pill-warning");
+                    let obj_cb = obj.clone();
+                    glib::spawn_future_local(async move {
+                        let handle = gio::spawn_blocking(move || session.cancel_query_blocking());
+                        match handle.await {
+                            Ok(Ok(())) => {
+                                obj_cb
+                                    .imp()
+                                    .toast_overlay
+                                    .add_toast(adw::Toast::new("Cancellation requested"));
+                            }
+                            Ok(Err(err)) => {
+                                obj_cb
+                                    .imp()
+                                    .toast_overlay
+                                    .add_toast(adw::Toast::new(&format!("Cancel failed: {err}")));
+                            }
+                            Err(_) => {}
+                        }
+                    });
+                }
+            ));
+            *self.cancel_sql_button.borrow_mut() = Some(cancel_btn);
+
             obj.render_connection_status();
             obj.render_history();
 
@@ -692,6 +810,7 @@ mod imp {
             ));
 
             let key_ctrl = gtk::EventControllerKey::new();
+            key_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
             key_ctrl.connect_key_pressed(glib::clone!(
                 #[weak]
                 obj,
@@ -824,6 +943,7 @@ mod imp {
             if let Some(id) = self.search_debounce_timer.borrow_mut().take() {
                 id.remove();
             }
+            *self.active_session.borrow_mut() = None;
         }
     }
 
@@ -846,6 +966,15 @@ impl PgwatchWindow {
             .build()
     }
 
+    fn set_query_running(&self, running: bool) {
+        let imp = self.imp();
+        imp.run_sql_button.set_sensitive(!running);
+        if let Some(ref cancel_btn) = *imp.cancel_sql_button.borrow() {
+            cancel_btn.set_visible(running);
+            cancel_btn.set_sensitive(running);
+        }
+    }
+
     fn update_preview_scroller_height(&self) {
         let win_h = self.height().max(600) as f64;
         let max_preview_h = (win_h * 0.42).clamp(180.0, 520.0).round() as i32;
@@ -857,7 +986,7 @@ impl PgwatchWindow {
 
     fn record_history(&self, sql: String, summary: String, is_error: bool) {
         let entry = QueryHistoryEntry {
-            sql,
+            sql: redact_sensitive_sql(&sql),
             timestamp: current_local_timestamp(),
             summary,
             is_error,
@@ -1010,9 +1139,22 @@ impl PgwatchWindow {
         buf.text(&start, &end, false).to_string()
     }
 
+    fn sql_selected_or_all_text(&self) -> String {
+        let buf = self.imp().sql_text_view.buffer();
+        if let Some((start, end)) = buf.selection_bounds() {
+            let selected = buf.text(&start, &end, false).to_string();
+            if !selected.trim().is_empty() {
+                return selected;
+            }
+        }
+        self.sql_editor_text()
+    }
+
     fn mark_disconnected_with_error(&self, err_msg: Option<String>) {
         let imp = self.imp();
         imp.is_connected.set(false);
+        self.set_query_running(false);
+        *imp.active_session.borrow_mut() = None;
         if let Some(id) = imp.session_timer.borrow_mut().take() {
             id.remove();
         }
@@ -1028,10 +1170,10 @@ impl PgwatchWindow {
     }
 
     fn run_sql_statements(&self) {
-        let Some(cfg) = self.imp().active_config.borrow().clone() else {
-            self.imp()
-                .toast_overlay
-                .add_toast(adw::Toast::new("Configure a connection first"));
+        let Some(session) = self.imp().active_session.borrow().clone() else {
+            self.imp().toast_overlay.add_toast(adw::Toast::new(
+                "Not connected to PostgreSQL. Connect or test connection first.",
+            ));
             return;
         };
         if !self.imp().is_connected.get() {
@@ -1040,8 +1182,7 @@ impl PgwatchWindow {
             ));
             return;
         }
-        let password = self.imp().active_password.borrow().clone();
-        let raw_sql = self.sql_editor_text();
+        let raw_sql = self.sql_selected_or_all_text();
 
         let statements = match split_sql_statements(&raw_sql) {
             Ok(stmts) if !stmts.is_empty() => stmts,
@@ -1075,12 +1216,11 @@ impl PgwatchWindow {
 
                 let obj = self.clone();
                 let stmts_clone = statements.clone();
-                let pw_clone = password.clone();
+                let session_clone = session.clone();
                 dialog.connect_response(None, move |_, resp| {
                     if resp == "run" {
                         obj.execute_statement_list_async(
-                            cfg.clone(),
-                            pw_clone.clone(),
+                            session_clone.clone(),
                             stmts_clone.clone(),
                         );
                     }
@@ -1090,28 +1230,24 @@ impl PgwatchWindow {
             }
         }
 
-        self.execute_statement_list_async(cfg, password, statements);
+        self.execute_statement_list_async(session, statements);
     }
 
-    fn execute_statement_list_async(
-        &self,
-        cfg: PgConnectionConfig,
-        password: Option<String>,
-        statements: Vec<String>,
-    ) {
+    fn execute_statement_list_async(&self, session: PgSession, statements: Vec<String>) {
+        self.set_query_running(true);
         self.set_status_pill("Running...", "pg-pill-accent");
         let obj = self.clone();
         glib::spawn_future_local(async move {
             let total = statements.len();
             for (idx, sql) in statements.into_iter().enumerate() {
-                let c = cfg.clone();
-                let pw = password.clone();
+                let sess = session.clone();
                 let s = sql.clone();
-                let handle =
-                    gio::spawn_blocking(move || execute_text_query_blocking(&c, pw.as_deref(), &s));
+                let started = Instant::now();
+                let handle = gio::spawn_blocking(move || sess.execute_text_query_blocking(&s));
 
                 match handle.await {
                     Ok(Ok(grid)) => {
+                        let elapsed = format_duration(started.elapsed());
                         let panel = build_result_panel(&obj, &grid, MAX_GRID_RENDER_ROWS);
                         obj.imp().query_result_scroller.set_child(Some(&panel));
                         let cap = if grid.truncated {
@@ -1120,7 +1256,7 @@ impl PgwatchWindow {
                             String::new()
                         };
                         let status_msg = format!(
-                            "Stmt {}/{total} • {} rows • {} cols{cap}",
+                            "Stmt {}/{total} • {} rows • {} cols • {elapsed}{cap}",
                             idx + 1,
                             grid.rows.len(),
                             grid.columns.len()
@@ -1136,8 +1272,9 @@ impl PgwatchWindow {
                         obj.record_history(sql, status_msg, false);
                     }
                     Ok(Err(err_msg)) => {
-                        obj.set_status_pill("Query Failed", "pg-pill-error");
-                        obj.record_history(sql, format!("Error: {err_msg}"), true);
+                        let elapsed = format_duration(started.elapsed());
+                        obj.set_status_pill(&format!("Query Failed • {elapsed}"), "pg-pill-error");
+                        obj.record_history(sql, format!("Error ({elapsed}): {err_msg}"), true);
                         obj.imp()
                             .toast_overlay
                             .add_toast(adw::Toast::new(&format!("Query error: {err_msg}")));
@@ -1152,14 +1289,15 @@ impl PgwatchWindow {
                     }
                 }
             }
+            obj.set_query_running(false);
         });
     }
 
     fn run_explain_async(&self) {
-        let Some(cfg) = self.imp().active_config.borrow().clone() else {
+        let Some(session) = self.imp().active_session.borrow().clone() else {
             self.imp()
                 .toast_overlay
-                .add_toast(adw::Toast::new("Configure a connection first"));
+                .add_toast(adw::Toast::new("Not connected to PostgreSQL"));
             return;
         };
         if !self.imp().is_connected.get() {
@@ -1168,23 +1306,23 @@ impl PgwatchWindow {
                 .add_toast(adw::Toast::new("Not connected to PostgreSQL"));
             return;
         }
-        let password = self.imp().active_password.borrow().clone();
-        let sql = self.sql_editor_text();
+        let sql = self.sql_selected_or_all_text();
+        self.set_query_running(true);
         self.set_status_pill("Analyzing Plan...", "pg-pill-accent");
 
         let obj = self.clone();
         glib::spawn_future_local(async move {
             let sql_for_history = sql.clone();
-            let handle = gio::spawn_blocking(move || {
-                run_explain_analyze_blocking(&cfg, password.as_deref(), &sql)
-            });
+            let started = Instant::now();
+            let handle = gio::spawn_blocking(move || session.run_explain_analyze_blocking(&sql));
 
             match handle.await {
                 Ok(Ok(lines)) => {
+                    let elapsed = format_duration(started.elapsed());
                     let count = lines.len();
                     let plan_grid = build_plan_table(&lines);
                     obj.imp().query_result_scroller.set_child(Some(&plan_grid));
-                    let msg = format!("EXPLAIN Plan • {count} lines");
+                    let msg = format!("EXPLAIN Plan • {count} lines • {elapsed}");
                     obj.set_status_pill(&msg, "pg-pill-success");
                     obj.record_history(
                         format!("EXPLAIN (ANALYZE, BUFFERS) {sql_for_history}"),
@@ -1193,10 +1331,11 @@ impl PgwatchWindow {
                     );
                 }
                 Ok(Err(err_msg)) => {
-                    obj.set_status_pill("EXPLAIN Failed", "pg-pill-error");
+                    let elapsed = format_duration(started.elapsed());
+                    obj.set_status_pill(&format!("EXPLAIN Failed • {elapsed}"), "pg-pill-error");
                     obj.record_history(
                         format!("EXPLAIN (ANALYZE, BUFFERS) {sql_for_history}"),
-                        format!("Error: {err_msg}"),
+                        format!("Error ({elapsed}): {err_msg}"),
                         true,
                     );
                     obj.imp()
@@ -1210,6 +1349,7 @@ impl PgwatchWindow {
                     obj.imp().toast_overlay.add_toast(adw::Toast::new(&msg));
                 }
             }
+            obj.set_query_running(false);
         });
     }
 
@@ -1217,16 +1357,13 @@ impl PgwatchWindow {
         if !self.imp().is_connected.get() {
             return;
         }
-        let Some(cfg) = self.imp().active_config.borrow().clone() else {
+        let Some(session) = self.imp().active_session.borrow().clone() else {
             return;
         };
-        let password = self.imp().active_password.borrow().clone();
 
         let obj = self.clone();
         glib::spawn_future_local(async move {
-            let handle = gio::spawn_blocking(move || {
-                fetch_active_sessions_blocking(&cfg, password.as_deref())
-            });
+            let handle = gio::spawn_blocking(move || session.fetch_active_sessions_blocking());
 
             match handle.await {
                 Ok(Ok(sessions)) => {
@@ -1301,7 +1438,7 @@ impl PgwatchWindow {
         let dialog = adw::Dialog::builder()
             .title("Connect to PostgreSQL")
             .content_width(620)
-            .content_height(660)
+            .content_height(700)
             .build();
 
         let toolbar = adw::ToolbarView::new();
@@ -1365,6 +1502,17 @@ impl PgwatchWindow {
             pass_row.set_text(pw);
         }
 
+        let ssl_model = gtk::StringList::new(&["Prefer TLS", "Require TLS", "Disable TLS"]);
+        let ssl_row = adw::ComboRow::builder()
+            .title("SSL / TLS Mode")
+            .model(&ssl_model)
+            .selected(match default_cfg.ssl_mode {
+                SslMode::Prefer => 0,
+                SslMode::Require => 1,
+                SslMode::Disable => 2,
+            })
+            .build();
+
         let ro_row = adw::SwitchRow::builder()
             .title("Session Read-Only Mode")
             .subtitle("Sets default_transaction_read_only = on for this session")
@@ -1373,6 +1521,7 @@ impl PgwatchWindow {
 
         auth_group.add(&user_row);
         auth_group.add(&pass_row);
+        auth_group.add(&ssl_row);
         auth_group.add(&ro_row);
         page.add(&auth_group);
 
@@ -1407,6 +1556,7 @@ impl PgwatchWindow {
             let db_row = db_row.clone();
             let user_row = user_row.clone();
             let pass_row = pass_row.clone();
+            let ssl_row = ssl_row.clone();
             let ro_row = ro_row.clone();
             move || -> Result<(PgConnectionConfig, Option<String>), &'static str> {
                 let Ok(port) = port_row.text().trim().parse::<u16>() else {
@@ -1445,6 +1595,11 @@ impl PgwatchWindow {
                         &user_txt
                     },
                 );
+                cfg.ssl_mode = match ssl_row.selected() {
+                    1 => SslMode::Require,
+                    2 => SslMode::Disable,
+                    _ => SslMode::Prefer,
+                };
                 cfg.read_only = ro_row.is_active();
 
                 let pw_opt = if pw_txt.is_empty() {
@@ -1489,7 +1644,7 @@ impl PgwatchWindow {
 
                 glib::spawn_future_local(async move {
                     let handle = gio::spawn_blocking(move || {
-                        fetch_schemas_blocking(&cfg, pw_opt.as_deref())
+                        test_connection_blocking(&cfg, pw_opt.as_deref())
                     });
 
                     match handle.await {
@@ -1557,13 +1712,16 @@ impl PgwatchWindow {
                     let cfg_bg = cfg.clone();
                     let pw_bg = pw_opt.clone();
                     let handle = gio::spawn_blocking(move || {
-                        fetch_schemas_blocking(&cfg_bg, pw_bg.as_deref())
+                        let session = PgSession::connect_blocking(&cfg_bg, pw_bg.as_deref())?;
+                        let schemas = session.fetch_schemas_blocking()?;
+                        Ok::<(PgSession, Vec<String>), String>((session, schemas))
                     });
 
                     match handle.await {
-                        Ok(Ok(schemas)) => {
+                        Ok(Ok((session, schemas))) => {
                             *obj_cb.imp().active_config.borrow_mut() = Some(cfg);
                             *obj_cb.imp().active_password.borrow_mut() = pw_opt;
+                            *obj_cb.imp().active_session.borrow_mut() = Some(session);
                             *obj_cb.imp().last_conn_error.borrow_mut() = None;
                             obj_cb.imp().is_connected.set(true);
 
@@ -1626,15 +1784,23 @@ impl PgwatchWindow {
             return;
         };
         let password = self.imp().active_password.borrow().clone();
+        let existing_session = self.imp().active_session.borrow().clone();
         let target = cfg.display_target();
 
         let obj = self.clone();
         glib::spawn_future_local(async move {
-            let handle =
-                gio::spawn_blocking(move || fetch_schemas_blocking(&cfg, password.as_deref()));
+            let handle = gio::spawn_blocking(move || {
+                let session = match existing_session {
+                    Some(s) => s,
+                    None => PgSession::connect_blocking(&cfg, password.as_deref())?,
+                };
+                let schemas = session.fetch_schemas_blocking()?;
+                Ok::<(PgSession, Vec<String>), String>((session, schemas))
+            });
 
             match handle.await {
-                Ok(Ok(schemas)) => {
+                Ok(Ok((session, schemas))) => {
+                    *obj.imp().active_session.borrow_mut() = Some(session);
                     obj.imp().is_connected.set(true);
                     *obj.imp().last_conn_error.borrow_mut() = None;
                     *obj.imp().all_schemas.borrow_mut() = schemas.clone();
@@ -1670,25 +1836,72 @@ impl PgwatchWindow {
     fn apply_sidebar_filter(&self) {
         let imp = self.imp();
         let q = imp.sidebar_search_entry.text().trim().to_lowercase();
+        let active_schema = imp.selected_schema.borrow().clone();
+        let active_rel = imp.inspected_relation.borrow().clone();
 
         for row in imp.schema_rows.borrow_mut().drain(..) {
             imp.schema_group.remove(&row);
         }
 
         let all_schemas = imp.all_schemas.borrow();
-        let matching_schemas: Vec<&String> = all_schemas
+        let mut matching_schemas: Vec<&String> = all_schemas
             .iter()
             .filter(|s| q.is_empty() || s.to_lowercase().contains(&q))
             .collect();
+
+        // Keep `public` and user schemas above system catalogs (`pg_catalog`).
+        matching_schemas.sort_by_key(|s| {
+            if s.as_str() == "public" {
+                (0, s.as_str())
+            } else if s.starts_with("pg_") {
+                (2, s.as_str())
+            } else {
+                (1, s.as_str())
+            }
+        });
+
         let total_schemas = matching_schemas.len();
+        imp.schema_group
+            .set_title(&format!("Schemas ({total_schemas})"));
 
         for schema in matching_schemas.into_iter().take(MAX_SIDEBAR_RENDER_ROWS) {
+            let is_selected = active_schema.as_deref() == Some(schema.as_str());
+            let is_system = schema.starts_with("pg_");
+
             let row = adw::ActionRow::builder()
                 .title(schema)
                 .title_lines(1)
                 .use_markup(false)
                 .activatable(true)
                 .build();
+
+            let icon = gtk::Image::from_icon_name(if is_selected {
+                "folder-open-symbolic"
+            } else {
+                "folder-symbolic"
+            });
+            if is_selected {
+                icon.add_css_class("accent");
+            } else {
+                icon.add_css_class("dim-label");
+            }
+            row.add_prefix(&icon);
+
+            if is_system {
+                let sys = gtk::Label::new(Some("SYSTEM"));
+                sys.add_css_class("pg-sidebar-dim-pill");
+                sys.set_valign(gtk::Align::Center);
+                row.add_suffix(&sys);
+            }
+
+            if is_selected {
+                row.add_css_class("pg-sidebar-active");
+                let check = gtk::Image::from_icon_name("object-select-symbolic");
+                check.add_css_class("accent");
+                check.set_valign(gtk::Align::Center);
+                row.add_suffix(&check);
+            }
+
             let schema_name = schema.clone();
             let obj = self.clone();
             row.connect_activated(move |_| {
@@ -1712,16 +1925,10 @@ impl PgwatchWindow {
             imp.schema_rows.borrow_mut().push(more_row);
         }
 
-        let schema_label = imp
-            .selected_schema
-            .borrow()
-            .clone()
-            .unwrap_or_else(|| "none".to_string());
+        let schema_label = active_schema.unwrap_or_else(|| "none".to_string());
         for row in imp.relation_rows.borrow_mut().drain(..) {
             imp.relations_group.remove(&row);
         }
-        imp.relations_group
-            .set_title(&format!("Tables & Views ({schema_label})"));
 
         let all_relations = imp.all_relations.borrow();
         let matching_rels: Vec<&RelationInfo> = all_relations
@@ -1733,8 +1940,14 @@ impl PgwatchWindow {
             })
             .collect();
         let total_rels = matching_rels.len();
+        imp.relations_group.set_title(&format!(
+            "Tables and Views — {schema_label} ({total_rels})"
+        ));
 
         for rel in matching_rels.into_iter().take(MAX_SIDEBAR_RENDER_ROWS) {
+            let is_inspected = active_rel
+                .as_ref()
+                .is_some_and(|r| r.schema == rel.schema && r.name == rel.name);
             let row = adw::ActionRow::builder()
                 .title(&rel.name)
                 .title_lines(1)
@@ -1743,6 +1956,40 @@ impl PgwatchWindow {
                 .use_markup(false)
                 .activatable(true)
                 .build();
+
+            let icon_name = match rel.kind.as_str() {
+                "view" | "materialized_view" => "view-reveal-symbolic",
+                _ => "view-grid-symbolic",
+            };
+            let icon = gtk::Image::from_icon_name(icon_name);
+            icon.add_css_class(if is_inspected { "accent" } else { "dim-label" });
+            row.add_prefix(&icon);
+
+            if is_inspected {
+                row.add_css_class("pg-sidebar-active");
+            }
+
+            let run_btn = gtk::Button::from_icon_name("media-playback-start-symbolic");
+            run_btn.add_css_class("flat");
+            run_btn.add_css_class("circular");
+            run_btn.set_valign(gtk::Align::Center);
+            run_btn.set_tooltip_text(Some("Query top 100 rows in SQL Editor"));
+            let rel_for_sql = rel.clone();
+            let obj_for_sql = self.clone();
+            run_btn.connect_clicked(move |_| {
+                let sql = format!(
+                    "SELECT *\nFROM \"{}\".\"{}\"\nLIMIT 100;",
+                    rel_for_sql.schema.replace('"', "\"\""),
+                    rel_for_sql.name.replace('"', "\"\"")
+                );
+                obj_for_sql.imp().sql_text_view.buffer().set_text(&sql);
+                obj_for_sql
+                    .imp()
+                    .workspace_stack
+                    .set_visible_child_name("sql");
+                obj_for_sql.run_sql_statements();
+            });
+            row.add_suffix(&run_btn);
 
             let rel_clone = rel.clone();
             let obj = self.clone();
@@ -1768,21 +2015,17 @@ impl PgwatchWindow {
             imp.relation_rows.borrow_mut().push(more_row);
         }
     }
-
     fn load_relations_for_schema(&self, schema: &str) {
-        let Some(cfg) = self.imp().active_config.borrow().clone() else {
+        let Some(session) = self.imp().active_session.borrow().clone() else {
             return;
         };
-        let password = self.imp().active_password.borrow().clone();
         let schema_owned = schema.to_string();
         *self.imp().selected_schema.borrow_mut() = Some(schema_owned.clone());
 
         let obj = self.clone();
         glib::spawn_future_local(async move {
             let s_arg = schema_owned.clone();
-            let handle = gio::spawn_blocking(move || {
-                fetch_relations_blocking(&cfg, password.as_deref(), &s_arg)
-            });
+            let handle = gio::spawn_blocking(move || session.fetch_relations_blocking(&s_arg));
 
             match handle.await {
                 Ok(Ok(relations)) => {
@@ -1804,23 +2047,16 @@ impl PgwatchWindow {
     }
 
     fn inspect_relation_async(&self, rel: &RelationInfo) {
-        let Some(cfg) = self.imp().active_config.borrow().clone() else {
+        let Some(session) = self.imp().active_session.borrow().clone() else {
             return;
         };
-        let password = self.imp().active_password.borrow().clone();
         let rel_owned = rel.clone();
 
         let obj = self.clone();
         glib::spawn_future_local(async move {
             let r_arg = rel_owned.clone();
             let handle = gio::spawn_blocking(move || {
-                fetch_relation_inspector_blocking(
-                    &cfg,
-                    password.as_deref(),
-                    &r_arg.schema,
-                    &r_arg.name,
-                    &r_arg.kind,
-                )
+                session.fetch_relation_inspector_blocking(&r_arg.schema, &r_arg.name)
             });
 
             match handle.await {
@@ -1850,6 +2086,7 @@ impl PgwatchWindow {
     ) {
         let imp = self.imp();
         *imp.inspected_relation.borrow_mut() = Some(rel.clone());
+        self.apply_sidebar_filter();
         imp.open_in_sql_button.set_sensitive(true);
         imp.inspector_title_label.set_text(&format!(
             "{}.{} ({} • {})",
@@ -1970,7 +2207,12 @@ impl PgwatchWindow {
                     .subtitle(cfg.display_target())
                     .subtitle_lines(1)
                     .use_markup(false)
+                    .activatable(true)
                     .build();
+
+                let server_icon = gtk::Image::from_icon_name("network-server-symbolic");
+                server_icon.add_css_class("accent");
+                row.add_prefix(&server_icon);
 
                 let badge = gtk::Label::new(Some(if cfg.read_only { "READ-ONLY" } else { "RW" }));
                 badge.add_css_class("pg-pill");
@@ -1981,6 +2223,11 @@ impl PgwatchWindow {
                 });
                 badge.set_valign(gtk::Align::Center);
                 row.add_suffix(&badge);
+
+                let obj = self.clone();
+                row.connect_activated(move |_| {
+                    obj.open_connection_dialog();
+                });
 
                 imp.connection_group.add(&row);
                 *imp.conn_row.borrow_mut() = Some(row);
@@ -2005,16 +2252,17 @@ impl PgwatchWindow {
                     ));
                 }
 
-                let (title, subtitle, badge_txt, badge_cls) = match cfg_opt {
+                let (title, subtitle, badge_txt, badge_cls, icon_cls) = match cfg_opt {
                     Some(cfg) => {
                         let target = cfg.display_target();
-                        (cfg.name, target, "OFFLINE", "pg-pill-error")
+                        (cfg.name, target, "OFFLINE", "pg-pill-error", "error")
                     }
                     None => (
                         "Not Connected".to_string(),
-                        "Click server icon to connect".to_string(),
+                        "Click to configure connection".to_string(),
                         "IDLE",
                         "pg-pill-accent",
+                        "dim-label",
                     ),
                 };
 
@@ -2022,7 +2270,12 @@ impl PgwatchWindow {
                     .title(&title)
                     .subtitle(&subtitle)
                     .use_markup(false)
+                    .activatable(true)
                     .build();
+
+                let server_icon = gtk::Image::from_icon_name("network-server-symbolic");
+                server_icon.add_css_class(icon_cls);
+                row.add_prefix(&server_icon);
 
                 let badge = gtk::Label::new(Some(badge_txt));
                 badge.add_css_class("pg-pill");
@@ -2030,9 +2283,15 @@ impl PgwatchWindow {
                 badge.set_valign(gtk::Align::Center);
                 row.add_suffix(&badge);
 
+                let obj = self.clone();
+                row.connect_activated(move |_| {
+                    obj.open_connection_dialog();
+                });
+
                 imp.connection_group.add(&row);
                 *imp.conn_row.borrow_mut() = Some(row);
             }
         }
     }
+
 }
