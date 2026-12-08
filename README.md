@@ -16,63 +16,63 @@
   </p>
 </div>
 
-**PgWatch** (`me.yashgaurkar.PgWatch`) is a native Linux PostgreSQL client built with **Rust**, **GTK4**, **Libadwaita**, and **Meson**, backed by a headless `tokio-postgres` and `sqlparser` core.
+**PgWatch** (`me.yashgaurkar.PgWatch`) is a native Linux PostgreSQL client built with **Rust**, **GTK4**, **Libadwaita**, and **Meson**, backed by a headless `tokio-postgres`, `postgres-native-tls`, and `sqlparser` core.
 
 ---
 
 ## Features
 
-* **Connection Diagnostics & Graceful Error Handling**
-  * **Test Connection** check inside the connection dialog with live status reporting before opening a session.
-  * Lifecycle guard (`is_connected`) and clean fallback to the disconnected view with error details when connecting or refreshing fails.
-  * Optional **Session Read-Only Mode** (`SET default_transaction_read_only = on`).
-* **Schema & Catalog Browsing**
-  * Discovers schemas (`pg_namespace`) and relations (`pg_class`)—including tables, partitioned tables, views, and materialized views—alongside relation sizes (`pg_total_relation_size`).
-  * Debounced sidebar search and bounded row rendering for responsive catalog navigation.
-* **Relation Inspector**
-  * Displays column types, nullability, defaults, primary keys (`pg_attribute` / `pg_index`), and index definitions (`pg_get_indexdef`).
-  * Renders a scrollable row preview sized dynamically to the current window dimensions.
-* **SQL Editor, 50/50 Split & Bundled JetBrains Mono**
-  * Resizable initial 50/50 vertical split between the SQL editor and output grid while keeping manual divider resizing unrestricted.
-  * Bundles `JetBrainsMono-Regular.ttf` via GResources and registers it with Fontconfig (`FcConfigAppFontAddFile`) at startup.
-  * Keeps **Run Query** (`Ctrl+Enter`) prominent in the action bar while nesting **EXPLAIN (ANALYZE, BUFFERS)**, **Sample SQL**, and **Clear** inside a native overflow menu.
-* **Result Grid, Guards & Export**
-  * Streams text-mode results in `500`-row batches up to a `10,000`-row cap (`truncated` flag) while distinguishing `NULL` from empty strings (`""`), styling booleans, and aligning numeric values.
-  * Splits multi-statement SQL via `sqlparser` (`PostgreSqlDialect`) while preserving `$$...$$` dollar-quoted blocks, and prompts with `AdwAlertDialog` before destructive `DROP`, `TRUNCATE`, or unfiltered `DELETE`/`UPDATE` statements.
-  * Supports one-click **Copy TSV**, **Export CSV**, and **Export TSV** via `gtk::FileDialog::save`.
-* **Query History & Live Session Monitoring**
-  * Records executed queries and `EXPLAIN` plans with local date and time stamps, status badges, click-to-reload into the SQL editor, and history clearing.
-  * Monitors `pg_stat_activity` and `pg_blocking_pids(pid)` on demand or via a 3-second auto-refresh toggle with proper timer cleanup.
+- **Persistent Sessions, TLS & Connection Diagnostics**
+  - Maintains a long-lived PostgreSQL session (`PgSession`) per window on a shared Tokio runtime—supporting multi-statement transactions (`BEGIN`/`COMMIT`), `SET` parameters, temp tables, and live query cancellation.
+  - Configurable **SSL / TLS Mode** (`Prefer`, `Require`, `Disable`) via `postgres-native-tls`, **Test Connection** diagnostics, and optional **Session Read-Only Mode** (`SET default_transaction_read_only = on`).
+  - Lifecycle guard (`is_connected`) with clean fallback to the disconnected view and error details when connecting fails.
+- **Schema & Catalog Browsing**
+  - Discovers schemas (`pg_namespace`) and relations (`pg_class`)—including tables, partitioned tables, views, and materialized views—alongside relation sizes (`pg_total_relation_size`).
+  - Prioritizes `public` and user schemas above `pg_catalog` (`SYSTEM` badge), highlights active items with accent indicators, includes debounced search, and provides one-click **Quick Query** buttons on every table and view.
+- **Relation Inspector**
+  - Displays column types, nullability, defaults, primary keys (`pg_attribute` / `pg_index`), and index definitions (`pg_get_indexdef`).
+  - Renders a bounded `LIMIT 100` row preview sized dynamically to the current window dimensions.
+- **SQL Editor, 50/50 Split & Bundled JetBrains Mono**
+  - Resizable initial 50/50 vertical split between the SQL editor and output grid while keeping manual divider resizing unrestricted.
+  - Bundles `JetBrainsMono-Regular.ttf` via GResources and registers it with Fontconfig (`FcConfigAppFontAddFile`) at startup.
+  - Selection-aware **Run Query** (`Ctrl+Enter` executes highlighted SQL or the full buffer), a live **Cancel** button during execution, elapsed query duration in the status pill, and an overflow menu for **EXPLAIN (ANALYZE, BUFFERS)**, **Sample SQL**, and **Clear**.
+- **Text-Mode Result Grid, Safety Guards & Export**
+  - Executes queries in PostgreSQL simple-query text mode so all PostgreSQL types (`uuid`, `numeric`, `timestamptz`, `date`, `jsonb`, arrays) render accurately while keeping `NULL` distinct from `""`, up to a `10,000`-row UI cap (`truncated` flag).
+  - Fail-closed SQL risk guard via `sqlparser` (`PostgreSqlDialect`, preserving `$$...$$` dollar-quoted blocks) that prompts with `AdwAlertDialog` before `DROP`, `TRUNCATE`, unfiltered `DELETE`/`UPDATE`, or unparseable statements.
+  - Runs `EXPLAIN (ANALYZE, BUFFERS)` inside `BEGIN READ ONLY ... ROLLBACK` so mutating DML fails loudly and never commits.
+  - Supports one-click **Copy TSV** and a consolidated **Export** menu for **CSV** and **TSV** via `gtk::FileDialog::save`.
+- **Query History & Live Session Monitoring**
+  - Records executed queries and `EXPLAIN` plans with local timestamps, elapsed duration, status badges, click-to-reload into the SQL editor, and automatic `PASSWORD '...'` redaction.
+  - Monitors `pg_stat_activity` and `pg_blocking_pids(pid)` on demand or via a 3-second auto-refresh toggle with clean timer teardown.
 
 ---
 
 ## Architecture
 
-PgWatch keeps database execution, catalog introspection, and SQL parsing in `pgwatch-core`, isolated from the GTK4 / Libadwaita UI thread:
+PgWatch keeps database sessions, TLS, catalog introspection, and SQL parsing in `pgwatch-core`, isolated from the GTK4 / Libadwaita UI thread:
 
 ```mermaid
 flowchart TB
     subgraph UI["GTK4 + Libadwaita Frontend (src/)"]
         Main["main.rs\n(GResources + Fontconfig JetBrains Mono)"]
         App["PgwatchApplication\n(me.yashgaurkar.PgWatch)"]
-        Win["PgwatchWindow\n(Connection Guard, 50/50 SQL & Grid,\nInspector, Sessions & History)"]
+        Win["PgwatchWindow\n(Sidebar Hierarchy, 50/50 SQL & Grid,\nCancel & Timing, Inspector, Sessions & History)"]
     end
 
     subgraph Core["pgwatch-core (crates/pg-core)"]
-        Parser["SQL Splitter & Risk Guard\n(PostgreSqlDialect, $$...$$)"]
-        Catalog["Catalog & Session Introspector\n(Schemas, Relations, Columns, Indexes, Locks)"]
-        Query["Batched Text Executor & EXPLAIN\n(500-row batches, 10,000-row cap)"]
+        Parser["SQL Splitter, Fail-Closed Risk Guard\n& Password Redactor (PostgreSqlDialect)"]
+        Session["Persistent PgSession + Shared Tokio Runtime\n(TLS Prefer/Require/Disable, CancelToken)"]
+        Query["Simple-Query Text Mode, Read-Only EXPLAIN\n& Catalog/Session Introspection"]
     end
 
     subgraph DB["PostgreSQL Server"]
-        Pg["tokio-postgres Session\n(pg_catalog, EXPLAIN ANALYZE, pg_stat_activity)"]
+        Pg["PostgreSQL Backend\n(pg_catalog, EXPLAIN ANALYZE, pg_stat_activity)"]
     end
 
     Main --> App --> Win
     Win <--> Parser
-    Win <--> Catalog
-    Win <--> Query
-    Catalog <--> Pg
+    Win <--> Session
+    Session <--> Query
     Query <--> Pg
 ```
 
@@ -84,8 +84,11 @@ flowchart TB
 PgWatch/
 ├── Cargo.toml                  # Workspace manifest (. + crates/pg-core)
 ├── meson.build                 # Top-level Meson build configuration
+├── data/
+│   └── icons/hicolor/scalable/apps/
+│       └── me.yashgaurkar.PgWatch.svg
 ├── crates/
-│   └── pg-core/                # Headless Rust library (tokio-postgres, sqlparser, tokio)
+│   └── pg-core/                # Headless Rust library (tokio-postgres, postgres-native-tls, sqlparser)
 │       ├── Cargo.toml
 │       └── src/
 │           └── lib.rs
@@ -96,8 +99,6 @@ PgWatch/
     ├── window.ui
     ├── fonts/
     │   └── JetBrainsMono-Regular.ttf
-    ├── icons/
-    │   └── scalable/apps/me.yashgaurkar.PgWatch.svg
     └── pgwatch.gresource.xml
 ```
 
