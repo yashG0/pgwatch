@@ -240,6 +240,10 @@ fn is_numeric_column(grid_data: &TextResultSet, column: usize) -> bool {
     all_numeric && has_value
 }
 
+fn expandable_text_column(numeric_columns: &[bool]) -> Option<usize> {
+    numeric_columns.iter().rposition(|is_numeric| !is_numeric)
+}
+
 fn escape_csv_field(val: &str) -> String {
     if val.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", val.replace('"', "\"\""))
@@ -549,8 +553,13 @@ fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResultSet>) -> g
     row_number_column.set_resizable(true);
     column_view.append_column(&row_number_column);
 
+    let numeric_columns = (0..grid_data.columns.len())
+        .map(|column_index| is_numeric_column(&grid_data, column_index))
+        .collect::<Vec<_>>();
+    let expanding_column = expandable_text_column(&numeric_columns);
+
     for (column_index, column_name) in grid_data.columns.iter().enumerate() {
-        let numeric = is_numeric_column(&grid_data, column_index);
+        let numeric = numeric_columns[column_index];
         let factory = gtk::SignalListItemFactory::new();
         factory.connect_setup(move |_, object| {
             let Some(list_item) = object.downcast_ref::<gtk::ListItem>() else {
@@ -609,7 +618,7 @@ fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResultSet>) -> g
         let column = gtk::ColumnViewColumn::new(Some(column_name), Some(factory));
         column.set_fixed_width(initial_column_width(&grid_data, column_index, column_name));
         column.set_resizable(true);
-        if column_index + 1 == grid_data.columns.len() {
+        if expanding_column == Some(column_index) {
             column.set_expand(true);
         }
         column_view.append_column(&column);
@@ -3059,5 +3068,11 @@ mod tests {
             truncated: false,
         };
         assert!(!is_numeric_column(&mixed, 0));
+    }
+
+    #[test]
+    fn numeric_trailing_columns_do_not_expand() {
+        assert_eq!(expandable_text_column(&[false, false, true]), Some(1));
+        assert_eq!(expandable_text_column(&[true, true]), None);
     }
 }
