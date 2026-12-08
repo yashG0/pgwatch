@@ -19,6 +19,7 @@
  */
 
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::Once;
 use std::time::{Duration, Instant};
 
@@ -129,6 +130,19 @@ drawingarea.pg-editor-gutter {
 .pg-grid-cell-alt {
     background-color: alpha(currentColor, 0.025);
 }
+.pg-result-cell {
+    padding: 7px 14px;
+    font-family: "JetBrains Mono", monospace;
+}
+.pg-result-cell-alt {
+    background-color: alpha(currentColor, 0.025);
+}
+.pg-result-cell:hover {
+    background-color: color-mix(in srgb, @accent_bg_color 10%, transparent);
+}
+columnview row:selected .pg-result-cell {
+    background-color: color-mix(in srgb, @accent_bg_color 34%, transparent);
+}
 .pg-grid-rownum {
     color: alpha(currentColor, 0.45);
     min-width: 38px;
@@ -212,6 +226,20 @@ fn is_numeric_like(cell: &Option<String>) -> bool {
     !t.is_empty() && t.parse::<f64>().is_ok()
 }
 
+fn is_numeric_column(grid_data: &TextResultSet, column: usize) -> bool {
+    let mut has_value = false;
+    let all_numeric = grid_data
+        .rows
+        .iter()
+        .filter_map(|row| row.get(column).and_then(Option::as_deref))
+        .filter(|value| !value.trim().is_empty())
+        .all(|value| {
+            has_value = true;
+            value.trim().parse::<f64>().is_ok()
+        });
+    all_numeric && has_value
+}
+
 fn escape_csv_field(val: &str) -> String {
     if val.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", val.replace('"', "\"\""))
@@ -246,12 +274,22 @@ fn grid_to_csv(grid_data: &TextResultSet) -> String {
 }
 
 fn grid_to_tsv(grid_data: &TextResultSet) -> String {
+    grid_to_tsv_rows(grid_data, 0..grid_data.rows.len())
+}
+
+fn grid_to_tsv_rows(
+    grid_data: &TextResultSet,
+    row_indices: impl IntoIterator<Item = usize>,
+) -> String {
     let mut out = String::new();
     if !grid_data.columns.is_empty() {
         out.push_str(&grid_data.columns.join("\t"));
         out.push('\n');
     }
-    for row in &grid_data.rows {
+    for row_idx in row_indices {
+        let Some(row) = grid_data.rows.get(row_idx) else {
+            continue;
+        };
         let cells: Vec<String> = row
             .iter()
             .map(|c| match c {
@@ -263,6 +301,36 @@ fn grid_to_tsv(grid_data: &TextResultSet) -> String {
         out.push('\n');
     }
     out
+}
+
+fn selected_rows_to_tsv(
+    grid_data: &TextResultSet,
+    selection: &gtk::MultiSelection,
+) -> Option<(String, usize)> {
+    let rows = (0..grid_data.rows.len())
+        .filter(|index| selection.is_selected(*index as u32))
+        .collect::<Vec<_>>();
+    if rows.is_empty() {
+        return None;
+    }
+    let count = rows.len();
+    Some((grid_to_tsv_rows(grid_data, rows), count))
+}
+
+fn result_summary_text(grid_data: &TextResultSet) -> String {
+    if grid_data.truncated {
+        format!(
+            "{} rows fetched • {} columns • Fetch limit reached; more rows may exist",
+            grid_data.rows.len(),
+            grid_data.columns.len()
+        )
+    } else {
+        format!(
+            "{} rows • {} columns",
+            grid_data.rows.len(),
+            grid_data.columns.len()
+        )
+    }
 }
 
 fn export_grid_to_file(window: &PgwatchWindow, grid_data: &TextResultSet, as_csv: bool) {
@@ -302,6 +370,7 @@ fn export_grid_to_file(window: &PgwatchWindow, grid_data: &TextResultSet, as_csv
                     }
                 }
             }
+
             Err(err) if err.matches(gtk::DialogError::Dismissed) => {}
             Err(err) => {
                 win.imp()
@@ -312,35 +381,16 @@ fn export_grid_to_file(window: &PgwatchWindow, grid_data: &TextResultSet, as_csv
     });
 }
 
-fn build_result_panel(
-    window: &PgwatchWindow,
-    grid_data: &TextResultSet,
-    max_render_rows: usize,
-) -> gtk::Box {
+fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResultSet>) -> gtk::Box {
     let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
     container.add_css_class("pg-result-surface");
     container.set_hexpand(true);
     container.set_vexpand(true);
 
-    let render_limit = max_render_rows.min(MAX_GRID_RENDER_ROWS);
-    let shown = grid_data.rows.len().min(render_limit);
-
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     bar.add_css_class("pg-result-toolbar");
 
-    let summary_text = if grid_data.rows.len() > render_limit {
-        format!(
-            "Showing first {shown} of {} rows in grid • {} columns (export includes all)",
-            grid_data.rows.len(),
-            grid_data.columns.len()
-        )
-    } else {
-        format!(
-            "{} rows • {} columns",
-            grid_data.rows.len(),
-            grid_data.columns.len()
-        )
-    };
+    let summary_text = result_summary_text(&grid_data);
     let summary = gtk::Label::new(Some(&summary_text));
     summary.set_hexpand(true);
     summary.set_xalign(0.0);
@@ -349,9 +399,10 @@ fn build_result_panel(
     let copy_btn = gtk::Button::with_label("Copy TSV");
     copy_btn.add_css_class("flat");
     copy_btn.set_tooltip_text(Some("Copy all returned rows as tab-separated values"));
-    let tsv = grid_to_tsv(grid_data);
+    let copy_all_data = Rc::clone(&grid_data);
     let win_weak_copy = window.downgrade();
     copy_btn.connect_clicked(move |btn| {
+        let tsv = grid_to_tsv(&copy_all_data);
         if let Some(display) = gdk::Display::default() {
             display.clipboard().set_text(&tsv);
         }
@@ -361,6 +412,40 @@ fn build_result_panel(
                 .add_toast(adw::Toast::new("Copied result set as TSV"));
         }
         btn.set_label("Copied");
+    });
+
+    let store = gio::ListStore::new::<glib::BoxedAnyObject>();
+    for row_index in 0..grid_data.rows.len() {
+        store.append(&glib::BoxedAnyObject::new(row_index));
+    }
+    let selection_model = gtk::MultiSelection::new(Some(store));
+
+    let copy_selected_btn = gtk::Button::with_label("Copy Selected");
+    copy_selected_btn.add_css_class("flat");
+    copy_selected_btn.set_tooltip_text(Some("Copy selected rows as tab-separated values"));
+    copy_selected_btn.set_sensitive(false);
+    let copy_button = copy_selected_btn.clone();
+    selection_model.connect_selection_changed(move |selection, _, _| {
+        copy_button.set_sensitive(selection.selection().size() > 0);
+    });
+    let selected_data = Rc::clone(&grid_data);
+    let selected_model = selection_model.clone();
+    let win_weak_selected = window.downgrade();
+    copy_selected_btn.connect_clicked(move |_| {
+        if let Some((tsv, count)) = selected_rows_to_tsv(&selected_data, &selected_model) {
+            if let Some(display) = gdk::Display::default() {
+                display.clipboard().set_text(&tsv);
+            }
+            if let Some(win) = win_weak_selected.upgrade() {
+                win.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
+                    "Copied {count} selected rows as TSV"
+                )));
+            }
+        } else if let Some(win) = win_weak_selected.upgrade() {
+            win.imp()
+                .toast_overlay
+                .add_toast(adw::Toast::new("Select one or more result rows first"));
+        }
     });
 
     // Consolidated Export popover menu (CSV + TSV)
@@ -376,7 +461,7 @@ fn build_result_panel(
     let export_csv_btn = gtk::Button::with_label("Export as CSV (.csv)");
     export_csv_btn.add_css_class("flat");
     export_csv_btn.set_halign(gtk::Align::Fill);
-    let grid_csv = grid_data.clone();
+    let grid_csv = Rc::clone(&grid_data);
     let win_weak_csv = window.downgrade();
     let pop_csv = export_popover.clone();
     export_csv_btn.connect_clicked(move |_| {
@@ -389,7 +474,7 @@ fn build_result_panel(
     let export_tsv_btn = gtk::Button::with_label("Export as TSV (.tsv)");
     export_tsv_btn.add_css_class("flat");
     export_tsv_btn.set_halign(gtk::Align::Fill);
-    let grid_tsv = grid_data.clone();
+    let grid_tsv = Rc::clone(&grid_data);
     let win_weak_tsv = window.downgrade();
     let pop_tsv = export_popover.clone();
     export_tsv_btn.connect_clicked(move |_| {
@@ -415,6 +500,7 @@ fn build_result_panel(
 
     bar.append(&summary);
     bar.append(&copy_btn);
+    bar.append(&copy_selected_btn);
     bar.append(&export_menu_btn);
     container.append(&bar);
 
@@ -427,62 +513,150 @@ fn build_result_panel(
         return container;
     }
 
-    let table = gtk::Grid::new();
-    table.set_halign(gtk::Align::Start);
-    table.set_row_homogeneous(false);
-    table.set_column_homogeneous(false);
+    let column_view = gtk::ColumnView::new(Some(selection_model.clone()));
+    column_view.set_hexpand(true);
+    column_view.set_vexpand(true);
+    column_view.set_show_column_separators(true);
+    column_view.set_show_row_separators(true);
 
-    let idx_hdr = gtk::Label::new(Some("#"));
-    idx_hdr.set_xalign(1.0);
-    idx_hdr.add_css_class("pg-grid-header");
-    idx_hdr.add_css_class("pg-grid-rownum");
-    table.attach(&idx_hdr, 0, 0, 1, 1);
-
-    for (col_idx, col_name) in grid_data.columns.iter().enumerate() {
-        let lbl = gtk::Label::new(Some(col_name));
-        lbl.set_xalign(0.0);
-        lbl.set_selectable(true);
-        lbl.add_css_class("pg-grid-header");
-        table.attach(&lbl, (col_idx + 1) as i32, 0, 1, 1);
-    }
-
-    for (row_idx, row) in grid_data.rows.iter().take(render_limit).enumerate() {
-        let is_alt = row_idx % 2 == 1;
-        let r_num = (row_idx + 1) as i32;
-
-        let num_lbl = gtk::Label::new(Some(&(row_idx + 1).to_string()));
-        num_lbl.set_xalign(1.0);
-        num_lbl.add_css_class("pg-grid-cell");
-        num_lbl.add_css_class("pg-grid-rownum");
-        if is_alt {
-            num_lbl.add_css_class("pg-grid-cell-alt");
+    let row_number_factory = gtk::SignalListItemFactory::new();
+    row_number_factory.connect_setup(|_, object| {
+        let Some(list_item) = object.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let label = gtk::Label::new(None);
+        label.set_xalign(1.0);
+        label.set_hexpand(true);
+        label.add_css_class("pg-result-cell");
+        label.add_css_class("pg-grid-rownum");
+        list_item.set_child(Some(&label));
+    });
+    row_number_factory.connect_bind(|_, object| {
+        let Some(list_item) = object.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let Some(label) = list_item.child().and_downcast::<gtk::Label>() else {
+            return;
+        };
+        label.set_text(&(list_item.position() + 1).to_string());
+        label.remove_css_class("pg-result-cell-alt");
+        if list_item.position() % 2 == 1 {
+            label.add_css_class("pg-result-cell-alt");
         }
-        table.attach(&num_lbl, 0, r_num, 1, 1);
+    });
+    let row_number_column = gtk::ColumnViewColumn::new(Some("#"), Some(row_number_factory));
+    row_number_column.set_fixed_width(64);
+    row_number_column.set_resizable(true);
+    column_view.append_column(&row_number_column);
 
-        for (col_idx, cell) in row.iter().enumerate() {
-            let (text, badge_class, is_null) = format_cell_display(cell);
-            let lbl = gtk::Label::new(Some(&text));
-            let numeric = !is_null && is_numeric_like(cell);
-            lbl.set_xalign(if numeric { 1.0 } else { 0.0 });
-            lbl.set_selectable(true);
-            lbl.set_max_width_chars(64);
-            lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            if text.len() > 48 || text.contains('\n') {
-                lbl.set_tooltip_text(Some(&text));
-            }
-            lbl.add_css_class("pg-grid-cell");
-            if is_alt {
-                lbl.add_css_class("pg-grid-cell-alt");
-            }
+    for (column_index, column_name) in grid_data.columns.iter().enumerate() {
+        let numeric = is_numeric_column(&grid_data, column_index);
+        let factory = gtk::SignalListItemFactory::new();
+        factory.connect_setup(move |_, object| {
+            let Some(list_item) = object.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            let label = gtk::Label::new(None);
+            label.set_xalign(if numeric { 1.0 } else { 0.0 });
+            label.set_halign(gtk::Align::Fill);
+            label.set_hexpand(true);
+            label.set_max_width_chars(64);
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            label.add_css_class("pg-result-cell");
+            list_item.set_child(Some(&label));
+        });
+
+        let bind_column = column_index;
+        let factory_data = Rc::clone(&grid_data);
+        factory.connect_bind(move |_, object| {
+            let Some(list_item) = object.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            let Some(label) = list_item.child().and_downcast::<gtk::Label>() else {
+                return;
+            };
+            let Some(row) = list_item.item().and_downcast::<glib::BoxedAnyObject>() else {
+                label.set_text("");
+                return;
+            };
+            let row_index = *row.borrow::<usize>();
+            let Some(row) = factory_data.rows.get(row_index) else {
+                label.set_text("");
+                return;
+            };
+            let (text, badge_class, _) = row
+                .get(bind_column)
+                .map(format_cell_display)
+                .unwrap_or_else(|| (String::new(), "", false));
+
+            label.set_text(&text);
+            label.remove_css_class("pg-null-badge");
+            label.remove_css_class("pg-bool-badge");
+            label.remove_css_class("pg-result-cell-alt");
             if !badge_class.is_empty() {
-                lbl.add_css_class(badge_class);
+                label.add_css_class(badge_class);
             }
-            table.attach(&lbl, (col_idx + 1) as i32, r_num, 1, 1);
+            if list_item.position() % 2 == 1 {
+                label.add_css_class("pg-result-cell-alt");
+            }
+            label.set_tooltip_text(if text.len() > 48 || text.contains('\n') {
+                Some(&text)
+            } else {
+                None
+            });
+        });
+
+        let column = gtk::ColumnViewColumn::new(Some(column_name), Some(factory));
+        column.set_fixed_width(initial_column_width(&grid_data, column_index, column_name));
+        column.set_resizable(true);
+        if column_index + 1 == grid_data.columns.len() {
+            column.set_expand(true);
         }
+        column_view.append_column(&column);
     }
 
-    container.append(&table);
+    let key_controller = gtk::EventControllerKey::new();
+    let copy_model = selection_model.clone();
+    let copy_data = Rc::clone(&grid_data);
+    let win_weak_key = window.downgrade();
+    key_controller.connect_key_pressed(move |_, key, _, state| {
+        if key == gdk::Key::c && state.contains(gdk::ModifierType::CONTROL_MASK) {
+            if let Some((tsv, count)) = selected_rows_to_tsv(&copy_data, &copy_model) {
+                if let Some(display) = gdk::Display::default() {
+                    display.clipboard().set_text(&tsv);
+                }
+                if let Some(win) = win_weak_key.upgrade() {
+                    win.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
+                        "Copied {count} selected rows as TSV"
+                    )));
+                }
+                return glib::Propagation::Stop;
+            }
+        }
+        glib::Propagation::Proceed
+    });
+    column_view.add_controller(key_controller);
+
+    let result_scroller = gtk::ScrolledWindow::new();
+    result_scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+    result_scroller.set_hexpand(true);
+    result_scroller.set_vexpand(true);
+    result_scroller.set_child(Some(&column_view));
+    container.append(&result_scroller);
     container
+}
+
+fn initial_column_width(grid_data: &TextResultSet, column: usize, title: &str) -> i32 {
+    let widest_value = grid_data
+        .rows
+        .iter()
+        .take(100)
+        .filter_map(|row| row.get(column).and_then(Option::as_ref))
+        .map(|value| value.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(40);
+    (title.chars().count().max(widest_value) as i32 * 8 + 32).clamp(120, 360)
 }
 
 fn build_result_table(grid_data: &TextResultSet, max_render_rows: usize) -> gtk::Grid {
@@ -1092,6 +1266,35 @@ impl PgwatchWindow {
         self.imp().query_result_scroller.set_child(Some(&status));
     }
 
+    fn show_query_loading_state(&self, message: &str) {
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        content.set_halign(gtk::Align::Center);
+        content.set_valign(gtk::Align::Center);
+        content.set_hexpand(true);
+        content.set_vexpand(true);
+
+        let spinner = gtk::Spinner::new();
+        spinner.start();
+        spinner.set_halign(gtk::Align::Center);
+        let label = gtk::Label::new(Some(message));
+        label.add_css_class("dim-label");
+        content.append(&spinner);
+        content.append(&label);
+        self.imp().query_result_scroller.set_child(Some(&content));
+    }
+
+    fn show_query_error_state(&self, message: &str) {
+        let status = adw::StatusPage::builder()
+            .icon_name("dialog-error-symbolic")
+            .title("Query failed")
+            .description(message)
+            .vexpand(true)
+            .hexpand(true)
+            .build();
+        status.add_css_class("compact");
+        self.imp().query_result_scroller.set_child(Some(&status));
+    }
+
     fn set_query_running(&self, running: bool) {
         let imp = self.imp();
         imp.run_sql_button.set_sensitive(!running);
@@ -1425,6 +1628,7 @@ impl PgwatchWindow {
     fn execute_statement_list_async(&self, session: PgSession, statements: Vec<String>) {
         self.set_query_running(true);
         self.set_status_pill("Running...", "pg-pill-accent");
+        self.show_query_loading_state("Executing SQL query…");
         let obj = self.clone();
         glib::spawn_future_local(async move {
             let total = statements.len();
@@ -1437,7 +1641,8 @@ impl PgwatchWindow {
                 match handle.await {
                     Ok(Ok(grid)) => {
                         let elapsed = format_duration(started.elapsed());
-                        let panel = build_result_panel(&obj, &grid, MAX_GRID_RENDER_ROWS);
+                        let grid = Rc::new(grid);
+                        let panel = build_result_panel(&obj, Rc::clone(&grid));
                         obj.imp().query_result_scroller.set_child(Some(&panel));
                         let cap = if grid.truncated {
                             format!(" (capped at {GRID_MAX_ROWS})")
@@ -1463,6 +1668,7 @@ impl PgwatchWindow {
                     Ok(Err(err_msg)) => {
                         let elapsed = format_duration(started.elapsed());
                         obj.set_status_pill(&format!("Query Failed • {elapsed}"), "pg-pill-error");
+                        obj.show_query_error_state(&err_msg);
                         obj.record_history(sql, format!("Error ({elapsed}): {err_msg}"), true);
                         obj.imp()
                             .toast_overlay
@@ -1472,6 +1678,7 @@ impl PgwatchWindow {
                     Err(join_err) => {
                         let msg = format!("worker/runtime: query worker failed: {join_err:?}");
                         obj.set_status_pill("Worker Error", "pg-pill-error");
+                        obj.show_query_error_state(&msg);
                         obj.record_history(sql, msg.clone(), true);
                         obj.imp().toast_overlay.add_toast(adw::Toast::new(&msg));
                         break;
@@ -1498,6 +1705,7 @@ impl PgwatchWindow {
         let sql = self.sql_selected_or_all_text();
         self.set_query_running(true);
         self.set_status_pill("Analyzing Plan...", "pg-pill-accent");
+        self.show_query_loading_state("Analyzing execution plan…");
 
         let obj = self.clone();
         glib::spawn_future_local(async move {
@@ -1522,6 +1730,7 @@ impl PgwatchWindow {
                 Ok(Err(err_msg)) => {
                     let elapsed = format_duration(started.elapsed());
                     obj.set_status_pill(&format!("EXPLAIN Failed • {elapsed}"), "pg-pill-error");
+                    obj.show_query_error_state(&err_msg);
                     obj.record_history(
                         format!("EXPLAIN (ANALYZE, BUFFERS) {sql_for_history}"),
                         format!("Error ({elapsed}): {err_msg}"),
@@ -1534,6 +1743,7 @@ impl PgwatchWindow {
                 Err(join_err) => {
                     let msg = format!("worker/runtime: EXPLAIN worker failed: {join_err:?}");
                     obj.set_status_pill("Worker Error", "pg-pill-error");
+                    obj.show_query_error_state(&msg);
                     obj.record_history(sql_for_history, msg.clone(), true);
                     obj.imp().toast_overlay.add_toast(adw::Toast::new(&msg));
                 }
@@ -2790,5 +3000,64 @@ impl PgwatchWindow {
                 *imp.conn_row.borrow_mut() = Some(row);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn null_and_empty_result_cells_have_distinct_display_values() {
+        assert_eq!(format_cell_display(&None).0, "NULL");
+        assert_eq!(format_cell_display(&Some(String::new())).0, "\"\" (empty)");
+    }
+
+    #[test]
+    fn selected_rows_export_only_the_selected_tsv_rows() {
+        let grid = TextResultSet {
+            columns: vec!["name".to_string()],
+            rows: vec![
+                vec![Some("first".to_string())],
+                vec![Some("second".to_string())],
+                vec![Some("third".to_string())],
+            ],
+            truncated: false,
+        };
+        assert_eq!(grid_to_tsv_rows(&grid, [1]), "name\nsecond\n");
+    }
+
+    #[test]
+    fn truncated_results_explain_that_more_rows_may_exist() {
+        let grid = TextResultSet {
+            columns: vec!["name".to_string()],
+            rows: vec![vec![Some("row".to_string())]],
+            truncated: true,
+        };
+        assert!(result_summary_text(&grid).contains("Fetch limit reached; more rows may exist"));
+    }
+
+    #[test]
+    fn numeric_alignment_requires_numeric_values() {
+        let numeric = TextResultSet {
+            columns: vec!["count".to_string()],
+            rows: vec![
+                vec![None],
+                vec![Some("12".to_string())],
+                vec![Some("1.5".to_string())],
+            ],
+            truncated: false,
+        };
+        assert!(is_numeric_column(&numeric, 0));
+
+        let mixed = TextResultSet {
+            columns: vec!["value".to_string()],
+            rows: vec![
+                vec![Some("12".to_string())],
+                vec![Some("unknown".to_string())],
+            ],
+            truncated: false,
+        };
+        assert!(!is_numeric_column(&mixed, 0));
     }
 }
