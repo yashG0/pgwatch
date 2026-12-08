@@ -33,6 +33,15 @@ use pgwatch_core::{
 
 const MAX_SIDEBAR_RENDER_ROWS: usize = 150;
 const MAX_GRID_RENDER_ROWS: usize = 200;
+const MAX_HISTORY_ITEMS: usize = 250;
+
+#[derive(Clone)]
+struct QueryHistoryEntry {
+    sql: String,
+    timestamp: String,
+    summary: String,
+    is_error: bool,
+}
 
 const PGWATCH_CSS: &str = r#"
 .pg-pill {
@@ -113,6 +122,13 @@ fn install_css() {
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
     }
+}
+
+fn current_local_timestamp() -> String {
+    glib::DateTime::now_local()
+        .and_then(|dt| dt.format("%Y-%m-%d %H:%M:%S"))
+        .map(|s| s.to_string())
+        .unwrap_or_else(|_| "Unknown time".to_string())
 }
 
 fn format_bytes(bytes: i64) -> String {
@@ -336,11 +352,9 @@ fn build_result_panel(
     }
 
     let table = gtk::Grid::new();
-    table.set_hexpand(true);
+    table.set_halign(gtk::Align::Start);
     table.set_row_homogeneous(false);
     table.set_column_homogeneous(false);
-
-    let last_col = grid_data.columns.len().saturating_sub(1);
 
     let idx_hdr = gtk::Label::new(Some("#"));
     idx_hdr.set_xalign(1.0);
@@ -352,9 +366,6 @@ fn build_result_panel(
         let lbl = gtk::Label::new(Some(col_name));
         lbl.set_xalign(0.0);
         lbl.set_selectable(true);
-        if col_idx == last_col {
-            lbl.set_hexpand(true);
-        }
         lbl.add_css_class("pg-grid-header");
         table.attach(&lbl, (col_idx + 1) as i32, 0, 1, 1);
     }
@@ -378,11 +389,8 @@ fn build_result_panel(
             let numeric = !is_null && is_numeric_like(cell);
             lbl.set_xalign(if numeric { 1.0 } else { 0.0 });
             lbl.set_selectable(true);
-            lbl.set_max_width_chars(if col_idx == last_col { 120 } else { 64 });
+            lbl.set_max_width_chars(64);
             lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            if col_idx == last_col {
-                lbl.set_hexpand(true);
-            }
             lbl.add_css_class("pg-grid-cell");
             if is_alt {
                 lbl.add_css_class("pg-grid-cell-alt");
@@ -400,20 +408,16 @@ fn build_result_panel(
 
 fn build_result_table(grid_data: &TextResultSet, max_render_rows: usize) -> gtk::Grid {
     let table = gtk::Grid::new();
-    table.set_hexpand(true);
+    table.set_halign(gtk::Align::Start);
     table.set_row_homogeneous(false);
     table.set_column_homogeneous(false);
 
     let render_limit = max_render_rows.min(MAX_GRID_RENDER_ROWS);
-    let last_col = grid_data.columns.len().saturating_sub(1);
 
     for (col_idx, col_name) in grid_data.columns.iter().enumerate() {
         let lbl = gtk::Label::new(Some(col_name));
         lbl.set_xalign(0.0);
         lbl.set_selectable(true);
-        if col_idx == last_col {
-            lbl.set_hexpand(true);
-        }
         lbl.add_css_class("pg-grid-header");
         table.attach(&lbl, col_idx as i32, 0, 1, 1);
     }
@@ -428,9 +432,6 @@ fn build_result_table(grid_data: &TextResultSet, max_render_rows: usize) -> gtk:
             lbl.set_selectable(true);
             lbl.set_max_width_chars(64);
             lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            if col_idx == last_col {
-                lbl.set_hexpand(true);
-            }
             lbl.add_css_class("pg-grid-cell");
             if is_alt {
                 lbl.add_css_class("pg-grid-cell-alt");
@@ -503,6 +504,8 @@ mod imp {
         #[template_child]
         pub run_sql_button: TemplateChild<gtk::Button>,
         #[template_child]
+        pub sql_more_button: TemplateChild<gtk::MenuButton>,
+        #[template_child]
         pub explain_sql_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub sample_sql_button: TemplateChild<gtk::Button>,
@@ -534,19 +537,27 @@ mod imp {
         pub auto_refresh_sessions_toggle: TemplateChild<gtk::ToggleButton>,
         #[template_child]
         pub sessions_group: TemplateChild<adw::PreferencesGroup>,
+        #[template_child]
+        pub clear_history_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub history_group: TemplateChild<adw::PreferencesGroup>,
 
         pub active_config: RefCell<Option<PgConnectionConfig>>,
         pub active_password: RefCell<Option<String>>,
+        pub is_connected: Cell<bool>,
+        pub last_conn_error: RefCell<Option<String>>,
         pub all_schemas: RefCell<Vec<String>>,
         pub selected_schema: RefCell<Option<String>>,
         pub all_relations: RefCell<Vec<RelationInfo>>,
         pub inspected_relation: RefCell<Option<RelationInfo>>,
+        pub history_entries: RefCell<Vec<QueryHistoryEntry>>,
         pub conn_row: RefCell<Option<adw::ActionRow>>,
         pub schema_rows: RefCell<Vec<adw::ActionRow>>,
         pub relation_rows: RefCell<Vec<adw::ActionRow>>,
         pub column_rows: RefCell<Vec<adw::ActionRow>>,
         pub index_rows: RefCell<Vec<adw::ActionRow>>,
         pub session_rows: RefCell<Vec<adw::ActionRow>>,
+        pub history_rows: RefCell<Vec<adw::ActionRow>>,
         pub session_timer: RefCell<Option<glib::SourceId>>,
         pub search_debounce_timer: RefCell<Option<glib::SourceId>>,
         pub initial_split_applied: Cell<bool>,
@@ -569,6 +580,7 @@ mod imp {
                 empty_connect_button: TemplateChild::default(),
                 workspace_stack: TemplateChild::default(),
                 run_sql_button: TemplateChild::default(),
+                sql_more_button: TemplateChild::default(),
                 explain_sql_button: TemplateChild::default(),
                 sample_sql_button: TemplateChild::default(),
                 clear_sql_button: TemplateChild::default(),
@@ -585,18 +597,24 @@ mod imp {
                 refresh_sessions_button: TemplateChild::default(),
                 auto_refresh_sessions_toggle: TemplateChild::default(),
                 sessions_group: TemplateChild::default(),
+                clear_history_button: TemplateChild::default(),
+                history_group: TemplateChild::default(),
                 active_config: RefCell::new(None),
                 active_password: RefCell::new(None),
+                is_connected: Cell::new(false),
+                last_conn_error: RefCell::new(None),
                 all_schemas: RefCell::new(Vec::new()),
                 selected_schema: RefCell::new(None),
                 all_relations: RefCell::new(Vec::new()),
                 inspected_relation: RefCell::new(None),
+                history_entries: RefCell::new(Vec::new()),
                 conn_row: RefCell::new(None),
                 schema_rows: RefCell::new(Vec::new()),
                 relation_rows: RefCell::new(Vec::new()),
                 column_rows: RefCell::new(Vec::new()),
                 index_rows: RefCell::new(Vec::new()),
                 session_rows: RefCell::new(Vec::new()),
+                history_rows: RefCell::new(Vec::new()),
                 session_timer: RefCell::new(None),
                 search_debounce_timer: RefCell::new(None),
                 initial_split_applied: Cell::new(false),
@@ -629,6 +647,7 @@ mod imp {
             self.query_status_pill.add_css_class("pg-pill");
             self.query_status_pill.add_css_class("pg-pill-accent");
             obj.render_connection_status();
+            obj.render_history();
 
             self.sql_output_paned.connect_realize(glib::clone!(
                 #[weak]
@@ -694,6 +713,7 @@ mod imp {
                 #[weak]
                 obj,
                 move |_| {
+                    obj.imp().sql_more_button.popdown();
                     obj.run_explain_async();
                 }
             ));
@@ -702,6 +722,7 @@ mod imp {
                 #[weak]
                 obj,
                 move |_| {
+                    obj.imp().sql_more_button.popdown();
                     let sample = if let Some(rel) = obj.imp().inspected_relation.borrow().as_ref() {
                         format!(
                             "SELECT *\nFROM \"{}\".\"{}\"\nLIMIT 100;",
@@ -719,6 +740,7 @@ mod imp {
                 #[weak]
                 obj,
                 move |_| {
+                    obj.imp().sql_more_button.popdown();
                     obj.imp().sql_text_view.buffer().set_text("");
                     obj.imp()
                         .query_result_scroller
@@ -761,20 +783,36 @@ mod imp {
                 }
             ));
 
+            self.clear_history_button.connect_clicked(glib::clone!(
+                #[weak]
+                obj,
+                move |_| {
+                    obj.imp().history_entries.borrow_mut().clear();
+                    obj.render_history();
+                    obj.imp()
+                        .toast_overlay
+                        .add_toast(adw::Toast::new("Query history cleared"));
+                }
+            ));
+
             self.workspace_stack.connect_visible_child_name_notify(glib::clone!(
                 #[weak]
                 obj,
-                move |stack| {
-                    match stack.visible_child_name().as_deref() {
-                        Some("sql") => {
-                            let paned = obj.imp().sql_output_paned.get();
-                            obj.schedule_initial_split(&paned);
-                        }
-                        Some("sessions") => {
-                            obj.refresh_sessions_async();
-                        }
-                        _ => {}
+                move |stack| match stack.visible_child_name().as_deref() {
+                    Some("sql") => {
+                        let paned = obj.imp().sql_output_paned.get();
+                        obj.schedule_initial_split(&paned);
                     }
+                    Some("inspector") => {
+                        obj.update_preview_scroller_height();
+                    }
+                    Some("sessions") => {
+                        obj.refresh_sessions_async();
+                    }
+                    Some("history") => {
+                        obj.render_history();
+                    }
+                    _ => {}
                 }
             ));
         }
@@ -806,6 +844,93 @@ impl PgwatchWindow {
         glib::Object::builder()
             .property("application", application)
             .build()
+    }
+
+    fn update_preview_scroller_height(&self) {
+        let win_h = self.height().max(600) as f64;
+        let max_preview_h = (win_h * 0.42).clamp(180.0, 520.0).round() as i32;
+        let scroller = &self.imp().preview_grid_scroller;
+        scroller.set_min_content_height(180);
+        scroller.set_max_content_height(max_preview_h);
+        scroller.set_propagate_natural_height(true);
+    }
+
+    fn record_history(&self, sql: String, summary: String, is_error: bool) {
+        let entry = QueryHistoryEntry {
+            sql,
+            timestamp: current_local_timestamp(),
+            summary,
+            is_error,
+        };
+        let mut entries = self.imp().history_entries.borrow_mut();
+        entries.insert(0, entry);
+        if entries.len() > MAX_HISTORY_ITEMS {
+            entries.truncate(MAX_HISTORY_ITEMS);
+        }
+        drop(entries);
+        self.render_history();
+    }
+
+    fn render_history(&self) {
+        let imp = self.imp();
+        for row in imp.history_rows.borrow_mut().drain(..) {
+            imp.history_group.remove(&row);
+        }
+
+        let entries = imp.history_entries.borrow();
+        imp.history_group
+            .set_title(&format!("Executed Queries ({})", entries.len()));
+
+        if entries.is_empty() {
+            let empty_row = adw::ActionRow::builder()
+                .title("No queries run yet")
+                .subtitle("Executed SQL statements and EXPLAIN plans appear here with date & time.")
+                .use_markup(false)
+                .activatable(false)
+                .build();
+            imp.history_group.add(&empty_row);
+            imp.history_rows.borrow_mut().push(empty_row);
+            return;
+        }
+
+        for entry in entries.iter() {
+            let compact_sql = entry
+                .sql
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let row = adw::ActionRow::builder()
+                .title(&compact_sql)
+                .title_lines(2)
+                .subtitle(format!("{} • {}", entry.timestamp, entry.summary))
+                .subtitle_lines(1)
+                .use_markup(false)
+                .activatable(true)
+                .build();
+
+            let badge = gtk::Label::new(Some(if entry.is_error { "ERROR" } else { "OK" }));
+            badge.add_css_class("pg-pill");
+            badge.add_css_class(if entry.is_error {
+                "pg-pill-error"
+            } else {
+                "pg-pill-success"
+            });
+            badge.set_valign(gtk::Align::Center);
+            row.add_suffix(&badge);
+
+            let sql_to_load = entry.sql.clone();
+            let obj = self.clone();
+            row.connect_activated(move |_| {
+                obj.imp().sql_text_view.buffer().set_text(&sql_to_load);
+                obj.imp().workspace_stack.set_visible_child_name("sql");
+                obj.imp()
+                    .toast_overlay
+                    .add_toast(adw::Toast::new("Loaded query from history"));
+            });
+
+            imp.history_group.add(&row);
+            imp.history_rows.borrow_mut().push(row);
+        }
     }
 
     fn schedule_initial_split(&self, paned: &gtk::Paned) {
@@ -847,16 +972,21 @@ impl PgwatchWindow {
             id.remove();
         }
 
-        if enabled {
+        if enabled && imp.is_connected.get() {
             self.refresh_sessions_async();
             let obj = self.clone();
             let id = glib::timeout_add_local(Duration::from_secs(3), move || {
+                if !obj.imp().is_connected.get() {
+                    return glib::ControlFlow::Break;
+                }
                 obj.refresh_sessions_async();
                 glib::ControlFlow::Continue
             });
             *imp.session_timer.borrow_mut() = Some(id);
             imp.toast_overlay
                 .add_toast(adw::Toast::new("Auto-refreshing sessions every 3s"));
+        } else if enabled {
+            imp.auto_refresh_sessions_toggle.set_active(false);
         }
     }
 
@@ -880,6 +1010,23 @@ impl PgwatchWindow {
         buf.text(&start, &end, false).to_string()
     }
 
+    fn mark_disconnected_with_error(&self, err_msg: Option<String>) {
+        let imp = self.imp();
+        imp.is_connected.set(false);
+        if let Some(id) = imp.session_timer.borrow_mut().take() {
+            id.remove();
+        }
+        imp.auto_refresh_sessions_toggle.set_active(false);
+        *imp.last_conn_error.borrow_mut() = err_msg;
+        imp.all_schemas.borrow_mut().clear();
+        *imp.selected_schema.borrow_mut() = None;
+        imp.all_relations.borrow_mut().clear();
+        *imp.inspected_relation.borrow_mut() = None;
+        imp.open_in_sql_button.set_sensitive(false);
+        self.apply_sidebar_filter();
+        self.render_connection_status();
+    }
+
     fn run_sql_statements(&self) {
         let Some(cfg) = self.imp().active_config.borrow().clone() else {
             self.imp()
@@ -887,6 +1034,12 @@ impl PgwatchWindow {
                 .add_toast(adw::Toast::new("Configure a connection first"));
             return;
         };
+        if !self.imp().is_connected.get() {
+            self.imp().toast_overlay.add_toast(adw::Toast::new(
+                "Not connected to PostgreSQL. Connect or test connection first.",
+            ));
+            return;
+        }
         let password = self.imp().active_password.borrow().clone();
         let raw_sql = self.sql_editor_text();
 
@@ -900,6 +1053,7 @@ impl PgwatchWindow {
             }
             Err(err) => {
                 self.set_status_pill("Parse Error", "pg-pill-error");
+                self.record_history(raw_sql, format!("Parse error: {err}"), true);
                 self.imp()
                     .toast_overlay
                     .add_toast(adw::Toast::new(&format!("SQL parse error: {err}")));
@@ -965,32 +1119,35 @@ impl PgwatchWindow {
                         } else {
                             String::new()
                         };
+                        let status_msg = format!(
+                            "Stmt {}/{total} • {} rows • {} cols{cap}",
+                            idx + 1,
+                            grid.rows.len(),
+                            grid.columns.len()
+                        );
                         obj.set_status_pill(
-                            &format!(
-                                "Stmt {}/{total} • {} rows • {} cols{cap}",
-                                idx + 1,
-                                grid.rows.len(),
-                                grid.columns.len()
-                            ),
+                            &status_msg,
                             if grid.truncated {
                                 "pg-pill-warning"
                             } else {
                                 "pg-pill-success"
                             },
                         );
+                        obj.record_history(sql, status_msg, false);
                     }
                     Ok(Err(err_msg)) => {
                         obj.set_status_pill("Query Failed", "pg-pill-error");
+                        obj.record_history(sql, format!("Error: {err_msg}"), true);
                         obj.imp()
                             .toast_overlay
                             .add_toast(adw::Toast::new(&format!("Query error: {err_msg}")));
                         break;
                     }
                     Err(join_err) => {
+                        let msg = format!("Query worker failed: {join_err:?}");
                         obj.set_status_pill("Worker Error", "pg-pill-error");
-                        obj.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
-                            "Query worker failed: {join_err:?}"
-                        )));
+                        obj.record_history(sql, msg.clone(), true);
+                        obj.imp().toast_overlay.add_toast(adw::Toast::new(&msg));
                         break;
                     }
                 }
@@ -1005,12 +1162,19 @@ impl PgwatchWindow {
                 .add_toast(adw::Toast::new("Configure a connection first"));
             return;
         };
+        if !self.imp().is_connected.get() {
+            self.imp()
+                .toast_overlay
+                .add_toast(adw::Toast::new("Not connected to PostgreSQL"));
+            return;
+        }
         let password = self.imp().active_password.borrow().clone();
         let sql = self.sql_editor_text();
         self.set_status_pill("Analyzing Plan...", "pg-pill-accent");
 
         let obj = self.clone();
         glib::spawn_future_local(async move {
+            let sql_for_history = sql.clone();
             let handle = gio::spawn_blocking(move || {
                 run_explain_analyze_blocking(&cfg, password.as_deref(), &sql)
             });
@@ -1020,25 +1184,39 @@ impl PgwatchWindow {
                     let count = lines.len();
                     let plan_grid = build_plan_table(&lines);
                     obj.imp().query_result_scroller.set_child(Some(&plan_grid));
-                    obj.set_status_pill(&format!("EXPLAIN Plan • {count} lines"), "pg-pill-success");
+                    let msg = format!("EXPLAIN Plan • {count} lines");
+                    obj.set_status_pill(&msg, "pg-pill-success");
+                    obj.record_history(
+                        format!("EXPLAIN (ANALYZE, BUFFERS) {sql_for_history}"),
+                        msg,
+                        false,
+                    );
                 }
                 Ok(Err(err_msg)) => {
                     obj.set_status_pill("EXPLAIN Failed", "pg-pill-error");
+                    obj.record_history(
+                        format!("EXPLAIN (ANALYZE, BUFFERS) {sql_for_history}"),
+                        format!("Error: {err_msg}"),
+                        true,
+                    );
                     obj.imp()
                         .toast_overlay
                         .add_toast(adw::Toast::new(&format!("EXPLAIN failed: {err_msg}")));
                 }
                 Err(join_err) => {
+                    let msg = format!("EXPLAIN worker failed: {join_err:?}");
                     obj.set_status_pill("Worker Error", "pg-pill-error");
-                    obj.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
-                        "EXPLAIN worker failed: {join_err:?}"
-                    )));
+                    obj.record_history(sql_for_history, msg.clone(), true);
+                    obj.imp().toast_overlay.add_toast(adw::Toast::new(&msg));
                 }
             }
         });
     }
 
     fn refresh_sessions_async(&self) {
+        if !self.imp().is_connected.get() {
+            return;
+        }
         let Some(cfg) = self.imp().active_config.borrow().clone() else {
             return;
         };
@@ -1122,8 +1300,8 @@ impl PgwatchWindow {
 
         let dialog = adw::Dialog::builder()
             .title("Connect to PostgreSQL")
-            .content_width(600)
-            .content_height(620)
+            .content_width(620)
+            .content_height(660)
             .build();
 
         let toolbar = adw::ToolbarView::new();
@@ -1132,11 +1310,13 @@ impl PgwatchWindow {
             .build();
 
         let cancel_btn = gtk::Button::with_label("Cancel");
+        let test_btn = gtk::Button::with_label("Test Connection");
         let connect_btn = gtk::Button::builder().label("Connect").build();
         connect_btn.add_css_class("suggested-action");
 
         header.pack_start(&cancel_btn);
         header.pack_end(&connect_btn);
+        header.pack_end(&test_btn);
         toolbar.add_top_bar(&header);
 
         let page = adw::PreferencesPage::new();
@@ -1196,6 +1376,22 @@ impl PgwatchWindow {
         auth_group.add(&ro_row);
         page.add(&auth_group);
 
+        let status_group = adw::PreferencesGroup::builder()
+            .title("Connection Diagnostics")
+            .build();
+        let status_row = adw::ActionRow::builder()
+            .title("Ready to test")
+            .subtitle("Verify reachability and credentials before connecting")
+            .use_markup(false)
+            .build();
+        let status_badge = gtk::Label::new(Some("IDLE"));
+        status_badge.add_css_class("pg-pill");
+        status_badge.add_css_class("pg-pill-accent");
+        status_badge.set_valign(gtk::Align::Center);
+        status_row.add_suffix(&status_badge);
+        status_group.add(&status_row);
+        page.add(&status_group);
+
         toolbar.set_content(Some(&page));
         dialog.set_child(Some(&toolbar));
 
@@ -1204,66 +1400,220 @@ impl PgwatchWindow {
             dlg_cancel.close();
         });
 
-        let obj = self.clone();
-        let dlg_connect = dialog.clone();
-        connect_btn.connect_clicked(move |_| {
-            let port_str = port_row.text();
-            let Ok(port) = port_str.trim().parse::<u16>() else {
-                obj.imp()
-                    .toast_overlay
-                    .add_toast(adw::Toast::new("Port must be a number between 1 and 65535"));
-                return;
-            };
-            if port == 0 {
-                obj.imp()
-                    .toast_overlay
-                    .add_toast(adw::Toast::new("Port must be greater than 0"));
-                return;
+        let collect_form = {
+            let name_row = name_row.clone();
+            let host_row = host_row.clone();
+            let port_row = port_row.clone();
+            let db_row = db_row.clone();
+            let user_row = user_row.clone();
+            let pass_row = pass_row.clone();
+            let ro_row = ro_row.clone();
+            move || -> Result<(PgConnectionConfig, Option<String>), &'static str> {
+                let Ok(port) = port_row.text().trim().parse::<u16>() else {
+                    return Err("Port must be a number between 1 and 65535");
+                };
+                if port == 0 {
+                    return Err("Port must be greater than 0");
+                }
+
+                let name_txt = name_row.text().trim().to_string();
+                let host_txt = host_row.text().trim().to_string();
+                let db_txt = db_row.text().trim().to_string();
+                let user_txt = user_row.text().trim().to_string();
+                let pw_txt = pass_row.text().to_string();
+
+                let mut cfg = PgConnectionConfig::new(
+                    if name_txt.is_empty() {
+                        "PostgreSQL"
+                    } else {
+                        &name_txt
+                    },
+                    if host_txt.is_empty() {
+                        "127.0.0.1"
+                    } else {
+                        &host_txt
+                    },
+                    port,
+                    if db_txt.is_empty() {
+                        "postgres"
+                    } else {
+                        &db_txt
+                    },
+                    if user_txt.is_empty() {
+                        "postgres"
+                    } else {
+                        &user_txt
+                    },
+                );
+                cfg.read_only = ro_row.is_active();
+
+                let pw_opt = if pw_txt.is_empty() {
+                    None
+                } else {
+                    Some(pw_txt)
+                };
+                Ok((cfg, pw_opt))
             }
+        };
 
-            let name_txt = name_row.text().trim().to_string();
-            let host_txt = host_row.text().trim().to_string();
-            let db_txt = db_row.text().trim().to_string();
-            let user_txt = user_row.text().trim().to_string();
-            let pw_txt = pass_row.text().to_string();
+        {
+            let obj = self.clone();
+            let collect_form = collect_form.clone();
+            let status_row = status_row.clone();
+            let status_badge = status_badge.clone();
+            let test_btn_w = test_btn.clone();
+            let connect_btn_w = connect_btn.clone();
 
-            let mut cfg = PgConnectionConfig::new(
-                if name_txt.is_empty() {
-                    "PostgreSQL"
-                } else {
-                    &name_txt
-                },
-                if host_txt.is_empty() {
-                    "127.0.0.1"
-                } else {
-                    &host_txt
-                },
-                port,
-                if db_txt.is_empty() {
-                    "postgres"
-                } else {
-                    &db_txt
-                },
-                if user_txt.is_empty() {
-                    "postgres"
-                } else {
-                    &user_txt
-                },
-            );
-            cfg.read_only = ro_row.is_active();
+            test_btn.connect_clicked(move |_| {
+                let (cfg, pw_opt) = match collect_form() {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        status_row.set_title("Invalid configuration");
+                        status_row.set_subtitle(msg);
+                        status_badge.set_text("INVALID");
+                        obj.imp().toast_overlay.add_toast(adw::Toast::new(msg));
+                        return;
+                    }
+                };
 
-            let pw_opt = if pw_txt.is_empty() {
-                None
-            } else {
-                Some(pw_txt)
-            };
-            *obj.imp().active_config.borrow_mut() = Some(cfg);
-            *obj.imp().active_password.borrow_mut() = pw_opt;
+                test_btn_w.set_sensitive(false);
+                connect_btn_w.set_sensitive(false);
+                status_row.set_title("Testing connection...");
+                status_row.set_subtitle(&cfg.display_target());
+                status_badge.set_text("TESTING");
 
-            dlg_connect.close();
-            obj.render_connection_status();
-            obj.refresh_schemas_async();
-        });
+                let status_row_cb = status_row.clone();
+                let status_badge_cb = status_badge.clone();
+                let test_btn_cb = test_btn_w.clone();
+                let connect_btn_cb = connect_btn_w.clone();
+
+                glib::spawn_future_local(async move {
+                    let handle = gio::spawn_blocking(move || {
+                        fetch_schemas_blocking(&cfg, pw_opt.as_deref())
+                    });
+
+                    match handle.await {
+                        Ok(Ok(schemas)) => {
+                            status_row_cb.set_title("Connection reachable");
+                            status_row_cb.set_subtitle(&format!(
+                                "Authenticated successfully • {} visible schemas",
+                                schemas.len()
+                            ));
+                            status_badge_cb.set_text("OK");
+                        }
+                        Ok(Err(err_msg)) => {
+                            status_row_cb.set_title("Connection failed");
+                            status_row_cb.set_subtitle(&err_msg);
+                            status_badge_cb.set_text("FAILED");
+                        }
+                        Err(join_err) => {
+                            status_row_cb.set_title("Connection test error");
+                            status_row_cb.set_subtitle(&format!("{join_err:?}"));
+                            status_badge_cb.set_text("ERROR");
+                        }
+                    }
+
+                    test_btn_cb.set_sensitive(true);
+                    connect_btn_cb.set_sensitive(true);
+                });
+            });
+        }
+
+        {
+            let obj = self.clone();
+            let dlg_connect = dialog.clone();
+            let status_row = status_row.clone();
+            let status_badge = status_badge.clone();
+            let test_btn_w = test_btn.clone();
+            let connect_btn_w = connect_btn.clone();
+
+            connect_btn.connect_clicked(move |_| {
+                let (cfg, pw_opt) = match collect_form() {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        status_row.set_title("Invalid configuration");
+                        status_row.set_subtitle(msg);
+                        status_badge.set_text("INVALID");
+                        obj.imp().toast_overlay.add_toast(adw::Toast::new(msg));
+                        return;
+                    }
+                };
+
+                test_btn_w.set_sensitive(false);
+                connect_btn_w.set_sensitive(false);
+                status_row.set_title("Connecting...");
+                status_row.set_subtitle(&cfg.display_target());
+                status_badge.set_text("CONNECTING");
+
+                let obj_cb = obj.clone();
+                let dlg_cb = dlg_connect.clone();
+                let status_row_cb = status_row.clone();
+                let status_badge_cb = status_badge.clone();
+                let test_btn_cb = test_btn_w.clone();
+                let connect_btn_cb = connect_btn_w.clone();
+                let target = cfg.display_target();
+
+                glib::spawn_future_local(async move {
+                    let cfg_bg = cfg.clone();
+                    let pw_bg = pw_opt.clone();
+                    let handle = gio::spawn_blocking(move || {
+                        fetch_schemas_blocking(&cfg_bg, pw_bg.as_deref())
+                    });
+
+                    match handle.await {
+                        Ok(Ok(schemas)) => {
+                            *obj_cb.imp().active_config.borrow_mut() = Some(cfg);
+                            *obj_cb.imp().active_password.borrow_mut() = pw_opt;
+                            *obj_cb.imp().last_conn_error.borrow_mut() = None;
+                            obj_cb.imp().is_connected.set(true);
+
+                            *obj_cb.imp().all_schemas.borrow_mut() = schemas.clone();
+                            obj_cb.render_connection_status();
+                            obj_cb.apply_sidebar_filter();
+
+                            if let Some(default_schema) = schemas
+                                .iter()
+                                .find(|s| s.as_str() == "public")
+                                .or_else(|| schemas.first())
+                            {
+                                obj_cb.load_relations_for_schema(default_schema);
+                            }
+
+                            dlg_cb.close();
+                            obj_cb.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
+                                "Connected to {target} ({} schemas)",
+                                schemas.len()
+                            )));
+                        }
+                        Ok(Err(err_msg)) => {
+                            *obj_cb.imp().active_config.borrow_mut() = Some(cfg);
+                            *obj_cb.imp().active_password.borrow_mut() = pw_opt;
+                            obj_cb.mark_disconnected_with_error(Some(err_msg.clone()));
+
+                            status_row_cb.set_title("Connection failed");
+                            status_row_cb.set_subtitle(&err_msg);
+                            status_badge_cb.set_text("FAILED");
+                            test_btn_cb.set_sensitive(true);
+                            connect_btn_cb.set_sensitive(true);
+
+                            obj_cb.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
+                                "Connection failed: {err_msg}"
+                            )));
+                        }
+                        Err(join_err) => {
+                            let msg = format!("Background connection task failed: {join_err:?}");
+                            obj_cb.mark_disconnected_with_error(Some(msg.clone()));
+                            status_row_cb.set_title("Worker error");
+                            status_row_cb.set_subtitle(&msg);
+                            status_badge_cb.set_text("ERROR");
+                            test_btn_cb.set_sensitive(true);
+                            connect_btn_cb.set_sensitive(true);
+                            obj_cb.imp().toast_overlay.add_toast(adw::Toast::new(&msg));
+                        }
+                    }
+                });
+            });
+        }
 
         dialog.present(Some(self));
     }
@@ -1285,7 +1635,10 @@ impl PgwatchWindow {
 
             match handle.await {
                 Ok(Ok(schemas)) => {
+                    obj.imp().is_connected.set(true);
+                    *obj.imp().last_conn_error.borrow_mut() = None;
                     *obj.imp().all_schemas.borrow_mut() = schemas.clone();
+                    obj.render_connection_status();
                     obj.apply_sidebar_filter();
                     if let Some(default_schema) = schemas
                         .iter()
@@ -1300,14 +1653,15 @@ impl PgwatchWindow {
                     )));
                 }
                 Ok(Err(err_msg)) => {
+                    obj.mark_disconnected_with_error(Some(err_msg.clone()));
                     obj.imp()
                         .toast_overlay
                         .add_toast(adw::Toast::new(&format!("Connection failed: {err_msg}")));
                 }
                 Err(join_err) => {
-                    obj.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
-                        "Background connection task failed: {join_err:?}"
-                    )));
+                    let msg = format!("Background connection task failed: {join_err:?}");
+                    obj.mark_disconnected_with_error(Some(msg.clone()));
+                    obj.imp().toast_overlay.add_toast(adw::Toast::new(&msg));
                 }
             }
         });
@@ -1574,16 +1928,19 @@ impl PgwatchWindow {
         }
 
         if let Some(grid) = preview {
+            self.update_preview_scroller_height();
+
+            let shown = grid.rows.len().min(MAX_GRID_RENDER_ROWS);
             let cap_note = if grid.truncated {
                 format!(" (capped at {GRID_MAX_ROWS} rows)")
+            } else if grid.rows.len() > MAX_GRID_RENDER_ROWS {
+                format!(" (showing first {MAX_GRID_RENDER_ROWS} rows)")
             } else {
                 String::new()
             };
-            imp.preview_header_label.set_text(&format!(
-                "Row Preview — {} rows{cap_note}",
-                grid.rows.len()
-            ));
-            let preview_table = build_result_table(grid, 100);
+            imp.preview_header_label
+                .set_text(&format!("Row Preview — {shown} rows{cap_note}"));
+            let preview_table = build_result_table(grid, MAX_GRID_RENDER_ROWS);
             imp.preview_grid_scroller.set_child(Some(&preview_table));
         }
     }
@@ -1595,8 +1952,12 @@ impl PgwatchWindow {
             imp.connection_group.remove(&old_row);
         }
 
-        match &*imp.active_config.borrow() {
-            Some(cfg) => {
+        let connected = imp.is_connected.get();
+        let active_cfg = imp.active_config.borrow().clone();
+        let last_err = imp.last_conn_error.borrow().clone();
+
+        match (connected, active_cfg) {
+            (true, Some(cfg)) => {
                 imp.root_stack.set_visible_child_name("connected");
                 imp.workspace_switcher.set_visible(true);
 
@@ -1630,15 +1991,45 @@ impl PgwatchWindow {
                     );
                 }
             }
-            None => {
+            (_, cfg_opt) => {
                 imp.root_stack.set_visible_child_name("disconnected");
                 imp.workspace_switcher.set_visible(false);
 
+                if let Some(err) = last_err {
+                    imp.status_page.set_title("Connection Failed");
+                    imp.status_page.set_description(Some(&err));
+                } else {
+                    imp.status_page.set_title("Connect to PostgreSQL");
+                    imp.status_page.set_description(Some(
+                        "Browse catalogs, inspect indexes, run guarded SQL, analyze EXPLAIN plans, and monitor locks.",
+                    ));
+                }
+
+                let (title, subtitle, badge_txt, badge_cls) = match cfg_opt {
+                    Some(cfg) => {
+                        let target = cfg.display_target();
+                        (cfg.name, target, "OFFLINE", "pg-pill-error")
+                    }
+                    None => (
+                        "Not Connected".to_string(),
+                        "Click server icon to connect".to_string(),
+                        "IDLE",
+                        "pg-pill-accent",
+                    ),
+                };
+
                 let row = adw::ActionRow::builder()
-                    .title("Not Connected")
-                    .subtitle("Click server icon to connect")
+                    .title(&title)
+                    .subtitle(&subtitle)
                     .use_markup(false)
                     .build();
+
+                let badge = gtk::Label::new(Some(badge_txt));
+                badge.add_css_class("pg-pill");
+                badge.add_css_class(badge_cls);
+                badge.set_valign(gtk::Align::Center);
+                row.add_suffix(&badge);
+
                 imp.connection_group.add(&row);
                 *imp.conn_row.borrow_mut() = Some(row);
             }

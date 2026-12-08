@@ -152,10 +152,11 @@
                                         <property name="margin-start">16</property>
                                         <property name="margin-end">16</property>
 
+                                        <!-- Minimal Action Bar: Run Query + Overflow Menu -->
                                         <child>
                                           <object class="GtkBox">
                                             <property name="orientation">horizontal</property>
-                                            <property name="spacing">10</property>
+                                            <property name="spacing">8</property>
                                             <child>
                                               <object class="GtkButton" id="run_sql_button">
                                                 <property name="label" translatable="yes">Run Query</property>
@@ -166,26 +167,50 @@
                                               </object>
                                             </child>
                                             <child>
-                                              <object class="GtkBox">
-                                                <property name="orientation">horizontal</property>
-                                                <style>
-                                                  <class name="linked"/>
-                                                </style>
-                                                <child>
-                                                  <object class="GtkButton" id="explain_sql_button">
-                                                    <property name="label" translatable="yes">EXPLAIN (ANALYZE, BUFFERS)</property>
+                                              <object class="GtkMenuButton" id="sql_more_button">
+                                                <property name="icon-name">view-more-symbolic</property>
+                                                <property name="tooltip-text" translatable="yes">More SQL Actions</property>
+                                                <property name="popover">
+                                                  <object class="GtkPopover">
+                                                    <child>
+                                                      <object class="GtkBox">
+                                                        <property name="orientation">vertical</property>
+                                                        <property name="spacing">4</property>
+                                                        <property name="margin-top">6</property>
+                                                        <property name="margin-bottom">6</property>
+                                                        <property name="margin-start">6</property>
+                                                        <property name="margin-end">6</property>
+                                                        <child>
+                                                          <object class="GtkButton" id="explain_sql_button">
+                                                            <property name="label" translatable="yes">EXPLAIN (ANALYZE, BUFFERS)</property>
+                                                            <property name="halign">fill</property>
+                                                            <style>
+                                                              <class name="flat"/>
+                                                            </style>
+                                                          </object>
+                                                        </child>
+                                                        <child>
+                                                          <object class="GtkButton" id="sample_sql_button">
+                                                            <property name="label" translatable="yes">Insert Sample SQL</property>
+                                                            <property name="halign">fill</property>
+                                                            <style>
+                                                              <class name="flat"/>
+                                                            </style>
+                                                          </object>
+                                                        </child>
+                                                        <child>
+                                                          <object class="GtkButton" id="clear_sql_button">
+                                                            <property name="label" translatable="yes">Clear Editor &amp; Output</property>
+                                                            <property name="halign">fill</property>
+                                                            <style>
+                                                              <class name="flat"/>
+                                                            </style>
+                                                          </object>
+                                                        </child>
+                                                      </object>
+                                                    </child>
                                                   </object>
-                                                </child>
-                                                <child>
-                                                  <object class="GtkButton" id="sample_sql_button">
-                                                    <property name="label" translatable="yes">Sample SQL</property>
-                                                  </object>
-                                                </child>
-                                                <child>
-                                                  <object class="GtkButton" id="clear_sql_button">
-                                                    <property name="label" translatable="yes">Clear</property>
-                                                  </object>
-                                                </child>
+                                                </property>
                                               </object>
                                             </child>
                                             <child>
@@ -199,6 +224,7 @@
                                           </object>
                                         </child>
 
+                                        <!-- Resizable 50/50 Split: SQL Editor + Query Output Grid -->
                                         <child>
                                           <object class="GtkPaned" id="sql_output_paned">
                                             <property name="orientation">vertical</property>
@@ -377,6 +403,50 @@
                                             <child>
                                               <object class="AdwPreferencesGroup" id="sessions_group">
                                                 <property name="title" translatable="yes">Active Sessions and Blocking PIDs</property>
+                                              </object>
+                                            </child>
+                                          </object>
+                                        </child>
+                                      </object>
+                                    </property>
+                                  </object>
+                                </child>
+
+                                <!-- TAB 4: QUERY HISTORY -->
+                                <child>
+                                  <object class="AdwViewStackPage">
+                                    <property name="name">history</property>
+                                    <property name="title" translatable="yes">History</property>
+                                    <property name="icon-name">document-open-recent-symbolic</property>
+                                    <property name="child">
+                                      <object class="GtkScrolledWindow">
+                                        <property name="vexpand">True</property>
+                                        <child>
+                                          <object class="GtkBox">
+                                            <property name="orientation">vertical</property>
+                                            <property name="spacing">12</property>
+                                            <property name="margin-top">14</property>
+                                            <property name="margin-bottom">18</property>
+                                            <property name="margin-start">16</property>
+                                            <property name="margin-end">16</property>
+                                            <child>
+                                              <object class="GtkBox">
+                                                <property name="orientation">horizontal</property>
+                                                <property name="spacing">8</property>
+                                                <child>
+                                                  <object class="GtkButton" id="clear_history_button">
+                                                    <property name="label" translatable="yes">Clear History</property>
+                                                    <style>
+                                                      <class name="destructive-action"/>
+                                                    </style>
+                                                  </object>
+                                                </child>
+                                              </object>
+                                            </child>
+                                            <child>
+                                              <object class="AdwPreferencesGroup" id="history_group">
+                                                <property name="title" translatable="yes">Executed Queries (0)</property>
+                                                <property name="description" translatable="yes">Click any query to load it into the SQL editor.</property>
                                               </object>
                                             </child>
                                           </object>
