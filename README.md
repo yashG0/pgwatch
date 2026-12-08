@@ -43,7 +43,8 @@
   - Supports one-click **Copy TSV** and a consolidated **Export** menu for **CSV** and **TSV** via `gtk::FileDialog::save`.
 - **Query History & Live Session Monitoring**
   - Records executed queries and `EXPLAIN` plans with local timestamps, elapsed duration, status badges, click-to-reload into the SQL editor, and automatic `PASSWORD '...'` redaction.
-  - Monitors `pg_stat_activity` and `pg_blocking_pids(pid)` on demand or via a 3-second auto-refresh toggle with clean timer teardown.
+  - Monitors `pg_stat_activity` and `pg_blocking_pids(pid)` over a dedicated read-only connection, independently of SQL execution and user transactions. Lost monitor connections are reconnected by the next refresh without marking the query connection disconnected.
+  - Supports manual refresh or a 3-second auto-refresh that runs only while Sessions & Locks is open; refresh ticks are skipped while a prior request is still in flight.
 
 ---
 

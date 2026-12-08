@@ -401,6 +401,16 @@
                                               </object>
                                             </child>
                                             <child>
+                                              <object class="GtkLabel" id="sessions_status_label">
+                                                <property name="label" translatable="yes">Monitoring status will be checked when Sessions &amp; Locks is opened.</property>
+                                                <property name="xalign">0</property>
+                                                <property name="wrap">True</property>
+                                                <style>
+                                                  <class name="dim-label"/>
+                                                </style>
+                                              </object>
+                                            </child>
+                                            <child>
                                               <object class="AdwPreferencesGroup" id="sessions_group">
                                                 <property name="title" translatable="yes">Active Sessions and Blocking PIDs</property>
                                               </object>

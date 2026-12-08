@@ -1,4 +1,5 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use native_tls::TlsConnector;
@@ -8,7 +9,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer};
 use tokio::runtime::Runtime;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tokio_postgres::config::SslMode as PgSslMode;
 use tokio_postgres::{CancelToken, Client, Config, NoTls, SimpleQueryMessage};
 
@@ -158,12 +159,50 @@ pub enum StatementRisk {
 #[derive(Clone)]
 pub struct PgSession {
     client: Arc<Mutex<Client>>,
+    monitor_connection: Arc<Mutex<MonitorConnection>>,
+    monitor_refresh_gate: Arc<MonitorRefreshGate>,
     cancel_token: CancelToken,
     explain_lock: Arc<Mutex<()>>,
     explain_cancel_token: Arc<Mutex<Option<CancelToken>>>,
+    connection_events: watch::Receiver<Option<String>>,
     ssl_mode: SslMode,
     connection_config: PgConnectionConfig,
     password: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct PgSessionIdentity(Weak<Mutex<Client>>);
+
+struct MonitorConnection {
+    client: Option<Client>,
+    events: Option<watch::Receiver<Option<String>>>,
+}
+
+#[derive(Default)]
+struct MonitorRefreshGate {
+    in_flight: AtomicBool,
+}
+
+#[must_use = "the guard must be held for the duration of a monitoring refresh"]
+pub struct MonitorRefreshGuard {
+    gate: Arc<MonitorRefreshGate>,
+}
+
+impl Drop for MonitorRefreshGuard {
+    fn drop(&mut self) {
+        self.gate.in_flight.store(false, Ordering::Release);
+    }
+}
+
+impl MonitorRefreshGate {
+    fn try_acquire(gate: &Arc<Self>) -> Option<MonitorRefreshGuard> {
+        gate.in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .ok()
+            .map(|_| MonitorRefreshGuard {
+                gate: Arc::clone(gate),
+            })
+    }
 }
 
 impl PgSession {
@@ -174,15 +213,31 @@ impl PgSession {
         let cfg = cfg.clone();
         let pw = password.map(str::to_string);
         runtime()?.block_on(async move {
-            let client = connect_postgres(&cfg, pw.as_deref())
+            let (client, connection_events) = connect_postgres_with_events(&cfg, pw.as_deref())
                 .await
                 .map_err(|e| e.to_string())?;
+            let mut monitor_cfg = cfg.clone();
+            monitor_cfg.read_only = true;
+            let monitor_connection =
+                match connect_postgres_with_events(&monitor_cfg, pw.as_deref()).await {
+                    Ok((client, events)) => MonitorConnection {
+                        client: Some(client),
+                        events: Some(events),
+                    },
+                    Err(_) => MonitorConnection {
+                        client: None,
+                        events: None,
+                    },
+                };
             let cancel_token = client.cancel_token();
             Ok(Self {
                 client: Arc::new(Mutex::new(client)),
+                monitor_connection: Arc::new(Mutex::new(monitor_connection)),
+                monitor_refresh_gate: Arc::new(MonitorRefreshGate::default()),
                 cancel_token,
                 explain_lock: Arc::new(Mutex::new(())),
                 explain_cancel_token: Arc::new(Mutex::new(None)),
+                connection_events,
                 ssl_mode: cfg.ssl_mode,
                 connection_config: cfg,
                 password: pw,
@@ -196,6 +251,26 @@ impl PgSession {
             let guard = client.lock().await;
             list_schemas(&guard).await.map_err(|e| e.to_string())
         })
+    }
+
+    pub fn connection_events(&self) -> watch::Receiver<Option<String>> {
+        self.connection_events.clone()
+    }
+
+    pub fn is_same_session(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.client, &other.client)
+    }
+
+    pub fn identity(&self) -> PgSessionIdentity {
+        PgSessionIdentity(Arc::downgrade(&self.client))
+    }
+
+    pub fn is_same_session_identity(&self, identity: &PgSessionIdentity) -> bool {
+        Weak::ptr_eq(&Arc::downgrade(&self.client), &identity.0)
+    }
+
+    pub fn try_begin_monitor_refresh(&self) -> Option<MonitorRefreshGuard> {
+        MonitorRefreshGate::try_acquire(&self.monitor_refresh_gate)
     }
 
     pub fn fetch_relations_blocking(&self, schema: &str) -> Result<Vec<RelationInfo>, String> {
@@ -275,12 +350,83 @@ impl PgSession {
     }
 
     pub fn fetch_active_sessions_blocking(&self) -> Result<Vec<ActiveSessionInfo>, String> {
-        let client = Arc::clone(&self.client);
+        let guard = self
+            .try_begin_monitor_refresh()
+            .ok_or_else(|| "A monitoring refresh is already in progress.".to_string())?;
+        self.fetch_active_sessions_with_guard_blocking(guard)
+    }
+
+    pub fn fetch_active_sessions_with_guard_blocking(
+        &self,
+        guard: MonitorRefreshGuard,
+    ) -> Result<Vec<ActiveSessionInfo>, String> {
+        if !Arc::ptr_eq(&self.monitor_refresh_gate, &guard.gate) {
+            return Err("The monitoring refresh guard belongs to a different session.".into());
+        }
+        let monitor_connection = Arc::clone(&self.monitor_connection);
+        let mut cfg = self.connection_config.clone();
+        cfg.read_only = true;
+        let password = self.password.clone();
         runtime()?.block_on(async move {
-            let guard = client.lock().await;
-            list_active_sessions(&guard)
-                .await
-                .map_err(|e| e.to_string())
+            let mut monitor = monitor_connection.lock().await;
+            let connection_failed = monitor
+                .events
+                .as_ref()
+                .is_some_and(|events| events.has_changed().unwrap_or(true));
+            if monitor.client.is_none() || connection_failed {
+                monitor.client.take();
+                monitor.events.take();
+                match connect_postgres_with_events(&cfg, password.as_deref()).await {
+                    Ok((client, events)) => {
+                        monitor.client = Some(client);
+                        monitor.events = Some(events);
+                    }
+                    Err(err) => {
+                        let error = format!("Monitoring connection unavailable: {err}");
+                        return Err(error);
+                    }
+                }
+            }
+
+            let result = {
+                let client = monitor
+                    .client
+                    .as_ref()
+                    .expect("monitor client is connected");
+                list_active_sessions(client).await
+            };
+            match result {
+                Ok(sessions) => Ok(sessions),
+                Err(err) => {
+                    let connection_failed = matches!(
+                        &err,
+                        PgCoreError::Postgres(postgres_error) if postgres_error.is_closed()
+                    ) || monitor
+                        .events
+                        .as_ref()
+                        .is_some_and(|events| events.has_changed().unwrap_or(true));
+                    if !connection_failed {
+                        return Err(format!("Monitoring query failed: {err}"));
+                    }
+
+                    monitor.client.take();
+                    monitor.events.take();
+                    let (client, events) = connect_postgres_with_events(&cfg, password.as_deref())
+                        .await
+                        .map_err(|connect_error| {
+                            format!("Monitoring connection unavailable: {connect_error}")
+                        })?;
+                    monitor.client = Some(client);
+                    monitor.events = Some(events);
+                    let client = monitor
+                        .client
+                        .as_ref()
+                        .expect("monitor client is connected");
+                    list_active_sessions(client)
+                        .await
+                        .map_err(|query_error| format!("Monitoring query failed: {query_error}"))
+                }
+            }
         })
     }
 
@@ -322,14 +468,30 @@ pub async fn connect_postgres(
     cfg: &PgConnectionConfig,
     password: Option<&str>,
 ) -> Result<Client, PgCoreError> {
+    let (client, mut connection_events) = connect_postgres_with_events(cfg, password).await?;
+    tokio::spawn(async move {
+        if connection_events.changed().await.is_ok() {
+            if let Some(err) = connection_events.borrow_and_update().clone() {
+                eprintln!("PgWatch connection task ended: {err}");
+            }
+        }
+    });
+    Ok(client)
+}
+
+async fn connect_postgres_with_events(
+    cfg: &PgConnectionConfig,
+    password: Option<&str>,
+) -> Result<(Client, watch::Receiver<Option<String>>), PgCoreError> {
     let pg_cfg = cfg.to_pg_config(password);
+    let (event_sender, event_receiver) = watch::channel(None);
 
     let client = match cfg.ssl_mode {
         SslMode::Disable => {
             let (client, connection) = pg_cfg.connect(NoTls).await?;
             tokio::spawn(async move {
                 if let Err(err) = connection.await {
-                    eprintln!("PgWatch connection task ended: {err}");
+                    let _ = event_sender.send(Some(err.to_string()));
                 }
             });
             client
@@ -340,7 +502,7 @@ pub async fn connect_postgres(
             let (client, connection) = pg_cfg.connect(tls).await?;
             tokio::spawn(async move {
                 if let Err(err) = connection.await {
-                    eprintln!("PgWatch TLS connection task ended: {err}");
+                    let _ = event_sender.send(Some(err.to_string()));
                 }
             });
             client
@@ -353,7 +515,7 @@ pub async fn connect_postgres(
             .await?;
     }
 
-    Ok(client)
+    Ok((client, event_receiver))
 }
 
 /// Executes SQL using PostgreSQL's simple query text protocol so all PostgreSQL
@@ -721,6 +883,8 @@ pub fn redact_sensitive_sql(sql: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Barrier;
+    use std::thread;
 
     #[test]
     fn splits_statements_and_preserves_dollar_quotes() {
@@ -768,6 +932,51 @@ mod tests {
     }
 
     #[test]
+    fn monitor_refresh_guard_rejects_overlap_and_releases_on_drop() {
+        let gate = Arc::new(MonitorRefreshGate::default());
+        let first = MonitorRefreshGate::try_acquire(&gate).unwrap();
+        assert!(MonitorRefreshGate::try_acquire(&gate).is_none());
+
+        drop(first);
+        assert!(MonitorRefreshGate::try_acquire(&gate).is_some());
+    }
+
+    #[test]
+    fn monitor_refresh_guard_is_exclusive_under_concurrent_attempts() {
+        const WORKERS: usize = 8;
+        let gate = Arc::new(MonitorRefreshGate::default());
+        let start = Arc::new(Barrier::new(WORKERS + 1));
+        let finish = Arc::new(Barrier::new(WORKERS + 1));
+        let successes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let workers = (0..WORKERS)
+            .map(|_| {
+                let gate = Arc::clone(&gate);
+                let start = Arc::clone(&start);
+                let finish = Arc::clone(&finish);
+                let successes = Arc::clone(&successes);
+                thread::spawn(move || {
+                    start.wait();
+                    let guard = MonitorRefreshGate::try_acquire(&gate);
+                    if guard.is_some() {
+                        successes.fetch_add(1, Ordering::Relaxed);
+                    }
+                    finish.wait();
+                    drop(guard);
+                })
+            })
+            .collect::<Vec<_>>();
+
+        start.wait();
+        finish.wait();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+
+        assert_eq!(successes.load(Ordering::Relaxed), 1);
+        assert!(MonitorRefreshGate::try_acquire(&gate).is_some());
+    }
+
+    #[test]
     fn builds_pg_config_with_ssl_mode_and_no_password_in_target() {
         let mut cfg = PgConnectionConfig::new("Cloud", "db.example.com", 5432, "app_db", "admin");
         cfg.ssl_mode = SslMode::Require;
@@ -807,6 +1016,129 @@ mod tests {
             .unwrap();
         assert_eq!(result.rows[0][0].as_deref(), Some("1"));
         session.execute_text_query_blocking("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires PGWATCH_TEST_HOST and permission to terminate the test session"]
+    fn reports_connection_task_termination() {
+        let host = std::env::var("PGWATCH_TEST_HOST").expect("PGWATCH_TEST_HOST must be set");
+        let port = std::env::var("PGWATCH_TEST_PORT")
+            .ok()
+            .and_then(|port| port.parse().ok())
+            .unwrap_or(5432);
+        let database = std::env::var("PGWATCH_TEST_DATABASE").unwrap_or_else(|_| "postgres".into());
+        let user = std::env::var("PGWATCH_TEST_USER").unwrap_or_else(|_| "postgres".into());
+        let password = std::env::var("PGWATCH_TEST_PASSWORD").ok();
+        let cfg = PgConnectionConfig::new("PgWatch test", host, port, database, user);
+        let session = PgSession::connect_blocking(&cfg, password.as_deref()).unwrap();
+        let mut events = session.connection_events();
+
+        let pid_result = session
+            .execute_text_query_blocking("SELECT pg_backend_pid()")
+            .unwrap();
+        let pid = pid_result.rows[0][0]
+            .as_deref()
+            .expect("backend pid should not be NULL");
+        let control = PgSession::connect_blocking(&cfg, password.as_deref()).unwrap();
+        let termination = control
+            .execute_text_query_blocking(&format!("SELECT pg_terminate_backend({pid})"))
+            .unwrap();
+        assert_eq!(termination.rows[0][0].as_deref(), Some("t"));
+
+        let event = runtime().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), events.changed()).await
+        });
+        assert!(matches!(event, Ok(Ok(()))));
+        assert!(events
+            .borrow_and_update()
+            .as_ref()
+            .is_some_and(|err| !err.is_empty()));
+    }
+
+    #[test]
+    #[ignore = "requires PGWATCH_TEST_HOST and permission to terminate the test session"]
+    fn monitoring_connection_is_independent_and_reconnects_after_loss() {
+        let host = std::env::var("PGWATCH_TEST_HOST").expect("PGWATCH_TEST_HOST must be set");
+        let port = std::env::var("PGWATCH_TEST_PORT")
+            .ok()
+            .and_then(|port| port.parse().ok())
+            .unwrap_or(5432);
+        let database = std::env::var("PGWATCH_TEST_DATABASE").unwrap_or_else(|_| "postgres".into());
+        let user = std::env::var("PGWATCH_TEST_USER").unwrap_or_else(|_| "postgres".into());
+        let password = std::env::var("PGWATCH_TEST_PASSWORD").ok();
+        let cfg = PgConnectionConfig::new("PgWatch test", host, port, database, user);
+        let session = PgSession::connect_blocking(&cfg, password.as_deref()).unwrap();
+        let control = PgSession::connect_blocking(&cfg, password.as_deref()).unwrap();
+        assert!(session.is_same_session(&session.clone()));
+        assert!(!session.is_same_session(&control));
+
+        let query_session = session.clone();
+        let (query_started, query_started_rx) = std::sync::mpsc::channel();
+        let query = thread::spawn(move || {
+            query_started.send(()).unwrap();
+            query_session.execute_text_query_blocking("SELECT pg_sleep(3)")
+        });
+        query_started_rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let refresh_started = std::time::Instant::now();
+        assert!(session.fetch_active_sessions_blocking().is_ok());
+        let refresh_elapsed = refresh_started.elapsed();
+        query.join().unwrap().unwrap();
+        assert!(
+            refresh_elapsed < Duration::from_secs(2),
+            "monitor refresh waited for the primary query ({refresh_elapsed:?})"
+        );
+
+        let get_monitor_pid = |session: &PgSession| {
+            let monitor_connection = Arc::clone(&session.monitor_connection);
+            runtime().unwrap().block_on(async move {
+                let monitor = monitor_connection.lock().await;
+                let client = monitor
+                    .client
+                    .as_ref()
+                    .expect("monitor connection should be available");
+                let row = client
+                    .query_one(
+                        "SELECT pg_backend_pid(), current_setting('default_transaction_read_only')",
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                (row.get::<_, i32>(0), row.get::<_, String>(1))
+            })
+        };
+        let primary_pid = session
+            .execute_text_query_blocking("SELECT pg_backend_pid()")
+            .unwrap()
+            .rows[0][0]
+            .as_deref()
+            .unwrap()
+            .parse::<i32>()
+            .unwrap();
+        let (monitor_pid, monitor_read_only) = get_monitor_pid(&session);
+        assert_eq!(monitor_read_only, "on");
+        assert_ne!(primary_pid, monitor_pid);
+        assert!(session.fetch_active_sessions_blocking().is_ok());
+
+        let termination = control
+            .execute_text_query_blocking(&format!("SELECT pg_terminate_backend({monitor_pid})"))
+            .unwrap();
+        assert_eq!(termination.rows[0][0].as_deref(), Some("t"));
+
+        let primary_after_monitor_loss = session
+            .execute_text_query_blocking("SELECT pg_backend_pid()")
+            .unwrap()
+            .rows[0][0]
+            .as_deref()
+            .unwrap()
+            .parse::<i32>()
+            .unwrap();
+        assert_eq!(primary_after_monitor_loss, primary_pid);
+
+        assert!(session.fetch_active_sessions_blocking().is_ok());
+        let (reconnected_monitor_pid, reconnected_read_only) = get_monitor_pid(&session);
+        assert_ne!(reconnected_monitor_pid, monitor_pid);
+        assert_eq!(reconnected_read_only, "on");
     }
 
     #[test]

@@ -614,6 +614,8 @@ mod imp {
         #[template_child]
         pub auto_refresh_sessions_toggle: TemplateChild<gtk::ToggleButton>,
         #[template_child]
+        pub sessions_status_label: TemplateChild<gtk::Label>,
+        #[template_child]
         pub sessions_group: TemplateChild<adw::PreferencesGroup>,
         #[template_child]
         pub clear_history_button: TemplateChild<gtk::Button>,
@@ -677,6 +679,7 @@ mod imp {
                 preview_grid_scroller: TemplateChild::default(),
                 refresh_sessions_button: TemplateChild::default(),
                 auto_refresh_sessions_toggle: TemplateChild::default(),
+                sessions_status_label: TemplateChild::default(),
                 sessions_group: TemplateChild::default(),
                 clear_history_button: TemplateChild::default(),
                 history_group: TemplateChild::default(),
@@ -909,13 +912,14 @@ mod imp {
                 }
             ));
 
-            self.auto_refresh_sessions_toggle.connect_toggled(glib::clone!(
-                #[weak]
-                obj,
-                move |btn| {
-                    obj.set_session_auto_refresh(btn.is_active());
-                }
-            ));
+            self.auto_refresh_sessions_toggle
+                .connect_toggled(glib::clone!(
+                    #[weak]
+                    obj,
+                    move |btn| {
+                        obj.set_session_auto_refresh(btn.is_active());
+                    }
+                ));
 
             self.clear_history_button.connect_clicked(glib::clone!(
                 #[weak]
@@ -929,26 +933,30 @@ mod imp {
                 }
             ));
 
-            self.workspace_stack.connect_visible_child_name_notify(glib::clone!(
-                #[weak]
-                obj,
-                move |stack| match stack.visible_child_name().as_deref() {
-                    Some("sql") => {
-                        let paned = obj.imp().sql_output_paned.get();
-                        obj.schedule_initial_split(&paned);
+            self.workspace_stack
+                .connect_visible_child_name_notify(glib::clone!(
+                    #[weak]
+                    obj,
+                    move |stack| match stack.visible_child_name().as_deref() {
+                        Some("sql") => {
+                            let paned = obj.imp().sql_output_paned.get();
+                            obj.schedule_initial_split(&paned);
+                        }
+                        Some("inspector") => {
+                            obj.update_preview_scroller_height();
+                        }
+                        Some("sessions") => {
+                            obj.refresh_sessions_async();
+                            if obj.imp().auto_refresh_sessions_toggle.is_active() {
+                                obj.start_session_auto_refresh_timer();
+                            }
+                        }
+                        Some("history") => {
+                            obj.render_history();
+                        }
+                        _ => obj.stop_session_auto_refresh_timer(),
                     }
-                    Some("inspector") => {
-                        obj.update_preview_scroller_height();
-                    }
-                    Some("sessions") => {
-                        obj.refresh_sessions_async();
-                    }
-                    Some("history") => {
-                        obj.render_history();
-                    }
-                    _ => {}
-                }
-            ));
+                ));
         }
 
         fn dispose(&self) {
@@ -1128,25 +1136,49 @@ impl PgwatchWindow {
 
     fn set_session_auto_refresh(&self, enabled: bool) {
         let imp = self.imp();
-        if let Some(id) = imp.session_timer.borrow_mut().take() {
-            id.remove();
-        }
+        self.stop_session_auto_refresh_timer();
 
         if enabled && imp.is_connected.get() {
-            self.refresh_sessions_async();
-            let obj = self.clone();
-            let id = glib::timeout_add_local(Duration::from_secs(3), move || {
-                if !obj.imp().is_connected.get() {
-                    return glib::ControlFlow::Break;
-                }
-                obj.refresh_sessions_async();
-                glib::ControlFlow::Continue
-            });
-            *imp.session_timer.borrow_mut() = Some(id);
+            if imp.workspace_stack.visible_child_name().as_deref() == Some("sessions") {
+                self.refresh_sessions_async();
+                self.start_session_auto_refresh_timer();
+            }
             imp.toast_overlay
-                .add_toast(adw::Toast::new("Auto-refreshing sessions every 3s"));
+                .add_toast(adw::Toast::new("Auto-refresh enabled for Sessions & Locks"));
         } else if enabled {
             imp.auto_refresh_sessions_toggle.set_active(false);
+        }
+    }
+
+    fn start_session_auto_refresh_timer(&self) {
+        let imp = self.imp();
+        if imp.session_timer.borrow().is_some()
+            || !imp.is_connected.get()
+            || !imp.auto_refresh_sessions_toggle.is_active()
+            || imp.workspace_stack.visible_child_name().as_deref() != Some("sessions")
+        {
+            return;
+        }
+
+        let obj = self.clone();
+        let id = glib::timeout_add_local(Duration::from_secs(3), move || {
+            let imp = obj.imp();
+            if !imp.is_connected.get()
+                || !imp.auto_refresh_sessions_toggle.is_active()
+                || imp.workspace_stack.visible_child_name().as_deref() != Some("sessions")
+            {
+                imp.session_timer.borrow_mut().take();
+                return glib::ControlFlow::Break;
+            }
+            obj.refresh_sessions_async();
+            glib::ControlFlow::Continue
+        });
+        *imp.session_timer.borrow_mut() = Some(id);
+    }
+
+    fn stop_session_auto_refresh_timer(&self) {
+        if let Some(id) = self.imp().session_timer.borrow_mut().take() {
+            id.remove();
         }
     }
 
@@ -1184,11 +1216,9 @@ impl PgwatchWindow {
     fn mark_disconnected_with_error(&self, err_msg: Option<String>) {
         let imp = self.imp();
         imp.is_connected.set(false);
+        self.stop_session_auto_refresh_timer();
         self.set_query_running(false);
         *imp.active_session.borrow_mut() = None;
-        if let Some(id) = imp.session_timer.borrow_mut().take() {
-            id.remove();
-        }
         imp.auto_refresh_sessions_toggle.set_active(false);
         *imp.last_conn_error.borrow_mut() = err_msg;
         imp.all_schemas.borrow_mut().clear();
@@ -1198,8 +1228,43 @@ impl PgwatchWindow {
         imp.sql_catalog.set_schemas(Vec::new());
         imp.sql_catalog.set_relations(Vec::new());
         imp.open_in_sql_button.set_sensitive(false);
+        imp.query_result_scroller.set_child(None::<&gtk::Widget>);
+        imp.preview_grid_scroller.set_child(None::<&gtk::Widget>);
+        imp.preview_header_label.set_text("No preview available");
+        imp.sessions_status_label
+            .set_text("Monitoring unavailable while disconnected.");
         self.apply_sidebar_filter();
         self.render_connection_status();
+    }
+
+    fn observe_connection(&self, session: &PgSession) {
+        let mut events = session.connection_events();
+        let observed_session = session.identity();
+        let obj = self.downgrade();
+        glib::spawn_future_local(async move {
+            let reason = match events.changed().await {
+                Ok(()) => events
+                    .borrow_and_update()
+                    .clone()
+                    .unwrap_or_else(|| "PostgreSQL connection closed.".into()),
+                Err(_) => "PostgreSQL connection closed.".into(),
+            };
+            let Some(obj) = obj.upgrade() else {
+                return;
+            };
+            let is_active = obj
+                .imp()
+                .active_session
+                .borrow()
+                .as_ref()
+                .is_some_and(|active| active.is_same_session_identity(&observed_session));
+            if is_active {
+                obj.imp()
+                    .toast_overlay
+                    .add_toast(adw::Toast::new(&format!("Connection lost: {reason}")));
+                obj.mark_disconnected_with_error(Some(reason));
+            }
+        });
     }
 
     fn run_sql_statements(&self) {
@@ -1387,30 +1452,84 @@ impl PgwatchWindow {
     }
 
     fn refresh_sessions_async(&self) {
-        if !self.imp().is_connected.get() {
+        if !self.imp().is_connected.get()
+            || self.imp().workspace_stack.visible_child_name().as_deref() != Some("sessions")
+        {
             return;
         }
         let Some(session) = self.imp().active_session.borrow().clone() else {
             return;
         };
+        let Some(refresh_guard) = session.try_begin_monitor_refresh() else {
+            return;
+        };
 
-        let obj = self.clone();
+        self.imp()
+            .sessions_status_label
+            .set_text("Refreshing monitoring data…");
+        let obj = self.downgrade();
+        let observed_session = session.identity();
         glib::spawn_future_local(async move {
-            let handle = gio::spawn_blocking(move || session.fetch_active_sessions_blocking());
-
-            match handle.await {
+            let handle = gio::spawn_blocking(move || {
+                session.fetch_active_sessions_with_guard_blocking(refresh_guard)
+            });
+            let result = handle.await;
+            let Some(obj) = obj.upgrade() else {
+                return;
+            };
+            match result {
                 Ok(Ok(sessions)) => {
-                    obj.render_sessions(&sessions);
+                    let is_current = obj
+                        .imp()
+                        .active_session
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|active| active.is_same_session_identity(&observed_session));
+                    if is_current
+                        && obj.imp().workspace_stack.visible_child_name().as_deref()
+                            == Some("sessions")
+                    {
+                        obj.render_sessions(&sessions);
+                        let time = glib::DateTime::now_local()
+                            .and_then(|now| now.format("%H:%M:%S"))
+                            .map(|formatted| formatted.to_string())
+                            .unwrap_or_else(|_| "unknown time".into());
+                        obj.imp()
+                            .sessions_status_label
+                            .set_text(&format!("Monitoring available · Last refreshed at {time}"));
+                    }
                 }
                 Ok(Err(err_msg)) => {
-                    obj.imp()
-                        .toast_overlay
-                        .add_toast(adw::Toast::new(&format!("Sessions failed: {err_msg}")));
+                    let is_current = obj
+                        .imp()
+                        .active_session
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|active| active.is_same_session_identity(&observed_session));
+                    if is_current
+                        && obj.imp().workspace_stack.visible_child_name().as_deref()
+                            == Some("sessions")
+                    {
+                        obj.imp()
+                            .sessions_status_label
+                            .set_text(&format!("Monitoring unavailable: {err_msg}"));
+                    }
                 }
                 Err(join_err) => {
-                    obj.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
-                        "Sessions worker failed: {join_err:?}"
-                    )));
+                    let is_current = obj
+                        .imp()
+                        .active_session
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|active| active.is_same_session_identity(&observed_session));
+                    if is_current
+                        && obj.imp().workspace_stack.visible_child_name().as_deref()
+                            == Some("sessions")
+                    {
+                        obj.imp()
+                            .sessions_status_label
+                            .set_text(&format!("Monitoring refresh failed: {join_err:?}"));
+                    }
                 }
             }
         });
@@ -1815,6 +1934,10 @@ impl PgwatchWindow {
                             }
                             *obj_cb.imp().active_config.borrow_mut() = Some(cfg);
                             *obj_cb.imp().active_password.borrow_mut() = resolved_password;
+                            obj_cb.imp().sessions_status_label.set_text(
+                                "Monitoring status will be checked when Sessions & Locks is opened.",
+                            );
+                            obj_cb.observe_connection(&session);
                             *obj_cb.imp().active_session.borrow_mut() = Some(session);
                             *obj_cb.imp().last_conn_error.borrow_mut() = None;
                             obj_cb.imp().is_connected.set(true);
@@ -1974,6 +2097,7 @@ impl PgwatchWindow {
         };
         let password = self.imp().active_password.borrow().clone();
         let existing_session = self.imp().active_session.borrow().clone();
+        let observe_connection = existing_session.is_none();
         let target = cfg.display_target();
 
         let obj = self.clone();
@@ -1998,6 +2122,12 @@ impl PgwatchWindow {
 
             match handle.await {
                 Ok(Ok((session, schemas))) => {
+                    if observe_connection {
+                        obj.imp().sessions_status_label.set_text(
+                            "Monitoring status will be checked when Sessions & Locks is opened.",
+                        );
+                        obj.observe_connection(&session);
+                    }
                     *obj.imp().active_session.borrow_mut() = Some(session);
                     obj.imp().is_connected.set(true);
                     *obj.imp().last_conn_error.borrow_mut() = None;
