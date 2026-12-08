@@ -55,6 +55,305 @@ struct QueryHistoryEntry {
     is_error: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionActivity {
+    Active,
+    Idle,
+    Waiting,
+    Blocked,
+    Other,
+}
+
+#[derive(Clone)]
+struct SessionTableRow {
+    session: ActiveSessionInfo,
+    activity: SessionActivity,
+    blocking_pids: Vec<i32>,
+}
+
+#[derive(Clone, Copy)]
+enum SessionColumn {
+    Pid,
+    State,
+    User,
+    Database,
+    Duration,
+    WaitEvent,
+    BlockedBy,
+    Blocking,
+    Query,
+}
+
+impl SessionColumn {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Pid => "PID",
+            Self::State => "State",
+            Self::User => "User",
+            Self::Database => "Database",
+            Self::Duration => "Duration",
+            Self::WaitEvent => "Wait event",
+            Self::BlockedBy => "Blocked by",
+            Self::Blocking => "Blocking",
+            Self::Query => "Query",
+        }
+    }
+
+    fn width(self) -> i32 {
+        match self {
+            Self::Pid => 76,
+            Self::State => 112,
+            Self::User | Self::Database => 132,
+            Self::Duration => 100,
+            Self::WaitEvent => 180,
+            Self::BlockedBy | Self::Blocking => 112,
+            Self::Query => 360,
+        }
+    }
+
+    fn is_numeric(self) -> bool {
+        matches!(self, Self::Pid | Self::Duration)
+    }
+}
+
+fn classify_session_activity(session: &ActiveSessionInfo) -> SessionActivity {
+    if !session.blocked_by_pids.is_empty() {
+        SessionActivity::Blocked
+    } else if session
+        .state
+        .as_deref()
+        .is_some_and(|state| state.eq_ignore_ascii_case("active"))
+    {
+        if session.wait_event_type.is_some() || session.wait_event.is_some() {
+            SessionActivity::Waiting
+        } else {
+            SessionActivity::Active
+        }
+    } else if session
+        .state
+        .as_deref()
+        .is_some_and(|state| state.to_ascii_lowercase().starts_with("idle"))
+    {
+        SessionActivity::Idle
+    } else {
+        SessionActivity::Other
+    }
+}
+
+fn build_session_table_rows(sessions: &[ActiveSessionInfo]) -> Vec<SessionTableRow> {
+    let mut blocking_by_pid = std::collections::BTreeMap::<i32, Vec<i32>>::new();
+    for session in sessions {
+        for blocker_pid in &session.blocked_by_pids {
+            blocking_by_pid
+                .entry(*blocker_pid)
+                .or_default()
+                .push(session.pid);
+        }
+    }
+
+    blocking_by_pid.values_mut().for_each(|pids| {
+        pids.sort_unstable();
+        pids.dedup();
+    });
+
+    sessions
+        .iter()
+        .map(|session| SessionTableRow {
+            session: session.clone(),
+            activity: classify_session_activity(session),
+            blocking_pids: blocking_by_pid
+                .get(&session.pid)
+                .cloned()
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
+fn format_session_duration(duration_ms: Option<i64>) -> String {
+    let Some(duration_ms) = duration_ms else {
+        return "—".into();
+    };
+    let duration_ms = duration_ms.max(0);
+    if duration_ms < 1_000 {
+        return format!("{duration_ms} ms");
+    }
+
+    let seconds = duration_ms / 1_000;
+    if seconds >= 3_600 {
+        format!(
+            "{}h {:02}m {:02}s",
+            seconds / 3_600,
+            (seconds % 3_600) / 60,
+            seconds % 60
+        )
+    } else if seconds >= 60 {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{}.{:01}s", seconds, (duration_ms % 1_000) / 100)
+    }
+}
+
+fn monitoring_refreshing_status(last_success: Option<&str>) -> String {
+    match last_success {
+        Some(time) => {
+            format!("Refreshing monitoring data… · Last successful refresh at {time}")
+        }
+        None => "Refreshing monitoring data… · No successful refresh yet".into(),
+    }
+}
+
+fn monitoring_success_status(session_count: usize, time: &str) -> String {
+    let session_summary = if session_count == 0 {
+        "No sessions are currently visible".to_string()
+    } else {
+        format!("{session_count} sessions")
+    };
+    format!("Monitoring available · {session_summary} · Last successful refresh at {time}")
+}
+
+fn monitoring_failure_status(prefix: &str, error: &str, last_success: Option<&str>) -> String {
+    let last_success = last_success
+        .map(|time| format!("Showing data from last successful refresh at {time}"))
+        .unwrap_or_else(|| "No successful refresh yet".into());
+    format!("{prefix}: {error} · {last_success}")
+}
+
+fn session_activity_label(row: &SessionTableRow) -> String {
+    match row.activity {
+        SessionActivity::Active => "Active".into(),
+        SessionActivity::Idle => "Idle".into(),
+        SessionActivity::Waiting => "Waiting".into(),
+        SessionActivity::Blocked => "Blocked".into(),
+        SessionActivity::Other => row
+            .session
+            .state
+            .as_deref()
+            .map(str::to_string)
+            .unwrap_or_else(|| "Unknown".into()),
+    }
+}
+
+fn session_activity_css_class(activity: SessionActivity) -> &'static str {
+    match activity {
+        SessionActivity::Active => "pg-pill-success",
+        SessionActivity::Idle => "pg-pill-accent",
+        SessionActivity::Waiting => "pg-pill-warning",
+        SessionActivity::Blocked => "pg-pill-error",
+        SessionActivity::Other => "pg-pill-accent",
+    }
+}
+
+fn session_column_factory(column: SessionColumn) -> gtk::SignalListItemFactory {
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(move |_, object| {
+        let Some(list_item) = object.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let label = gtk::Label::new(None);
+        label.set_xalign(if column.is_numeric() { 1.0 } else { 0.0 });
+        label.set_halign(gtk::Align::Fill);
+        label.set_hexpand(true);
+        label.set_max_width_chars(80);
+        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        label.add_css_class("pg-session-cell");
+        if matches!(column, SessionColumn::State) {
+            label.set_halign(gtk::Align::Start);
+            label.set_hexpand(false);
+            label.add_css_class("pg-pill");
+        }
+        if matches!(column, SessionColumn::Query) {
+            label.add_css_class("monospace");
+            label.set_selectable(true);
+        }
+        list_item.set_child(Some(&label));
+    });
+
+    factory.connect_bind(move |_, object| {
+        let Some(list_item) = object.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let Some(label) = list_item.child().and_downcast::<gtk::Label>() else {
+            return;
+        };
+        let Some(row) = list_item.item().and_downcast::<glib::BoxedAnyObject>() else {
+            label.set_text("");
+            return;
+        };
+        let row = row.borrow::<SessionTableRow>();
+        let session = &row.session;
+        let (text, tooltip) = match column {
+            SessionColumn::Pid => (session.pid.to_string(), None),
+            SessionColumn::State => (
+                session_activity_label(&row),
+                session.state.as_deref().map(str::to_string),
+            ),
+            SessionColumn::User => (session.user.clone(), None),
+            SessionColumn::Database => (session.database.clone(), None),
+            SessionColumn::Duration => (format_session_duration(session.duration_ms), None),
+            SessionColumn::WaitEvent => {
+                let wait = match (&session.wait_event_type, &session.wait_event) {
+                    (Some(event_type), Some(event)) => format!("{event_type} · {event}"),
+                    (Some(event_type), None) => event_type.clone(),
+                    (None, Some(event)) => event.clone(),
+                    (None, None) => "—".into(),
+                };
+                (wait, None)
+            }
+            SessionColumn::BlockedBy => (
+                if session.blocked_by_pids.is_empty() {
+                    "—".into()
+                } else {
+                    session
+                        .blocked_by_pids
+                        .iter()
+                        .map(i32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
+                None,
+            ),
+            SessionColumn::Blocking => (
+                if row.blocking_pids.is_empty() {
+                    "—".into()
+                } else {
+                    row.blocking_pids
+                        .iter()
+                        .map(i32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
+                None,
+            ),
+            SessionColumn::Query => {
+                let query = session.query.as_deref().unwrap_or("—").to_string();
+                let tooltip = (query.len() > 80 || query.contains('\n')).then(|| query.clone());
+                (query, tooltip)
+            }
+        };
+
+        let tooltip = tooltip.or_else(|| (text.len() > 80).then(|| text.clone()));
+        label.set_text(&text);
+        label.set_tooltip_text(tooltip.as_deref());
+        label.remove_css_class("pg-session-cell-alt");
+        if list_item.position() % 2 == 1 {
+            label.add_css_class("pg-session-cell-alt");
+        }
+        if matches!(column, SessionColumn::State) {
+            for class in [
+                "pg-pill-success",
+                "pg-pill-accent",
+                "pg-pill-warning",
+                "pg-pill-error",
+            ] {
+                label.remove_css_class(class);
+            }
+            label.add_css_class(session_activity_css_class(row.activity));
+        }
+    });
+
+    factory
+}
+
 const PGWATCH_CSS: &str = r#"
 .pg-pill {
     padding: 3px 10px;
@@ -139,6 +438,16 @@ drawingarea.pg-editor-gutter {
 }
 .pg-result-cell:hover {
     background-color: color-mix(in srgb, @accent_bg_color 10%, transparent);
+}
+.pg-session-cell {
+    padding: 8px 10px;
+    border-bottom: 1px solid alpha(currentColor, 0.07);
+}
+.pg-session-cell-alt {
+    background-color: alpha(currentColor, 0.025);
+}
+columnview row:selected .pg-session-cell {
+    background-color: color-mix(in srgb, @accent_bg_color 34%, transparent);
 }
 columnview row:selected .pg-result-cell {
     background-color: color-mix(in srgb, @accent_bg_color 34%, transparent);
@@ -815,7 +1124,7 @@ mod imp {
         #[template_child]
         pub sessions_status_label: TemplateChild<gtk::Label>,
         #[template_child]
-        pub sessions_group: TemplateChild<adw::PreferencesGroup>,
+        pub sessions_table_scroller: TemplateChild<gtk::ScrolledWindow>,
         #[template_child]
         pub clear_history_button: TemplateChild<gtk::Button>,
         #[template_child]
@@ -839,7 +1148,9 @@ mod imp {
         pub relation_rows: RefCell<Vec<adw::ActionRow>>,
         pub column_rows: RefCell<Vec<adw::ActionRow>>,
         pub index_rows: RefCell<Vec<adw::ActionRow>>,
-        pub session_rows: RefCell<Vec<adw::ActionRow>>,
+        pub session_store: RefCell<Option<gio::ListStore>>,
+        pub session_last_refreshed: RefCell<Option<String>>,
+        pub session_refresh_in_flight: Cell<bool>,
         pub history_rows: RefCell<Vec<adw::ActionRow>>,
         pub session_timer: RefCell<Option<glib::SourceId>>,
         pub search_debounce_timer: RefCell<Option<glib::SourceId>>,
@@ -886,7 +1197,7 @@ mod imp {
                 refresh_sessions_button: TemplateChild::default(),
                 auto_refresh_sessions_toggle: TemplateChild::default(),
                 sessions_status_label: TemplateChild::default(),
-                sessions_group: TemplateChild::default(),
+                sessions_table_scroller: TemplateChild::default(),
                 clear_history_button: TemplateChild::default(),
                 history_group: TemplateChild::default(),
                 sql_catalog: SqlCompletionCatalog::new(),
@@ -907,7 +1218,9 @@ mod imp {
                 relation_rows: RefCell::new(Vec::new()),
                 column_rows: RefCell::new(Vec::new()),
                 index_rows: RefCell::new(Vec::new()),
-                session_rows: RefCell::new(Vec::new()),
+                session_store: RefCell::new(None),
+                session_last_refreshed: RefCell::new(None),
+                session_refresh_in_flight: Cell::new(false),
                 history_rows: RefCell::new(Vec::new()),
                 session_timer: RefCell::new(None),
                 search_debounce_timer: RefCell::new(None),
@@ -944,6 +1257,8 @@ mod imp {
                 self.sql_catalog.clone(),
             );
             obj.show_empty_result_state();
+            obj.setup_sessions_table();
+            self.refresh_sessions_button.set_sensitive(false);
 
             self.query_status_pill.add_css_class("pg-pill");
             self.query_status_pill.add_css_class("pg-pill-accent");
@@ -1435,6 +1750,58 @@ impl PgwatchWindow {
         pill.add_css_class(class);
     }
 
+    fn setup_sessions_table(&self) {
+        let store = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let selection = gtk::NoSelection::new(Some(store.clone()));
+        let view = gtk::ColumnView::new(Some(selection));
+        view.set_hexpand(true);
+        view.set_vexpand(true);
+        view.set_show_column_separators(true);
+        view.set_show_row_separators(true);
+
+        for column_kind in [
+            SessionColumn::Pid,
+            SessionColumn::State,
+            SessionColumn::User,
+            SessionColumn::Database,
+            SessionColumn::Duration,
+            SessionColumn::WaitEvent,
+            SessionColumn::BlockedBy,
+            SessionColumn::Blocking,
+            SessionColumn::Query,
+        ] {
+            let factory = session_column_factory(column_kind);
+            let column = gtk::ColumnViewColumn::new(Some(column_kind.title()), Some(factory));
+            column.set_fixed_width(column_kind.width());
+            column.set_resizable(true);
+            column.set_expand(matches!(column_kind, SessionColumn::Query));
+            view.append_column(&column);
+        }
+
+        self.imp().sessions_table_scroller.set_child(Some(&view));
+        *self.imp().session_store.borrow_mut() = Some(store);
+    }
+
+    fn set_sessions_status(&self, text: &str, class: &str) {
+        let label = &self.imp().sessions_status_label;
+        label.set_text(text);
+        for existing in ["dim-label", "success", "warning", "error"] {
+            label.remove_css_class(existing);
+        }
+        label.add_css_class(class);
+    }
+
+    fn reset_sessions_monitoring_status(&self) {
+        *self.imp().session_last_refreshed.borrow_mut() = None;
+        if let Some(store) = self.imp().session_store.borrow().as_ref() {
+            store.remove_all();
+        }
+        self.set_sessions_status(
+            "Monitoring status will be checked when Sessions & Locks is opened.",
+            "dim-label",
+        );
+    }
+
     fn set_session_auto_refresh(&self, enabled: bool) {
         let imp = self.imp();
         self.stop_session_auto_refresh_timer();
@@ -1533,8 +1900,16 @@ impl PgwatchWindow {
         imp.query_result_scroller.set_child(None::<&gtk::Widget>);
         imp.preview_grid_scroller.set_child(None::<&gtk::Widget>);
         imp.preview_header_label.set_text("No preview available");
-        imp.sessions_status_label
-            .set_text("Monitoring unavailable while disconnected.");
+        let last_success = imp
+            .session_last_refreshed
+            .borrow()
+            .as_ref()
+            .map(|time| format!("Showing data from last successful refresh at {time}"))
+            .unwrap_or_else(|| "No successful refresh yet".into());
+        self.set_sessions_status(
+            &format!("Monitoring unavailable while disconnected · {last_success}"),
+            "error",
+        );
         self.apply_sidebar_filter();
         self.render_connection_status();
     }
@@ -1762,21 +2137,25 @@ impl PgwatchWindow {
     }
 
     fn refresh_sessions_async(&self) {
-        if !self.imp().is_connected.get()
-            || self.imp().workspace_stack.visible_child_name().as_deref() != Some("sessions")
+        let imp = self.imp();
+        if !imp.is_connected.get()
+            || imp.session_refresh_in_flight.get()
+            || imp.workspace_stack.visible_child_name().as_deref() != Some("sessions")
         {
             return;
         }
-        let Some(session) = self.imp().active_session.borrow().clone() else {
+        let Some(session) = imp.active_session.borrow().clone() else {
             return;
         };
         let Some(refresh_guard) = session.try_begin_monitor_refresh() else {
             return;
         };
 
-        self.imp()
-            .sessions_status_label
-            .set_text("Refreshing monitoring data…");
+        imp.session_refresh_in_flight.set(true);
+        imp.refresh_sessions_button.set_label("Refreshing…");
+        imp.refresh_sessions_button.set_sensitive(false);
+        let status = monitoring_refreshing_status(imp.session_last_refreshed.borrow().as_deref());
+        self.set_sessions_status(&status, "warning");
         let obj = self.downgrade();
         let observed_session = session.identity();
         glib::spawn_future_local(async move {
@@ -1787,6 +2166,11 @@ impl PgwatchWindow {
             let Some(obj) = obj.upgrade() else {
                 return;
             };
+            obj.imp().session_refresh_in_flight.set(false);
+            obj.imp().refresh_sessions_button.set_label("Refresh Now");
+            obj.imp()
+                .refresh_sessions_button
+                .set_sensitive(obj.imp().is_connected.get());
             match result {
                 Ok(Ok(sessions)) => {
                     let is_current = obj
@@ -1799,14 +2183,16 @@ impl PgwatchWindow {
                         && obj.imp().workspace_stack.visible_child_name().as_deref()
                             == Some("sessions")
                     {
-                        obj.render_sessions(&sessions);
                         let time = glib::DateTime::now_local()
                             .and_then(|now| now.format("%H:%M:%S"))
                             .map(|formatted| formatted.to_string())
                             .unwrap_or_else(|_| "unknown time".into());
-                        obj.imp()
-                            .sessions_status_label
-                            .set_text(&format!("Monitoring available · Last refreshed at {time}"));
+                        *obj.imp().session_last_refreshed.borrow_mut() = Some(time.clone());
+                        obj.render_sessions(&sessions);
+                        obj.set_sessions_status(
+                            &monitoring_success_status(sessions.len(), &time),
+                            "success",
+                        );
                     }
                 }
                 Ok(Err(err_msg)) => {
@@ -1820,9 +2206,14 @@ impl PgwatchWindow {
                         && obj.imp().workspace_stack.visible_child_name().as_deref()
                             == Some("sessions")
                     {
-                        obj.imp()
-                            .sessions_status_label
-                            .set_text(&format!("Monitoring unavailable: {err_msg}"));
+                        obj.set_sessions_status(
+                            &monitoring_failure_status(
+                                "Monitoring unavailable",
+                                &err_msg,
+                                obj.imp().session_last_refreshed.borrow().as_deref(),
+                            ),
+                            "error",
+                        );
                     }
                 }
                 Err(join_err) => {
@@ -1836,9 +2227,14 @@ impl PgwatchWindow {
                         && obj.imp().workspace_stack.visible_child_name().as_deref()
                             == Some("sessions")
                     {
-                        obj.imp()
-                            .sessions_status_label
-                            .set_text(&format!("Monitoring refresh failed: {join_err:?}"));
+                        obj.set_sessions_status(
+                            &monitoring_failure_status(
+                                "Monitoring refresh failed",
+                                &format!("{join_err:?}"),
+                                obj.imp().session_last_refreshed.borrow().as_deref(),
+                            ),
+                            "error",
+                        );
                     }
                 }
             }
@@ -1846,48 +2242,12 @@ impl PgwatchWindow {
     }
 
     fn render_sessions(&self, sessions: &[ActiveSessionInfo]) {
-        let imp = self.imp();
-        for row in imp.session_rows.borrow_mut().drain(..) {
-            imp.sessions_group.remove(&row);
-        }
-        imp.sessions_group
-            .set_title(&format!("Active Sessions and Locks ({})", sessions.len()));
-
-        for s in sessions {
-            let state = s.state.as_deref().unwrap_or("unknown");
-            let wait = match (&s.wait_event_type, &s.wait_event) {
-                (Some(wt), Some(we)) => format!(" • wait: {wt}/{we}"),
-                _ => String::new(),
-            };
-            let query = s.query.as_deref().unwrap_or("<idle>");
-
-            let row = adw::ActionRow::builder()
-                .title(format!("PID {} ({}) — {state}{wait}", s.pid, s.user))
-                .subtitle(query)
-                .use_markup(false)
-                .subtitle_selectable(true)
-                .build();
-
-            let badge = if s.blocked_by_pids.is_empty() {
-                let b = gtk::Label::new(Some(state));
-                b.add_css_class("pg-pill");
-                b.add_css_class(if state == "active" {
-                    "pg-pill-success"
-                } else {
-                    "pg-pill-accent"
-                });
-                b
-            } else {
-                let b = gtk::Label::new(Some(&format!("BLOCKED BY {:?}", s.blocked_by_pids)));
-                b.add_css_class("pg-pill");
-                b.add_css_class("pg-pill-error");
-                b
-            };
-            badge.set_valign(gtk::Align::Center);
-            row.add_suffix(&badge);
-
-            imp.sessions_group.add(&row);
-            imp.session_rows.borrow_mut().push(row);
+        let Some(store) = self.imp().session_store.borrow().clone() else {
+            return;
+        };
+        store.remove_all();
+        for row in build_session_table_rows(sessions) {
+            store.append(&glib::BoxedAnyObject::new(row));
         }
     }
 
@@ -2246,9 +2606,7 @@ impl PgwatchWindow {
                             }
                             *obj_cb.imp().active_config.borrow_mut() = Some(cfg);
                             *obj_cb.imp().active_password.borrow_mut() = resolved_password;
-                            obj_cb.imp().sessions_status_label.set_text(
-                                "Monitoring status will be checked when Sessions & Locks is opened.",
-                            );
+                            obj_cb.reset_sessions_monitoring_status();
                             obj_cb.observe_connection(&session);
                             *obj_cb.imp().active_session.borrow_mut() = Some(session);
                             *obj_cb.imp().last_conn_error.borrow_mut() = None;
@@ -2447,9 +2805,7 @@ impl PgwatchWindow {
             match handle.await {
                 Ok(Ok((session, schemas))) => {
                     if observe_connection {
-                        obj.imp().sessions_status_label.set_text(
-                            "Monitoring status will be checked when Sessions & Locks is opened.",
-                        );
+                        obj.reset_sessions_monitoring_status();
                         obj.observe_connection(&session);
                     }
                     *obj.imp().active_session.borrow_mut() = Some(session);
@@ -2861,6 +3217,8 @@ impl PgwatchWindow {
         let last_err = imp.last_conn_error.borrow().clone();
 
         imp.refresh_schema_button.set_sensitive(connected);
+        imp.refresh_sessions_button
+            .set_sensitive(connected && !imp.session_refresh_in_flight.get());
         imp.connection_status_spinner.set_spinning(connecting);
         imp.connection_status_spinner.set_visible(connecting);
         imp.connection_status_icon.set_visible(!connecting);
@@ -3015,6 +3373,97 @@ impl PgwatchWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn session(
+        pid: i32,
+        state: Option<&str>,
+        wait_event_type: Option<&str>,
+        blocked_by_pids: Vec<i32>,
+    ) -> ActiveSessionInfo {
+        ActiveSessionInfo {
+            pid,
+            database: "app".into(),
+            user: "tester".into(),
+            state: state.map(str::to_string),
+            wait_event_type: wait_event_type.map(str::to_string),
+            wait_event: None,
+            query: None,
+            duration_ms: None,
+            blocked_by_pids,
+        }
+    }
+
+    #[test]
+    fn session_state_classification_distinguishes_active_idle_waiting_and_blocked() {
+        assert_eq!(
+            classify_session_activity(&session(1, Some("active"), None, vec![])),
+            SessionActivity::Active
+        );
+        assert_eq!(
+            classify_session_activity(&session(2, Some("idle in transaction"), None, vec![])),
+            SessionActivity::Idle
+        );
+        assert_eq!(
+            classify_session_activity(&session(3, Some("active"), Some("IO"), vec![])),
+            SessionActivity::Waiting
+        );
+        let mut waiting_without_type = session(5, Some("active"), None, vec![]);
+        waiting_without_type.wait_event = Some("DataFileRead".into());
+        assert_eq!(
+            classify_session_activity(&waiting_without_type),
+            SessionActivity::Waiting
+        );
+        assert_eq!(
+            classify_session_activity(&session(4, Some("active"), None, vec![1])),
+            SessionActivity::Blocked
+        );
+    }
+
+    #[test]
+    fn session_rows_show_reverse_blocking_relationships() {
+        let rows = build_session_table_rows(&[
+            session(10, Some("active"), None, vec![]),
+            session(20, Some("active"), None, vec![10]),
+            session(30, Some("active"), None, vec![10]),
+        ]);
+
+        assert_eq!(rows[0].blocking_pids, vec![20, 30]);
+        assert_eq!(rows[1].session.blocked_by_pids, vec![10]);
+        assert!(rows[2].blocking_pids.is_empty());
+    }
+
+    #[test]
+    fn session_durations_are_readable_at_millisecond_and_longer_scales() {
+        assert_eq!(format_session_duration(None), "—");
+        assert_eq!(format_session_duration(Some(45)), "45 ms");
+        assert_eq!(format_session_duration(Some(1_234)), "1.2s");
+        assert_eq!(format_session_duration(Some(60_000)), "1m 00s");
+        assert_eq!(format_session_duration(Some(3_600_000)), "1h 00m 00s");
+    }
+
+    #[test]
+    fn monitoring_status_messages_keep_the_last_success_and_report_recovery() {
+        assert_eq!(
+            monitoring_refreshing_status(Some("10:15:30")),
+            "Refreshing monitoring data… · Last successful refresh at 10:15:30"
+        );
+        assert_eq!(
+            monitoring_failure_status("Monitoring unavailable", "timeout", Some("10:15:30")),
+            "Monitoring unavailable: timeout · Showing data from last successful refresh at 10:15:30"
+        );
+        assert_eq!(
+            monitoring_failure_status("Monitoring unavailable", "timeout", None),
+            "Monitoring unavailable: timeout · No successful refresh yet"
+        );
+        assert_eq!(
+            monitoring_success_status(0, "10:15:45"),
+            "Monitoring available · No sessions are currently visible · Last successful refresh at 10:15:45"
+        );
+        assert_eq!(
+            monitoring_success_status(3, "10:15:45"),
+            "Monitoring available · 3 sessions · Last successful refresh at 10:15:45"
+        );
+    }
 
     #[test]
     fn null_and_empty_result_cells_have_distinct_display_values() {

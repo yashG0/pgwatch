@@ -214,11 +214,13 @@ pub struct IndexInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveSessionInfo {
     pub pid: i32,
+    pub database: String,
     pub user: String,
     pub state: Option<String>,
     pub wait_event_type: Option<String>,
     pub wait_event: Option<String>,
     pub query: Option<String>,
+    pub duration_ms: Option<i64>,
     pub blocked_by_pids: Vec<i32>,
 }
 
@@ -852,11 +854,17 @@ pub async fn list_active_sessions(client: &Client) -> Result<Vec<ActiveSessionIn
         .query(
             "SELECT
                 pid,
+                datname::text,
                 usename::text,
                 state::text,
                 wait_event_type::text,
                 wait_event::text,
                 query,
+                CASE
+                    WHEN state = 'active' AND query_start IS NOT NULL
+                    THEN (EXTRACT(EPOCH FROM (statement_timestamp() - query_start)) * 1000)::bigint
+                    ELSE NULL
+                END,
                 COALESCE(pg_blocking_pids(pid), '{}'::int[])
              FROM pg_stat_activity
              WHERE datname = current_database()
@@ -870,12 +878,14 @@ pub async fn list_active_sessions(client: &Client) -> Result<Vec<ActiveSessionIn
         .into_iter()
         .map(|r| ActiveSessionInfo {
             pid: r.get(0),
-            user: r.get::<_, Option<String>>(1).unwrap_or_default(),
-            state: r.get(2),
-            wait_event_type: r.get(3),
-            wait_event: r.get(4),
-            query: r.get(5),
-            blocked_by_pids: r.get(6),
+            database: r.get::<_, Option<String>>(1).unwrap_or_else(|| "—".into()),
+            user: r.get::<_, Option<String>>(2).unwrap_or_else(|| "—".into()),
+            state: r.get(3),
+            wait_event_type: r.get(4),
+            wait_event: r.get(5),
+            query: r.get(6),
+            duration_ms: r.get(7),
+            blocked_by_pids: r.get(8),
         })
         .collect())
 }
