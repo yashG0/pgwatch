@@ -18,7 +18,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
 use adw::prelude::*;
@@ -30,6 +30,9 @@ use pgwatch_core::{
     run_explain_analyze_blocking, split_sql_statements, ActiveSessionInfo, ColumnInfo, IndexInfo,
     PgConnectionConfig, RelationInfo, StatementRisk, TextResultSet, GRID_MAX_ROWS,
 };
+
+const MAX_SIDEBAR_RENDER_ROWS: usize = 150;
+const MAX_GRID_RENDER_ROWS: usize = 200;
 
 const PGWATCH_CSS: &str = r#"
 .pg-pill {
@@ -56,22 +59,25 @@ const PGWATCH_CSS: &str = r#"
 }
 textview.pg-editor-view,
 textview.pg-editor-view text {
-    font-family: "JetBrains Mono", "Adwaita Mono", "Cantarell", monospace;
+    font-family: "JetBrains Mono", monospace;
     font-size: 14px;
     line-height: 1.5;
     background-color: alpha(currentColor, 0.02);
 }
+.pg-result-surface {
+    background-color: alpha(currentColor, 0.015);
+}
 .pg-result-toolbar {
-    padding: 6px 14px;
-    background-color: alpha(currentColor, 0.035);
+    padding: 8px 14px;
+    background-color: alpha(currentColor, 0.04);
     border-bottom: 1px solid alpha(currentColor, 0.12);
 }
 .pg-grid-header {
     padding: 9px 14px;
     font-weight: 700;
     font-family: "JetBrains Mono", monospace;
-    background-color: alpha(currentColor, 0.06);
-    border-bottom: 1px solid alpha(currentColor, 0.14);
+    background-color: alpha(currentColor, 0.07);
+    border-bottom: 1px solid alpha(currentColor, 0.16);
     border-right: 1px solid alpha(currentColor, 0.08);
 }
 .pg-grid-cell {
@@ -85,7 +91,7 @@ textview.pg-editor-view text {
 }
 .pg-grid-rownum {
     color: alpha(currentColor, 0.45);
-    min-width: 36px;
+    min-width: 38px;
 }
 .pg-null-badge {
     opacity: 0.55;
@@ -144,6 +150,39 @@ fn is_numeric_like(cell: &Option<String>) -> bool {
     !t.is_empty() && t.parse::<f64>().is_ok()
 }
 
+fn escape_csv_field(val: &str) -> String {
+    if val.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", val.replace('"', "\"\""))
+    } else {
+        val.to_string()
+    }
+}
+
+fn grid_to_csv(grid_data: &TextResultSet) -> String {
+    let mut out = String::new();
+    if !grid_data.columns.is_empty() {
+        let hdr: Vec<String> = grid_data
+            .columns
+            .iter()
+            .map(|c| escape_csv_field(c))
+            .collect();
+        out.push_str(&hdr.join(","));
+        out.push('\n');
+    }
+    for row in &grid_data.rows {
+        let fields: Vec<String> = row
+            .iter()
+            .map(|c| match c {
+                None => String::new(),
+                Some(v) => escape_csv_field(v),
+            })
+            .collect();
+        out.push_str(&fields.join(","));
+        out.push('\n');
+    }
+    out
+}
+
 fn grid_to_tsv(grid_data: &TextResultSet) -> String {
     let mut out = String::new();
     if !grid_data.columns.is_empty() {
@@ -164,26 +203,72 @@ fn grid_to_tsv(grid_data: &TextResultSet) -> String {
     out
 }
 
+fn export_grid_to_file(window: &PgwatchWindow, grid_data: &TextResultSet, as_csv: bool) {
+    let content = if as_csv {
+        grid_to_csv(grid_data)
+    } else {
+        grid_to_tsv(grid_data)
+    };
+    let ext = if as_csv { "csv" } else { "tsv" };
+    let row_count = grid_data.rows.len();
+
+    let dialog = gtk::FileDialog::builder()
+        .title("Export Query Results")
+        .initial_name(&format!("pgwatch-results.{ext}"))
+        .build();
+
+    let win_weak = window.downgrade();
+    dialog.save(Some(window), gio::Cancellable::NONE, move |res| {
+        let Some(win) = win_weak.upgrade() else {
+            return;
+        };
+        match res {
+            Ok(file) => {
+                if let Some(path) = file.path() {
+                    match std::fs::write(&path, content.as_bytes()) {
+                        Ok(()) => {
+                            win.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
+                                "Exported {row_count} rows to {}",
+                                path.display()
+                            )));
+                        }
+                        Err(err) => {
+                            win.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
+                                "Export failed: {err}"
+                            )));
+                        }
+                    }
+                }
+            }
+            Err(err) if err.matches(gtk::DialogError::Dismissed) => {}
+            Err(err) => {
+                win.imp()
+                    .toast_overlay
+                    .add_toast(adw::Toast::new(&format!("Save dialog error: {err}")));
+            }
+        }
+    });
+}
+
 fn build_result_panel(
     window: &PgwatchWindow,
     grid_data: &TextResultSet,
     max_render_rows: usize,
 ) -> gtk::Box {
     let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    container.add_css_class("pg-result-surface");
     container.set_hexpand(true);
     container.set_vexpand(true);
 
+    let render_limit = max_render_rows.min(MAX_GRID_RENDER_ROWS);
+    let shown = grid_data.rows.len().min(render_limit);
+
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     bar.add_css_class("pg-result-toolbar");
-    bar.set_margin_top(6);
-    bar.set_margin_bottom(6);
-    bar.set_margin_start(10);
-    bar.set_margin_end(10);
 
-    let shown = grid_data.rows.len().min(max_render_rows);
-    let summary_text = if grid_data.rows.len() > max_render_rows {
+    let summary_text = if grid_data.rows.len() > render_limit {
         format!(
-            "Showing {shown} of {} rows • {} columns",
+            "Showing first {shown} of {} rows in grid • {} columns (export includes all)",
             grid_data.rows.len(),
             grid_data.columns.len()
         )
@@ -202,12 +287,12 @@ fn build_result_panel(
     let copy_btn = gtk::Button::with_label("Copy TSV");
     copy_btn.add_css_class("flat");
     let tsv = grid_to_tsv(grid_data);
-    let win_weak = window.downgrade();
+    let win_weak_copy = window.downgrade();
     copy_btn.connect_clicked(move |btn| {
         if let Some(display) = gdk::Display::default() {
             display.clipboard().set_text(&tsv);
         }
-        if let Some(win) = win_weak.upgrade() {
+        if let Some(win) = win_weak_copy.upgrade() {
             win.imp()
                 .toast_overlay
                 .add_toast(adw::Toast::new("Copied result set as TSV"));
@@ -215,8 +300,30 @@ fn build_result_panel(
         btn.set_label("Copied");
     });
 
+    let export_csv_btn = gtk::Button::with_label("Export CSV");
+    export_csv_btn.add_css_class("flat");
+    let grid_csv = grid_data.clone();
+    let win_weak_csv = window.downgrade();
+    export_csv_btn.connect_clicked(move |_| {
+        if let Some(win) = win_weak_csv.upgrade() {
+            export_grid_to_file(&win, &grid_csv, true);
+        }
+    });
+
+    let export_tsv_btn = gtk::Button::with_label("Export TSV");
+    export_tsv_btn.add_css_class("flat");
+    let grid_tsv = grid_data.clone();
+    let win_weak_tsv = window.downgrade();
+    export_tsv_btn.connect_clicked(move |_| {
+        if let Some(win) = win_weak_tsv.upgrade() {
+            export_grid_to_file(&win, &grid_tsv, false);
+        }
+    });
+
     bar.append(&summary);
     bar.append(&copy_btn);
+    bar.append(&export_csv_btn);
+    bar.append(&export_tsv_btn);
     container.append(&bar);
 
     if grid_data.columns.is_empty() && grid_data.rows.is_empty() {
@@ -233,6 +340,8 @@ fn build_result_panel(
     table.set_row_homogeneous(false);
     table.set_column_homogeneous(false);
 
+    let last_col = grid_data.columns.len().saturating_sub(1);
+
     let idx_hdr = gtk::Label::new(Some("#"));
     idx_hdr.set_xalign(1.0);
     idx_hdr.add_css_class("pg-grid-header");
@@ -243,11 +352,14 @@ fn build_result_panel(
         let lbl = gtk::Label::new(Some(col_name));
         lbl.set_xalign(0.0);
         lbl.set_selectable(true);
+        if col_idx == last_col {
+            lbl.set_hexpand(true);
+        }
         lbl.add_css_class("pg-grid-header");
         table.attach(&lbl, (col_idx + 1) as i32, 0, 1, 1);
     }
 
-    for (row_idx, row) in grid_data.rows.iter().take(max_render_rows).enumerate() {
+    for (row_idx, row) in grid_data.rows.iter().take(render_limit).enumerate() {
         let is_alt = row_idx % 2 == 1;
         let r_num = (row_idx + 1) as i32;
 
@@ -266,8 +378,11 @@ fn build_result_panel(
             let numeric = !is_null && is_numeric_like(cell);
             lbl.set_xalign(if numeric { 1.0 } else { 0.0 });
             lbl.set_selectable(true);
-            lbl.set_max_width_chars(64);
+            lbl.set_max_width_chars(if col_idx == last_col { 120 } else { 64 });
             lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            if col_idx == last_col {
+                lbl.set_hexpand(true);
+            }
             lbl.add_css_class("pg-grid-cell");
             if is_alt {
                 lbl.add_css_class("pg-grid-cell-alt");
@@ -289,15 +404,21 @@ fn build_result_table(grid_data: &TextResultSet, max_render_rows: usize) -> gtk:
     table.set_row_homogeneous(false);
     table.set_column_homogeneous(false);
 
+    let render_limit = max_render_rows.min(MAX_GRID_RENDER_ROWS);
+    let last_col = grid_data.columns.len().saturating_sub(1);
+
     for (col_idx, col_name) in grid_data.columns.iter().enumerate() {
         let lbl = gtk::Label::new(Some(col_name));
         lbl.set_xalign(0.0);
         lbl.set_selectable(true);
+        if col_idx == last_col {
+            lbl.set_hexpand(true);
+        }
         lbl.add_css_class("pg-grid-header");
         table.attach(&lbl, col_idx as i32, 0, 1, 1);
     }
 
-    for (row_idx, row) in grid_data.rows.iter().take(max_render_rows).enumerate() {
+    for (row_idx, row) in grid_data.rows.iter().take(render_limit).enumerate() {
         let is_alt = row_idx % 2 == 1;
         for (col_idx, cell) in row.iter().enumerate() {
             let (text, badge_class, is_null) = format_cell_display(cell);
@@ -307,6 +428,9 @@ fn build_result_table(grid_data: &TextResultSet, max_render_rows: usize) -> gtk:
             lbl.set_selectable(true);
             lbl.set_max_width_chars(64);
             lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            if col_idx == last_col {
+                lbl.set_hexpand(true);
+            }
             lbl.add_css_class("pg-grid-cell");
             if is_alt {
                 lbl.add_css_class("pg-grid-cell-alt");
@@ -387,6 +511,8 @@ mod imp {
         #[template_child]
         pub query_status_pill: TemplateChild<gtk::Label>,
         #[template_child]
+        pub sql_output_paned: TemplateChild<gtk::Paned>,
+        #[template_child]
         pub sql_text_view: TemplateChild<gtk::TextView>,
         #[template_child]
         pub query_result_scroller: TemplateChild<gtk::ScrolledWindow>,
@@ -422,6 +548,8 @@ mod imp {
         pub index_rows: RefCell<Vec<adw::ActionRow>>,
         pub session_rows: RefCell<Vec<adw::ActionRow>>,
         pub session_timer: RefCell<Option<glib::SourceId>>,
+        pub search_debounce_timer: RefCell<Option<glib::SourceId>>,
+        pub initial_split_applied: Cell<bool>,
     }
 
     impl Default for PgwatchWindow {
@@ -445,6 +573,7 @@ mod imp {
                 sample_sql_button: TemplateChild::default(),
                 clear_sql_button: TemplateChild::default(),
                 query_status_pill: TemplateChild::default(),
+                sql_output_paned: TemplateChild::default(),
                 sql_text_view: TemplateChild::default(),
                 query_result_scroller: TemplateChild::default(),
                 inspector_title_label: TemplateChild::default(),
@@ -469,6 +598,8 @@ mod imp {
                 index_rows: RefCell::new(Vec::new()),
                 session_rows: RefCell::new(Vec::new()),
                 session_timer: RefCell::new(None),
+                search_debounce_timer: RefCell::new(None),
+                initial_split_applied: Cell::new(false),
             }
         }
     }
@@ -499,6 +630,14 @@ mod imp {
             self.query_status_pill.add_css_class("pg-pill-accent");
             obj.render_connection_status();
 
+            self.sql_output_paned.connect_realize(glib::clone!(
+                #[weak]
+                obj,
+                move |paned| {
+                    obj.schedule_initial_split(paned);
+                }
+            ));
+
             for btn in [&*self.connect_button, &*self.empty_connect_button] {
                 btn.connect_clicked(glib::clone!(
                     #[weak]
@@ -521,7 +660,7 @@ mod imp {
                 #[weak]
                 obj,
                 move |_| {
-                    obj.apply_sidebar_filter();
+                    obj.schedule_sidebar_filter();
                 }
             ));
 
@@ -626,8 +765,15 @@ mod imp {
                 #[weak]
                 obj,
                 move |stack| {
-                    if stack.visible_child_name().as_deref() == Some("sessions") {
-                        obj.refresh_sessions_async();
+                    match stack.visible_child_name().as_deref() {
+                        Some("sql") => {
+                            let paned = obj.imp().sql_output_paned.get();
+                            obj.schedule_initial_split(&paned);
+                        }
+                        Some("sessions") => {
+                            obj.refresh_sessions_async();
+                        }
+                        _ => {}
                     }
                 }
             ));
@@ -635,6 +781,9 @@ mod imp {
 
         fn dispose(&self) {
             if let Some(id) = self.session_timer.borrow_mut().take() {
+                id.remove();
+            }
+            if let Some(id) = self.search_debounce_timer.borrow_mut().take() {
                 id.remove();
             }
         }
@@ -657,6 +806,25 @@ impl PgwatchWindow {
         glib::Object::builder()
             .property("application", application)
             .build()
+    }
+
+    fn schedule_initial_split(&self, paned: &gtk::Paned) {
+        if self.imp().initial_split_applied.get() {
+            return;
+        }
+        let obj = self.clone();
+        let paned_clone = paned.clone();
+        glib::idle_add_local_once(move || {
+            if obj.imp().initial_split_applied.get() {
+                return;
+            }
+            let h = paned_clone.height();
+            if h > 100 {
+                obj.imp().initial_split_applied.set(true);
+                let editor_px = ((h as f64) * 0.50).round() as i32;
+                paned_clone.set_position(editor_px);
+            }
+        });
     }
 
     fn set_status_pill(&self, text: &str, class: &str) {
@@ -690,6 +858,20 @@ impl PgwatchWindow {
             imp.toast_overlay
                 .add_toast(adw::Toast::new("Auto-refreshing sessions every 3s"));
         }
+    }
+
+    fn schedule_sidebar_filter(&self) {
+        let imp = self.imp();
+        if let Some(id) = imp.search_debounce_timer.borrow_mut().take() {
+            id.remove();
+        }
+        let obj = self.clone();
+        let id = glib::timeout_add_local(Duration::from_millis(120), move || {
+            obj.imp().search_debounce_timer.borrow_mut().take();
+            obj.apply_sidebar_filter();
+            glib::ControlFlow::Break
+        });
+        *imp.search_debounce_timer.borrow_mut() = Some(id);
     }
 
     fn sql_editor_text(&self) -> String {
@@ -776,7 +958,7 @@ impl PgwatchWindow {
 
                 match handle.await {
                     Ok(Ok(grid)) => {
-                        let panel = build_result_panel(&obj, &grid, 500);
+                        let panel = build_result_panel(&obj, &grid, MAX_GRID_RENDER_ROWS);
                         obj.imp().query_result_scroller.set_child(Some(&panel));
                         let cap = if grid.truncated {
                             format!(" (capped at {GRID_MAX_ROWS})")
@@ -1138,10 +1320,15 @@ impl PgwatchWindow {
         for row in imp.schema_rows.borrow_mut().drain(..) {
             imp.schema_group.remove(&row);
         }
-        for schema in imp.all_schemas.borrow().iter() {
-            if !q.is_empty() && !schema.to_lowercase().contains(&q) {
-                continue;
-            }
+
+        let all_schemas = imp.all_schemas.borrow();
+        let matching_schemas: Vec<&String> = all_schemas
+            .iter()
+            .filter(|s| q.is_empty() || s.to_lowercase().contains(&q))
+            .collect();
+        let total_schemas = matching_schemas.len();
+
+        for schema in matching_schemas.into_iter().take(MAX_SIDEBAR_RENDER_ROWS) {
             let row = adw::ActionRow::builder()
                 .title(schema)
                 .title_lines(1)
@@ -1157,6 +1344,20 @@ impl PgwatchWindow {
             imp.schema_rows.borrow_mut().push(row);
         }
 
+        if total_schemas > MAX_SIDEBAR_RENDER_ROWS {
+            let more_row = adw::ActionRow::builder()
+                .title(format!(
+                    "Showing first {MAX_SIDEBAR_RENDER_ROWS} of {total_schemas} schemas"
+                ))
+                .subtitle("Refine search filter to narrow down")
+                .use_markup(false)
+                .activatable(false)
+                .build();
+            more_row.add_css_class("dim-label");
+            imp.schema_group.add(&more_row);
+            imp.schema_rows.borrow_mut().push(more_row);
+        }
+
         let schema_label = imp
             .selected_schema
             .borrow()
@@ -1168,13 +1369,18 @@ impl PgwatchWindow {
         imp.relations_group
             .set_title(&format!("Tables & Views ({schema_label})"));
 
-        for rel in imp.all_relations.borrow().iter() {
-            if !q.is_empty()
-                && !rel.name.to_lowercase().contains(&q)
-                && !rel.kind.to_lowercase().contains(&q)
-            {
-                continue;
-            }
+        let all_relations = imp.all_relations.borrow();
+        let matching_rels: Vec<&RelationInfo> = all_relations
+            .iter()
+            .filter(|rel| {
+                q.is_empty()
+                    || rel.name.to_lowercase().contains(&q)
+                    || rel.kind.to_lowercase().contains(&q)
+            })
+            .collect();
+        let total_rels = matching_rels.len();
+
+        for rel in matching_rels.into_iter().take(MAX_SIDEBAR_RENDER_ROWS) {
             let row = adw::ActionRow::builder()
                 .title(&rel.name)
                 .title_lines(1)
@@ -1192,6 +1398,20 @@ impl PgwatchWindow {
 
             imp.relations_group.add(&row);
             imp.relation_rows.borrow_mut().push(row);
+        }
+
+        if total_rels > MAX_SIDEBAR_RENDER_ROWS {
+            let more_row = adw::ActionRow::builder()
+                .title(format!(
+                    "Showing first {MAX_SIDEBAR_RENDER_ROWS} of {total_rels} relations"
+                ))
+                .subtitle("Refine search filter to narrow down")
+                .use_markup(false)
+                .activatable(false)
+                .build();
+            more_row.add_css_class("dim-label");
+            imp.relations_group.add(&more_row);
+            imp.relation_rows.borrow_mut().push(more_row);
         }
     }
 
@@ -1379,6 +1599,9 @@ impl PgwatchWindow {
             Some(cfg) => {
                 imp.root_stack.set_visible_child_name("connected");
                 imp.workspace_switcher.set_visible(true);
+
+                let paned = imp.sql_output_paned.get();
+                self.schedule_initial_split(&paned);
 
                 let row = adw::ActionRow::builder()
                     .title(&cfg.name)

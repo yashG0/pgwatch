@@ -203,10 +203,11 @@
                                           <object class="GtkPaned" id="sql_output_paned">
                                             <property name="orientation">vertical</property>
                                             <property name="vexpand">True</property>
-                                            <property name="position">230</property>
-                                            <property name="wide-handle">True</property>
+                                            <property name="resize-start-child">True</property>
+                                            <property name="resize-end-child">True</property>
                                             <property name="shrink-start-child">False</property>
                                             <property name="shrink-end-child">False</property>
+                                            <property name="wide-handle">True</property>
 
                                             <property name="start-child">
                                               <object class="GtkFrame">
