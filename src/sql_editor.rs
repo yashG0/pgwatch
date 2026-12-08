@@ -39,6 +39,11 @@ list.pg-comp-list > row:selected {
     background-color: color-mix(in srgb, @accent_bg_color 26%, transparent);
     box-shadow: inset 3px 0 0 @accent_color;
 }
+.pg-comp-hint {
+    padding: 6px 8px 2px;
+    border-top: 1px solid alpha(currentColor, 0.1);
+    font-size: 11px;
+}
 .pg-comp-badge {
     min-width: 18px;
     min-height: 18px;
@@ -263,19 +268,42 @@ fn format_matched_markup(label: &str, prefix_len: usize) -> String {
     )
 }
 
-/// Attaches PostgreSQL syntax highlighting and DataGrip-style auto-complete to `text_view`.
-pub fn attach_sql_editor(text_view: &gtk::TextView, catalog: SqlCompletionCatalog) {
+/// Attaches SQL editing helpers and autocomplete to `text_view`.
+pub fn attach_sql_editor(
+    text_view: &gtk::TextView,
+    line_numbers: &gtk::DrawingArea,
+    catalog: SqlCompletionCatalog,
+) {
     install_completion_css();
 
     let buffer = text_view.buffer();
     ensure_tags(&buffer);
     apply_tag_palette(&buffer, adw::StyleManager::default().is_dark());
     highlight_sql_buffer(&buffer);
+    update_cursor_highlights(&buffer);
+
+    let text_view_for_gutter = text_view.clone();
+    line_numbers.set_draw_func(move |_, context, width, height| {
+        draw_line_numbers(context, &text_view_for_gutter, width, height);
+    });
+
+    let line_numbers_for_scroll = line_numbers.clone();
+    if let Some(adjustment) = text_view.vadjustment() {
+        adjustment.connect_value_changed(move |_| line_numbers_for_scroll.queue_draw());
+    }
+
+    let line_numbers_for_buffer = line_numbers.clone();
+    buffer.connect_mark_set(move |buffer, _, _| {
+        update_cursor_highlights(buffer);
+        line_numbers_for_buffer.queue_draw();
+    });
 
     // Update syntax palette automatically when switching between Light and Dark themes.
     let buf_for_theme = buffer.clone();
+    let line_numbers_for_theme = line_numbers.clone();
     adw::StyleManager::default().connect_dark_notify(move |sm| {
         apply_tag_palette(&buf_for_theme, sm.is_dark());
+        line_numbers_for_theme.queue_draw();
     });
 
     // Compact, left-aligned completion popover anchored under the current word.
@@ -288,11 +316,19 @@ pub fn attach_sql_editor(text_view: &gtk::TextView, catalog: SqlCompletionCatalo
     popover.set_offset(0, 4);
     popover.add_css_class("pg-comp-popover");
 
+    let completion_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let list_box = gtk::ListBox::new();
     list_box.set_selection_mode(gtk::SelectionMode::Single);
     list_box.add_css_class("pg-comp-list");
-    list_box.set_size_request(250, -1);
-    popover.set_child(Some(&list_box));
+    list_box.set_size_request(320, -1);
+    completion_box.append(&list_box);
+
+    let completion_hint = gtk::Label::new(Some("↑↓ Navigate   Tab Complete   Esc Dismiss"));
+    completion_hint.set_xalign(0.0);
+    completion_hint.add_css_class("dim-label");
+    completion_hint.add_css_class("pg-comp-hint");
+    completion_box.append(&completion_hint);
+    popover.set_child(Some(&completion_box));
 
     // Cleanly unparent popover before TextView destruction to avoid GTK warnings.
     let pop_destroy = popover.clone();
@@ -395,6 +431,8 @@ pub fn attach_sql_editor(text_view: &gtk::TextView, catalog: SqlCompletionCatalo
                 lbl.set_markup(&format_matched_markup(&item.label, prefix_chars));
                 lbl.set_xalign(0.0);
                 lbl.set_hexpand(true);
+                lbl.set_ellipsize(pango::EllipsizeMode::End);
+                lbl.set_max_width_chars(40);
 
                 let kind_lbl = gtk::Label::new(Some(item.kind.label()));
                 kind_lbl.add_css_class("pg-comp-kind");
@@ -432,8 +470,11 @@ pub fn attach_sql_editor(text_view: &gtk::TextView, catalog: SqlCompletionCatalo
     // Re-highlight and refresh autocomplete on every buffer change.
     {
         let refresh = refresh_autocomplete.clone();
+        let line_numbers = line_numbers.clone();
         buffer.connect_changed(move |buf| {
             highlight_sql_buffer(buf);
+            update_cursor_highlights(buf);
+            line_numbers.queue_draw();
             refresh(false);
         });
     }
@@ -534,6 +575,8 @@ fn ensure_tags(buffer: &gtk::TextBuffer) {
         ("sql-number", false, false),
         ("sql-comment", false, true),
         ("sql-ident", false, false),
+        ("sql-current-line", false, false),
+        ("sql-bracket-match", true, false),
     ];
 
     for &(name, bold, italic) in specs {
@@ -546,6 +589,174 @@ fn ensure_tags(buffer: &gtk::TextBuffer) {
                 builder = builder.style(pango::Style::Italic);
             }
             table.add(&builder.build());
+        }
+    }
+
+    if let Some(tag) = table.lookup("sql-current-line") {
+        tag.set_background_full_height(true);
+    }
+}
+
+fn update_cursor_highlights(buffer: &gtk::TextBuffer) {
+    let (start, end) = buffer.bounds();
+    let table = buffer.tag_table();
+
+    if let Some(tag) = table.lookup("sql-current-line") {
+        buffer.remove_tag(&tag, &start, &end);
+        let mut line_start = buffer.iter_at_mark(&buffer.get_insert());
+        line_start.set_line_offset(0);
+        let mut line_end = line_start;
+        line_end.forward_to_line_end();
+        line_end.forward_char();
+        buffer.apply_tag(&tag, &line_start, &line_end);
+    }
+
+    let Some(bracket_tag) = table.lookup("sql-bracket-match") else {
+        return;
+    };
+    buffer.remove_tag(&bracket_tag, &start, &end);
+
+    let cursor = buffer.iter_at_mark(&buffer.get_insert());
+    let mut bracket_iter = cursor;
+    if !matches!(bracket_iter.char(), '(' | ')' | '[' | ']' | '{' | '}')
+        && !bracket_iter.backward_char()
+    {
+        return;
+    }
+    let offset = bracket_iter.offset() as usize;
+
+    let ignored_tags = ["sql-string", "sql-ident", "sql-comment"]
+        .iter()
+        .filter_map(|name| table.lookup(name))
+        .collect::<Vec<_>>();
+    if ignored_tags.iter().any(|tag| bracket_iter.has_tag(tag)) {
+        return;
+    }
+
+    let mut chars = buffer.text(&start, &end, false).chars().collect::<Vec<_>>();
+    let mut iter = buffer.start_iter();
+    for ch in &mut chars {
+        if ignored_tags.iter().any(|tag| iter.has_tag(tag)) {
+            *ch = ' ';
+        }
+        iter.forward_char();
+    }
+
+    if !matches!(chars.get(offset), Some('(' | ')' | '[' | ']' | '{' | '}')) {
+        return;
+    }
+    let Some(matching_offset) = find_matching_bracket(&chars, offset) else {
+        return;
+    };
+
+    for match_offset in [offset, matching_offset] {
+        let match_start = buffer.iter_at_offset(match_offset as i32);
+        let mut match_end = match_start;
+        match_end.forward_char();
+        buffer.apply_tag(&bracket_tag, &match_start, &match_end);
+    }
+}
+
+fn find_matching_bracket(chars: &[char], offset: usize) -> Option<usize> {
+    let bracket = *chars.get(offset)?;
+    let (opening, closing, forward) = match bracket {
+        '(' => ('(', ')', true),
+        ')' => ('(', ')', false),
+        '[' => ('[', ']', true),
+        ']' => ('[', ']', false),
+        '{' => ('{', '}', true),
+        '}' => ('{', '}', false),
+        _ => return None,
+    };
+
+    let mut depth = 1usize;
+    if forward {
+        for (index, ch) in chars.iter().enumerate().skip(offset + 1) {
+            if *ch == opening {
+                depth += 1;
+            } else if *ch == closing {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+        }
+    } else {
+        for index in (0..offset).rev() {
+            if chars[index] == closing {
+                depth += 1;
+            } else if chars[index] == opening {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn draw_line_numbers(
+    context: &gtk::cairo::Context,
+    text_view: &gtk::TextView,
+    width: i32,
+    height: i32,
+) {
+    let visible = text_view.visible_rect();
+    let mut iter = text_view
+        .iter_at_location(visible.x(), visible.y())
+        .unwrap_or_else(|| text_view.buffer().start_iter());
+    iter.set_line_offset(0);
+
+    let active_line = text_view
+        .buffer()
+        .iter_at_mark(&text_view.buffer().get_insert())
+        .line();
+    let (foreground, accent) = if adw::StyleManager::default().is_dark() {
+        (
+            gdk::RGBA::new(0.60, 0.60, 0.59, 1.0),
+            gdk::RGBA::new(0.47, 0.68, 0.93, 1.0),
+        )
+    } else {
+        (
+            gdk::RGBA::new(0.47, 0.46, 0.48, 1.0),
+            gdk::RGBA::new(0.11, 0.44, 0.85, 1.0),
+        )
+    };
+
+    context.select_font_face(
+        "monospace",
+        gtk::cairo::FontSlant::Normal,
+        gtk::cairo::FontWeight::Normal,
+    );
+    context.set_font_size(12.0);
+
+    loop {
+        let line = iter.line();
+        let rect = text_view.iter_location(&iter);
+        let (_, y) = text_view.buffer_to_window_coords(gtk::TextWindowType::Widget, 0, rect.y());
+        if y + rect.height() >= 0 && y <= height {
+            let (color, alpha) = if line == active_line {
+                (&accent, 0.95)
+            } else {
+                (&foreground, 0.58)
+            };
+            context.set_source_rgba(
+                f64::from(color.red()),
+                f64::from(color.green()),
+                f64::from(color.blue()),
+                alpha,
+            );
+            let label = (line + 1).to_string();
+            let text_width = label.chars().count() as f64 * 7.2;
+            context.move_to(
+                (f64::from(width) - text_width - 8.0).max(4.0),
+                f64::from(y + rect.height() - 4),
+            );
+            let _ = context.show_text(&label);
+        }
+        if y > height || !iter.forward_line() {
+            break;
         }
     }
 }
@@ -576,6 +787,21 @@ fn apply_tag_palette(buffer: &gtk::TextBuffer, is_dark: bool) {
         if let Some(tag) = table.lookup(name) {
             tag.set_foreground(Some(color));
         }
+    }
+
+    if let Some(tag) = table.lookup("sql-current-line") {
+        tag.set_background(Some(if is_dark {
+            "rgba(255, 255, 255, 0.045)"
+        } else {
+            "rgba(0, 0, 0, 0.035)"
+        }));
+    }
+    if let Some(tag) = table.lookup("sql-bracket-match") {
+        tag.set_background(Some(if is_dark {
+            "rgba(120, 174, 237, 0.28)"
+        } else {
+            "rgba(28, 113, 216, 0.18)"
+        }));
     }
 }
 
@@ -689,4 +915,24 @@ fn apply_range(buffer: &gtk::TextBuffer, tag_name: &str, start_off: usize, end_o
     let s = buffer.iter_at_offset(start_off as i32);
     let e = buffer.iter_at_offset(end_off as i32);
     buffer.apply_tag_by_name(tag_name, &s, &e);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_matching_bracket;
+
+    #[test]
+    fn matches_nested_brackets_in_both_directions() {
+        let chars = "(outer(inner))".chars().collect::<Vec<_>>();
+        assert_eq!(find_matching_bracket(&chars, 0), Some(13));
+        assert_eq!(find_matching_bracket(&chars, 6), Some(12));
+        assert_eq!(find_matching_bracket(&chars, 13), Some(0));
+    }
+
+    #[test]
+    fn leaves_unmatched_and_non_bracket_positions_unhighlighted() {
+        let chars = "select (1".chars().collect::<Vec<_>>();
+        assert_eq!(find_matching_bracket(&chars, 7), None);
+        assert_eq!(find_matching_bracket(&chars, 0), None);
+    }
 }

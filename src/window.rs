@@ -96,6 +96,10 @@ textview.pg-editor-view text {
     line-height: 1.5;
     background-color: alpha(currentColor, 0.02);
 }
+drawingarea.pg-editor-gutter {
+    background-color: alpha(currentColor, 0.035);
+    border-right: 1px solid alpha(currentColor, 0.1);
+}
 .pg-result-surface {
     background-color: alpha(currentColor, 0.015);
 }
@@ -606,6 +610,8 @@ mod imp {
         #[template_child]
         pub sql_text_view: TemplateChild<gtk::TextView>,
         #[template_child]
+        pub sql_line_numbers: TemplateChild<gtk::DrawingArea>,
+        #[template_child]
         pub query_result_scroller: TemplateChild<gtk::ScrolledWindow>,
         #[template_child]
         pub inspector_title_label: TemplateChild<gtk::Label>,
@@ -686,6 +692,7 @@ mod imp {
                 query_status_pill: TemplateChild::default(),
                 sql_output_paned: TemplateChild::default(),
                 sql_text_view: TemplateChild::default(),
+                sql_line_numbers: TemplateChild::default(),
                 query_result_scroller: TemplateChild::default(),
                 inspector_title_label: TemplateChild::default(),
                 open_in_sql_button: TemplateChild::default(),
@@ -748,7 +755,11 @@ mod imp {
             let obj = self.obj();
 
             self.sql_text_view.add_css_class("pg-editor-view");
-            attach_sql_editor(&self.sql_text_view, self.sql_catalog.clone());
+            attach_sql_editor(
+                &self.sql_text_view,
+                &self.sql_line_numbers,
+                self.sql_catalog.clone(),
+            );
             obj.show_empty_result_state();
 
             self.query_status_pill.add_css_class("pg-pill");
