@@ -550,7 +550,10 @@ fn is_numeric_column(grid_data: &TextResultSet, column: usize) -> bool {
 }
 
 fn expandable_text_column(numeric_columns: &[bool]) -> Option<usize> {
-    numeric_columns.iter().rposition(|is_numeric| !is_numeric)
+    numeric_columns
+        .last()
+        .filter(|is_numeric| !**is_numeric)
+        .map(|_| numeric_columns.len() - 1)
 }
 
 fn escape_csv_field(val: &str) -> String {
@@ -3520,8 +3523,9 @@ mod tests {
     }
 
     #[test]
-    fn numeric_trailing_columns_do_not_expand() {
-        assert_eq!(expandable_text_column(&[false, false, true]), Some(1));
+    fn only_a_trailing_text_column_expands() {
+        assert_eq!(expandable_text_column(&[false, false, true]), None);
+        assert_eq!(expandable_text_column(&[true, false]), Some(1));
         assert_eq!(expandable_text_column(&[true, true]), None);
     }
 }
