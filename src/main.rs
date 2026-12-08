@@ -20,10 +20,13 @@
 
 mod application;
 mod config;
+mod settings;
+mod sql_editor;
 mod window;
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
 
 use self::application::PgwatchApplication;
 use self::window::PgwatchWindow;
@@ -71,6 +74,18 @@ fn install_bundled_fonts() {
     }
 }
 
+fn resolve_gresource_path() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let local_res = dir.join("pgwatch.gresource");
+            if local_res.exists() {
+                return local_res;
+            }
+        }
+    }
+    PathBuf::from(format!("{PKGDATADIR}/pgwatch.gresource"))
+}
+
 fn main() -> glib::ExitCode {
     // Set up gettext translations
     bindtextdomain(GETTEXT_PACKAGE, LOCALEDIR).expect("Unable to bind the text domain");
@@ -78,9 +93,10 @@ fn main() -> glib::ExitCode {
         .expect("Unable to set the text domain encoding");
     textdomain(GETTEXT_PACKAGE).expect("Unable to switch to the text domain");
 
-    // Load and register compiled GResources
-    let resources = gio::Resource::load(format!("{PKGDATADIR}/pgwatch.gresource"))
-        .expect("Could not load resources");
+    // Load and register compiled GResources (local build dir first, then PKGDATADIR)
+    let resource_path = resolve_gresource_path();
+    let resources = gio::Resource::load(&resource_path)
+        .unwrap_or_else(|e| panic!("Could not load resources from {}: {e}", resource_path.display()));
     gio::resources_register(&resources);
 
     // Register bundled JetBrains Mono font before UI creation

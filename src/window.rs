@@ -31,6 +31,9 @@ use pgwatch_core::{
     StatementRisk, TextResultSet, GRID_MAX_ROWS,
 };
 
+use crate::settings::{load_settings, persist_connection};
+use crate::sql_editor::{attach_sql_editor, SqlCompletionCatalog};
+
 const MAX_SIDEBAR_RENDER_ROWS: usize = 150;
 const MAX_GRID_RENDER_ROWS: usize = 200;
 const MAX_HISTORY_ITEMS: usize = 250;
@@ -611,6 +614,7 @@ mod imp {
         #[template_child]
         pub history_group: TemplateChild<adw::PreferencesGroup>,
 
+        pub sql_catalog: SqlCompletionCatalog,
         pub cancel_sql_button: RefCell<Option<gtk::Button>>,
         pub active_config: RefCell<Option<PgConnectionConfig>>,
         pub active_password: RefCell<Option<String>>,
@@ -670,6 +674,7 @@ mod imp {
                 sessions_group: TemplateChild::default(),
                 clear_history_button: TemplateChild::default(),
                 history_group: TemplateChild::default(),
+                sql_catalog: SqlCompletionCatalog::new(),
                 cancel_sql_button: RefCell::new(None),
                 active_config: RefCell::new(None),
                 active_password: RefCell::new(None),
@@ -717,6 +722,9 @@ mod imp {
             let obj = self.obj();
 
             self.sql_text_view.add_css_class("pg-editor-view");
+            attach_sql_editor(&self.sql_text_view, self.sql_catalog.clone());
+            obj.show_empty_result_state();
+
             self.query_status_pill.add_css_class("pg-pill");
             self.query_status_pill.add_css_class("pg-pill-accent");
             self.run_sql_button
@@ -763,6 +771,12 @@ mod imp {
                 }
             ));
             *self.cancel_sql_button.borrow_mut() = Some(cancel_btn);
+
+            let saved = load_settings().saved_connection;
+            *self.active_config.borrow_mut() = Some(saved.config);
+            if saved.remember_password {
+                *self.active_password.borrow_mut() = saved.password;
+            }
 
             obj.render_connection_status();
             obj.render_history();
@@ -861,9 +875,7 @@ mod imp {
                 move |_| {
                     obj.imp().sql_more_button.popdown();
                     obj.imp().sql_text_view.buffer().set_text("");
-                    obj.imp()
-                        .query_result_scroller
-                        .set_child(gtk::Widget::NONE);
+                    obj.show_empty_result_state();
                     obj.set_status_pill("Cleared", "pg-pill-accent");
                 }
             ));
@@ -966,6 +978,20 @@ impl PgwatchWindow {
             .build()
     }
 
+    fn show_empty_result_state(&self) {
+        let status = adw::StatusPage::builder()
+            .icon_name("me.yashgaurkar.PgWatch")
+            .title("Ready to Run SQL")
+            .description(
+                "Write a query above and press Run Query (Ctrl+Enter), or click ▶ on any table in the sidebar.",
+            )
+            .vexpand(true)
+            .hexpand(true)
+            .build();
+        status.add_css_class("compact");
+        self.imp().query_result_scroller.set_child(Some(&status));
+    }
+
     fn set_query_running(&self, running: bool) {
         let imp = self.imp();
         imp.run_sql_button.set_sensitive(!running);
@@ -1013,7 +1039,9 @@ impl PgwatchWindow {
         if entries.is_empty() {
             let empty_row = adw::ActionRow::builder()
                 .title("No queries run yet")
-                .subtitle("Executed SQL statements and EXPLAIN plans appear here with date & time.")
+                .subtitle(
+                    "Executed SQL statements and EXPLAIN plans appear here with date & time.",
+                )
                 .use_markup(false)
                 .activatable(false)
                 .build();
@@ -1164,6 +1192,8 @@ impl PgwatchWindow {
         *imp.selected_schema.borrow_mut() = None;
         imp.all_relations.borrow_mut().clear();
         *imp.inspected_relation.borrow_mut() = None;
+        imp.sql_catalog.set_schemas(Vec::new());
+        imp.sql_catalog.set_relations(Vec::new());
         imp.open_in_sql_button.set_sensitive(false);
         self.apply_sidebar_filter();
         self.render_connection_status();
@@ -1430,15 +1460,14 @@ impl PgwatchWindow {
     }
 
     fn open_connection_dialog(&self) {
+        let saved_conn = load_settings().saved_connection;
         let existing = self.imp().active_config.borrow().clone();
-        let default_cfg = existing.unwrap_or_else(|| {
-            PgConnectionConfig::new("Local Postgres", "127.0.0.1", 5432, "postgres", "postgres")
-        });
+        let default_cfg = existing.unwrap_or_else(|| saved_conn.config.clone());
 
         let dialog = adw::Dialog::builder()
             .title("Connect to PostgreSQL")
             .content_width(620)
-            .content_height(700)
+            .content_height(740)
             .build();
 
         let toolbar = adw::ToolbarView::new();
@@ -1500,7 +1529,15 @@ impl PgwatchWindow {
             .build();
         if let Some(ref pw) = *self.imp().active_password.borrow() {
             pass_row.set_text(pw);
+        } else if let Some(ref pw) = saved_conn.password {
+            pass_row.set_text(pw);
         }
+
+        let remember_pw_row = adw::SwitchRow::builder()
+            .title("Remember Password")
+            .subtitle("Saves connection details and password locally for next launch")
+            .active(saved_conn.remember_password)
+            .build();
 
         let ssl_model = gtk::StringList::new(&["Prefer TLS", "Require TLS", "Disable TLS"]);
         let ssl_row = adw::ComboRow::builder()
@@ -1521,6 +1558,7 @@ impl PgwatchWindow {
 
         auth_group.add(&user_row);
         auth_group.add(&pass_row);
+        auth_group.add(&remember_pw_row);
         auth_group.add(&ssl_row);
         auth_group.add(&ro_row);
         page.add(&auth_group);
@@ -1681,6 +1719,7 @@ impl PgwatchWindow {
             let status_badge = status_badge.clone();
             let test_btn_w = test_btn.clone();
             let connect_btn_w = connect_btn.clone();
+            let remember_pw_row_w = remember_pw_row.clone();
 
             connect_btn.connect_clicked(move |_| {
                 let (cfg, pw_opt) = match collect_form() {
@@ -1706,6 +1745,7 @@ impl PgwatchWindow {
                 let status_badge_cb = status_badge.clone();
                 let test_btn_cb = test_btn_w.clone();
                 let connect_btn_cb = connect_btn_w.clone();
+                let remember_pw = remember_pw_row_w.is_active();
                 let target = cfg.display_target();
 
                 glib::spawn_future_local(async move {
@@ -1719,6 +1759,7 @@ impl PgwatchWindow {
 
                     match handle.await {
                         Ok(Ok((session, schemas))) => {
+                            persist_connection(&cfg, remember_pw, pw_opt.as_deref());
                             *obj_cb.imp().active_config.borrow_mut() = Some(cfg);
                             *obj_cb.imp().active_password.borrow_mut() = pw_opt;
                             *obj_cb.imp().active_session.borrow_mut() = Some(session);
@@ -1726,6 +1767,7 @@ impl PgwatchWindow {
                             obj_cb.imp().is_connected.set(true);
 
                             *obj_cb.imp().all_schemas.borrow_mut() = schemas.clone();
+                            obj_cb.imp().sql_catalog.set_schemas(schemas.clone());
                             obj_cb.render_connection_status();
                             obj_cb.apply_sidebar_filter();
 
@@ -1744,6 +1786,7 @@ impl PgwatchWindow {
                             )));
                         }
                         Ok(Err(err_msg)) => {
+                            persist_connection(&cfg, remember_pw, pw_opt.as_deref());
                             *obj_cb.imp().active_config.borrow_mut() = Some(cfg);
                             *obj_cb.imp().active_password.borrow_mut() = pw_opt;
                             obj_cb.mark_disconnected_with_error(Some(err_msg.clone()));
@@ -1804,6 +1847,7 @@ impl PgwatchWindow {
                     obj.imp().is_connected.set(true);
                     *obj.imp().last_conn_error.borrow_mut() = None;
                     *obj.imp().all_schemas.borrow_mut() = schemas.clone();
+                    obj.imp().sql_catalog.set_schemas(schemas.clone());
                     obj.render_connection_status();
                     obj.apply_sidebar_filter();
                     if let Some(default_schema) = schemas
@@ -2015,6 +2059,7 @@ impl PgwatchWindow {
             imp.relation_rows.borrow_mut().push(more_row);
         }
     }
+
     fn load_relations_for_schema(&self, schema: &str) {
         let Some(session) = self.imp().active_session.borrow().clone() else {
             return;
@@ -2029,7 +2074,10 @@ impl PgwatchWindow {
 
             match handle.await {
                 Ok(Ok(relations)) => {
+                    let rel_names: Vec<String> =
+                        relations.iter().map(|r| r.name.clone()).collect();
                     *obj.imp().all_relations.borrow_mut() = relations;
+                    obj.imp().sql_catalog.set_relations(rel_names);
                     obj.apply_sidebar_filter();
                 }
                 Ok(Err(err_msg)) => {
@@ -2293,5 +2341,4 @@ impl PgwatchWindow {
             }
         }
     }
-
 }
