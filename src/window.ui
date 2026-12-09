@@ -524,17 +524,73 @@
                                     <property name="title" translatable="yes">Performance</property>
                                     <property name="icon-name">utilities-system-monitor-symbolic</property>
                                     <property name="child">
-                                      <object class="AdwStatusPage" id="performance_status_page">
+                                      <object class="GtkBox">
+                                        <property name="orientation">vertical</property>
+                                        <property name="spacing">12</property>
                                         <property name="vexpand">True</property>
-                                        <property name="icon-name">utilities-system-monitor-symbolic</property>
-                                        <property name="title" translatable="yes">Performance overview</property>
-                                        <property name="description" translatable="yes">Refresh to load lightweight PostgreSQL statistics. Row totals are estimates, not exact counts.</property>
+                                        <property name="margin-top">14</property>
+                                        <property name="margin-bottom">18</property>
+                                        <property name="margin-start">16</property>
+                                        <property name="margin-end">16</property>
                                         <child>
-                                          <object class="GtkButton" id="performance_refresh_button">
-                                            <property name="label" translatable="yes">Refresh</property>
+                                          <object class="GtkBox">
+                                            <property name="orientation">horizontal</property>
+                                            <property name="spacing">12</property>
+                                            <child>
+                                              <object class="GtkLabel">
+                                                <property name="label" translatable="yes">Performance overview</property>
+                                                <property name="xalign">0</property>
+                                                <property name="hexpand">True</property>
+                                                <style>
+                                                  <class name="title-2"/>
+                                                </style>
+                                              </object>
+                                            </child>
+                                            <child>
+                                              <object class="GtkButton" id="performance_refresh_button">
+                                                <property name="label" translatable="yes">Refresh</property>
+                                                <style>
+                                                  <class name="suggested-action"/>
+                                                </style>
+                                              </object>
+                                            </child>
+                                          </object>
+                                        </child>
+                                        <child>
+                                          <object class="GtkLabel" id="performance_status_label">
+                                            <property name="label" translatable="yes">Refresh to load lightweight PostgreSQL statistics. Estimates are labeled and are not exact counts.</property>
+                                            <property name="xalign">0</property>
+                                            <property name="wrap">True</property>
                                             <style>
-                                              <class name="suggested-action"/>
+                                              <class name="dim-label"/>
                                             </style>
+                                          </object>
+                                        </child>
+                                        <child>
+                                          <object class="GtkScrolledWindow">
+                                            <property name="vexpand">True</property>
+                                            <property name="hexpand">True</property>
+                                            <property name="hscrollbar-policy">never</property>
+                                            <property name="vscrollbar-policy">automatic</property>
+                                            <child>
+                                              <object class="AdwPreferencesPage">
+                                                <child>
+                                                  <object class="AdwPreferencesGroup" id="performance_database_group">
+                                                    <property name="title" translatable="yes">Database</property>
+                                                  </object>
+                                                </child>
+                                                <child>
+                                                  <object class="AdwPreferencesGroup" id="performance_activity_group">
+                                                    <property name="title" translatable="yes">Activity</property>
+                                                  </object>
+                                                </child>
+                                                <child>
+                                                  <object class="AdwPreferencesGroup" id="performance_indexes_group">
+                                                    <property name="title" translatable="yes">Indexes</property>
+                                                  </object>
+                                                </child>
+                                              </object>
+                                            </child>
                                           </object>
                                         </child>
                                       </object>

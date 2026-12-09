@@ -302,6 +302,7 @@ fn session_column_factory(column: SessionColumn) -> gtk::SignalListItemFactory {
         let label = gtk::Label::new(None);
         label.set_xalign(if column.is_numeric() { 1.0 } else { 0.0 });
         label.set_halign(gtk::Align::Fill);
+        label.set_valign(gtk::Align::Center);
         label.set_hexpand(true);
         label.set_max_width_chars(80);
         label.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -314,6 +315,7 @@ fn session_column_factory(column: SessionColumn) -> gtk::SignalListItemFactory {
         if matches!(column, SessionColumn::Query) {
             label.add_css_class("monospace");
             label.set_selectable(true);
+            label.set_single_line_mode(true);
         }
         list_item.set_child(Some(&label));
     });
@@ -380,8 +382,9 @@ fn session_column_factory(column: SessionColumn) -> gtk::SignalListItemFactory {
             ),
             SessionColumn::Query => {
                 let query = session.query.as_deref().unwrap_or("—").to_string();
-                let tooltip = (query.len() > 80 || query.contains('\n')).then(|| query.clone());
-                (query, tooltip)
+                let tooltip =
+                    (query.chars().count() > 160 || query.contains('\n')).then(|| query.clone());
+                (sql_preview(&query, 160), tooltip)
             }
         };
 
@@ -1442,9 +1445,15 @@ mod imp {
         #[template_child]
         pub refresh_sessions_button: TemplateChild<gtk::Button>,
         #[template_child]
-        pub performance_status_page: TemplateChild<adw::StatusPage>,
+        pub performance_status_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub performance_refresh_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub performance_database_group: TemplateChild<adw::PreferencesGroup>,
+        #[template_child]
+        pub performance_activity_group: TemplateChild<adw::PreferencesGroup>,
+        #[template_child]
+        pub performance_indexes_group: TemplateChild<adw::PreferencesGroup>,
         #[template_child]
         pub auto_refresh_sessions_toggle: TemplateChild<gtk::ToggleButton>,
         #[template_child]
@@ -1498,6 +1507,7 @@ mod imp {
         pub session_store: RefCell<Option<gio::ListStore>>,
         pub session_last_refreshed: RefCell<Option<String>>,
         pub session_refresh_in_flight: Cell<bool>,
+        pub performance_rows: RefCell<Vec<(adw::PreferencesGroup, adw::ActionRow)>>,
         pub history_rows: RefCell<Vec<adw::PreferencesRow>>,
         pub session_timer: RefCell<Option<glib::SourceId>>,
         pub search_debounce_timer: RefCell<Option<glib::SourceId>>,
@@ -1543,8 +1553,11 @@ mod imp {
                 preview_header_label: TemplateChild::default(),
                 preview_grid_scroller: TemplateChild::default(),
                 refresh_sessions_button: TemplateChild::default(),
-                performance_status_page: TemplateChild::default(),
+                performance_status_label: TemplateChild::default(),
                 performance_refresh_button: TemplateChild::default(),
+                performance_database_group: TemplateChild::default(),
+                performance_activity_group: TemplateChild::default(),
+                performance_indexes_group: TemplateChild::default(),
                 auto_refresh_sessions_toggle: TemplateChild::default(),
                 sessions_status_label: TemplateChild::default(),
                 sessions_table_scroller: TemplateChild::default(),
@@ -1590,6 +1603,7 @@ mod imp {
                 session_store: RefCell::new(None),
                 session_last_refreshed: RefCell::new(None),
                 session_refresh_in_flight: Cell::new(false),
+                performance_rows: RefCell::new(Vec::new()),
                 history_rows: RefCell::new(Vec::new()),
                 session_timer: RefCell::new(None),
                 search_debounce_timer: RefCell::new(None),
@@ -2371,24 +2385,65 @@ impl PgwatchWindow {
         self.start_session_auto_refresh_timer();
     }
 
+    fn set_performance_status(&self, text: &str, class: &str) {
+        let label = &self.imp().performance_status_label;
+        label.set_text(text);
+        for existing in ["dim-label", "success", "warning", "error"] {
+            label.remove_css_class(existing);
+        }
+        label.add_css_class(class);
+    }
+
+    fn clear_performance_rows(&self) {
+        for (group, row) in self.imp().performance_rows.borrow_mut().drain(..) {
+            group.remove(&row);
+        }
+    }
+
+    fn add_performance_row(
+        &self,
+        group: &adw::PreferencesGroup,
+        title: &str,
+        value: Option<String>,
+        subtitle: Option<String>,
+    ) {
+        let row = adw::ActionRow::builder().title(title).build();
+        if let Some(subtitle) = subtitle {
+            row.set_subtitle(&subtitle);
+        }
+        if let Some(value) = value {
+            let value_label = gtk::Label::new(Some(&value));
+            value_label.add_css_class("title-4");
+            value_label.set_valign(gtk::Align::Center);
+            value_label.set_selectable(true);
+            row.add_suffix(&value_label);
+        }
+        group.add(&row);
+        self.imp()
+            .performance_rows
+            .borrow_mut()
+            .push((group.clone(), row));
+    }
+
     fn refresh_performance_async(&self) {
         let imp = self.imp();
         if !imp.is_connected.get() {
-            imp.performance_status_page.set_description(Some(
+            self.clear_performance_rows();
+            self.set_performance_status(
                 "Connect to PostgreSQL to load performance statistics.",
-            ));
+                "dim-label",
+            );
             return;
         }
         let Some(session) = imp.active_session.borrow().clone() else {
-            imp.performance_status_page
-                .set_description(Some("The PostgreSQL session is not available."));
+            self.clear_performance_rows();
+            self.set_performance_status("The PostgreSQL session is not available.", "warning");
             return;
         };
 
         imp.performance_refresh_button.set_label("Refreshing…");
         imp.performance_refresh_button.set_sensitive(false);
-        imp.performance_status_page
-            .set_description(Some("Loading lightweight PostgreSQL statistics…"));
+        self.set_performance_status("Refreshing lightweight PostgreSQL statistics…", "dim-label");
         let obj = self.clone();
         glib::spawn_future_local(async move {
             let handle =
@@ -2398,18 +2453,23 @@ impl PgwatchWindow {
                 Ok(Err(error)) => {
                     let password = obj.imp().active_password.borrow().clone();
                     let error = redact_known_secret(&error, password.as_deref());
-                    let description = format!("Could not load performance statistics.\n\n{error}");
-                    obj.imp()
-                        .performance_status_page
-                        .set_description(Some(&description));
+                    let message = if obj.imp().performance_rows.borrow().is_empty() {
+                        format!("Could not load performance statistics: {error}")
+                    } else {
+                        format!("Refresh failed; showing the previous snapshot. {error}")
+                    };
+                    obj.set_performance_status(&message, "error");
                     obj.imp().toast_overlay.add_toast(adw::Toast::new(
                         "Performance statistics could not be refreshed",
                     ));
                 }
                 Err(error) => {
-                    obj.imp()
-                        .performance_status_page
-                        .set_description(Some(&format!("The statistics worker failed: {error:?}")));
+                    let message = if obj.imp().performance_rows.borrow().is_empty() {
+                        format!("The statistics worker failed: {error:?}")
+                    } else {
+                        format!("Refresh failed; showing the previous snapshot. {error:?}")
+                    };
+                    obj.set_performance_status(&message, "error");
                 }
             }
             obj.imp().performance_refresh_button.set_label("Refresh");
@@ -2418,23 +2478,80 @@ impl PgwatchWindow {
     }
 
     fn render_performance_overview(&self, overview: &DatabasePerformanceOverview) {
+        self.clear_performance_rows();
         let reset_time = overview.stats_reset_at.as_deref().unwrap_or("not reported");
-        let description = format!(
-            "Database size: {}\nVisible connections: {} ({} active queries)\nTransactions older than 5 minutes: {}\nUser tables: {}\nEstimated user-table rows: ~{} (catalog estimates; not exact counts)\nTable scans since statistics reset: {} sequential, {} index\nUser indexes: {} total, {} with zero recorded scans since the last statistics reset ({reset_time}). This is an observation only; zero scans alone does not establish that an index is unused.",
-            format_bytes(overview.database_size_bytes),
-            overview.connections,
-            overview.active_queries,
-            overview.long_running_transactions,
-            overview.user_tables,
-            overview.estimated_table_rows,
-            overview.sequential_table_scans,
-            overview.index_table_scans,
-            overview.user_indexes,
-            overview.zero_scan_indexes
+        let imp = self.imp();
+        let database_group = imp.performance_database_group.get();
+        let activity_group = imp.performance_activity_group.get();
+        let indexes_group = imp.performance_indexes_group.get();
+
+        self.add_performance_row(
+            &database_group,
+            "Database size",
+            Some(format_bytes(overview.database_size_bytes)),
+            None,
         );
-        self.imp()
-            .performance_status_page
-            .set_description(Some(&description));
+        self.add_performance_row(
+            &database_group,
+            "User tables",
+            Some(overview.user_tables.to_string()),
+            None,
+        );
+        self.add_performance_row(
+            &database_group,
+            "Estimated user-table rows",
+            Some(format!("~{}", overview.estimated_table_rows)),
+            Some("Catalog estimate; not an exact count.".into()),
+        );
+        self.add_performance_row(
+            &activity_group,
+            "Visible connections",
+            Some(overview.connections.to_string()),
+            None,
+        );
+        self.add_performance_row(
+            &activity_group,
+            "Active queries",
+            Some(overview.active_queries.to_string()),
+            None,
+        );
+        self.add_performance_row(
+            &activity_group,
+            "Transactions older than 5 minutes",
+            Some(overview.long_running_transactions.to_string()),
+            None,
+        );
+        self.add_performance_row(
+            &activity_group,
+            "Table scans since statistics reset",
+            Some(format!(
+                "{} sequential · {} index",
+                overview.sequential_table_scans, overview.index_table_scans
+            )),
+            None,
+        );
+        self.add_performance_row(
+            &indexes_group,
+            "User indexes",
+            Some(overview.user_indexes.to_string()),
+            None,
+        );
+        self.add_performance_row(
+            &indexes_group,
+            "Indexes with zero recorded scans",
+            Some(overview.zero_scan_indexes.to_string()),
+            Some(format!("Statistics reset: {reset_time}")),
+        );
+        self.add_performance_row(
+            &indexes_group,
+            "How to read this",
+            None,
+            Some("Zero scans alone do not prove that an index is unused.".into()),
+        );
+        self.set_performance_status(
+            "Snapshot refreshed · row totals are estimates, not exact counts.",
+            "dim-label",
+        );
     }
 
     fn schedule_sidebar_filter(&self) {
@@ -4162,7 +4279,8 @@ impl PgwatchWindow {
                     if is_current {
                         *obj.imp().all_relations.borrow_mut() = relations;
                         obj.imp().relation_metadata_loading.set(false);
-                        if let Some(schema) = obj.imp().selected_schema.borrow().clone() {
+                        let selected_schema = obj.imp().selected_schema.borrow().clone();
+                        if let Some(schema) = selected_schema {
                             obj.select_schema(&schema);
                         }
                         obj.apply_sidebar_filter();

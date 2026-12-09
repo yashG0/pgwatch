@@ -39,6 +39,16 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.2.0" date="2026-12-09">
+      <description>
+        <p>
+          Modernizes schema and table inspection, query history, connection
+          management, preferences, and performance insights. Adds searchable
+          navigation, richer PostgreSQL metadata, improved session monitoring,
+          and an updated keyboard shortcuts guide.
+        </p>
+      </description>
+    </release>
     <release version="1.1.0" date="2026-12-08">
       <description>
         <p>
