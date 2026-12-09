@@ -28,10 +28,10 @@ use adw::prelude::*;
 use adw::subclass::prelude::*;
 use gtk::{gdk, gio, glib};
 use pgwatch_core::{
-    classify_statement_risk, redact_sensitive_sql, split_sql_statements, test_connection_blocking,
-    ActiveSessionInfo, ColumnInfo, ConstraintInfo, DatabasePerformanceOverview, ExplainPlan,
-    ExplainPlanNode, IndexInfo, PgConnectionConfig, PgSession, RelationInfo, SslMode,
-    StatementRisk, TextResultSet, INSPECTOR_PREVIEW_LIMIT,
+    classify_statement_risk, redact_sensitive_sql, split_sql_statements, ActiveSessionInfo,
+    ColumnInfo, ConstraintInfo, DatabasePerformanceOverview, ExplainPlan, ExplainPlanNode,
+    IndexInfo, PgConnectionConfig, PgSession, RelationInfo, SslMode, StatementRisk, TextResultSet,
+    INSPECTOR_PREVIEW_LIMIT,
 };
 
 use crate::secrets;
@@ -63,6 +63,25 @@ enum HistoryStatus {
     Success,
     Failed,
     Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnectionUiState {
+    Disconnected,
+    Connecting,
+    Connected,
+    Switching,
+    Failed,
+}
+
+fn connection_ui_state(connected: bool, connecting: bool, has_error: bool) -> ConnectionUiState {
+    match (connected, connecting, has_error) {
+        (true, true, _) => ConnectionUiState::Switching,
+        (true, false, _) => ConnectionUiState::Connected,
+        (false, true, _) => ConnectionUiState::Connecting,
+        (false, false, true) => ConnectionUiState::Failed,
+        (false, false, false) => ConnectionUiState::Disconnected,
+    }
 }
 
 impl HistoryStatus {
@@ -598,11 +617,34 @@ fn set_connection_badge(badge: &gtk::Label, text: &str, status_class: &str) {
         "pg-pill-success",
         "pg-pill-error",
         "pg-pill-warning",
+        "dim-label",
     ] {
         badge.remove_css_class(class);
     }
     badge.set_text(text);
     badge.add_css_class(status_class);
+}
+
+fn set_connection_dialog_busy(
+    dialog: &adw::Dialog,
+    target_group: &adw::PreferencesGroup,
+    auth_group: &adw::PreferencesGroup,
+    test_button: &gtk::Button,
+    connect_button: &gtk::Button,
+    cancel_button: &gtk::Button,
+    busy: bool,
+    cancel_label: &str,
+) {
+    target_group.set_sensitive(!busy);
+    auth_group.set_sensitive(!busy);
+    test_button.set_sensitive(!busy);
+    connect_button.set_sensitive(!busy);
+    cancel_button.set_label(cancel_label);
+    dialog.set_can_close(!busy);
+}
+
+fn connection_dialog_content_height(window_height: i32) -> i32 {
+    window_height.saturating_sub(80).clamp(240, 640)
 }
 
 fn format_bytes(bytes: i64) -> String {
@@ -1426,6 +1468,8 @@ mod imp {
         pub is_connected: Cell<bool>,
         pub is_connecting: Cell<bool>,
         pub is_reconnecting: Cell<bool>,
+        pub connection_attempt_id: Cell<u64>,
+        pub pending_connection_target: RefCell<Option<String>>,
         pub last_conn_error: RefCell<Option<String>>,
         pub all_schemas: RefCell<Vec<String>>,
         pub selected_schema: RefCell<Option<String>>,
@@ -1516,6 +1560,8 @@ mod imp {
                 is_connected: Cell::new(false),
                 is_connecting: Cell::new(false),
                 is_reconnecting: Cell::new(false),
+                connection_attempt_id: Cell::new(0),
+                pending_connection_target: RefCell::new(None),
                 last_conn_error: RefCell::new(None),
                 all_schemas: RefCell::new(Vec::new()),
                 selected_schema: RefCell::new(None),
@@ -2429,9 +2475,14 @@ impl PgwatchWindow {
         if imp.exact_count_in_flight.get() {
             self.cancel_exact_count_async();
         }
+        let candidate_connection_in_flight =
+            imp.is_connecting.get() && imp.pending_connection_target.borrow().is_some();
         imp.is_connected.set(false);
-        imp.is_connecting.set(false);
-        imp.is_reconnecting.set(false);
+        if !candidate_connection_in_flight {
+            imp.is_connecting.set(false);
+            imp.is_reconnecting.set(false);
+            imp.pending_connection_target.borrow_mut().take();
+        }
         self.stop_session_auto_refresh_timer();
         self.set_query_running(false);
         *imp.active_session.borrow_mut() = None;
@@ -2916,9 +2967,13 @@ impl PgwatchWindow {
     }
 
     fn open_connection_dialog(&self) {
+        if self.imp().is_connecting.get() {
+            return;
+        }
         let saved_conn = load_settings().saved_connection;
         let existing = self.imp().active_config.borrow().clone();
         let default_cfg = existing.unwrap_or_else(|| saved_conn.config.clone());
+        let dialog_height = connection_dialog_content_height(self.height());
 
         let dialog = adw::Dialog::builder()
             .title(if self.imp().is_connected.get() {
@@ -2927,22 +2982,28 @@ impl PgwatchWindow {
                 "Connect to PostgreSQL"
             })
             .content_width(620)
-            .content_height(740)
+            .content_height(dialog_height)
             .build();
 
         let toolbar = adw::ToolbarView::new();
         let header = adw::HeaderBar::builder()
             .show_end_title_buttons(false)
             .build();
+        let header_title = adw::WindowTitle::new(
+            if self.imp().is_connected.get() {
+                "Edit Connection"
+            } else {
+                "Connect to PostgreSQL"
+            },
+            "",
+        );
+        header.set_title_widget(Some(&header_title));
 
         let cancel_btn = gtk::Button::with_label("Cancel");
         let test_btn = gtk::Button::with_label("Test Connection");
         let connect_btn = gtk::Button::builder().label("Connect").build();
         connect_btn.add_css_class("suggested-action");
 
-        header.pack_start(&cancel_btn);
-        header.pack_end(&connect_btn);
-        header.pack_end(&test_btn);
         toolbar.add_top_bar(&header);
 
         let page = adw::PreferencesPage::new();
@@ -3030,31 +3091,117 @@ impl PgwatchWindow {
         page.add(&auth_group);
 
         let status_group = adw::PreferencesGroup::builder()
-            .title("Connection Diagnostics")
+            .title("Connection Test")
             .build();
         let status_row = adw::ActionRow::builder()
-            .title("Ready to test")
-            .subtitle("Verify reachability and credentials before connecting")
+            .title("Not tested")
+            .subtitle("Run Test Connection to verify this profile.")
+            .subtitle_lines(3)
             .use_markup(false)
             .build();
         let status_spinner = gtk::Spinner::new();
         status_spinner.set_visible(false);
         status_spinner.set_tooltip_text(Some("Connection test in progress"));
         status_row.add_prefix(&status_spinner);
-        let status_badge = gtk::Label::new(Some("IDLE"));
+        let status_badge = gtk::Label::new(Some("NOT TESTED"));
         status_badge.add_css_class("pg-pill");
         status_badge.add_css_class("pg-pill-accent");
         status_badge.set_valign(gtk::Align::Center);
         status_row.add_suffix(&status_badge);
         status_group.add(&status_row);
-        page.add(&status_group);
+        status_badge.remove_css_class("pg-pill-accent");
+        status_badge.add_css_class("dim-label");
+        let status_page = adw::PreferencesPage::new();
+        status_page.set_vexpand(false);
+        status_page.add(&status_group);
 
-        toolbar.set_content(Some(&page));
+        let scroller = gtk::ScrolledWindow::builder()
+            .vexpand(true)
+            .hexpand(true)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vscrollbar_policy(gtk::PolicyType::Automatic)
+            .build();
+        scroller.set_child(Some(&page));
+
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content.set_vexpand(true);
+        content.append(&status_page);
+        content.append(&scroller);
+        toolbar.set_content(Some(&content));
+
+        let footer = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        footer.set_margin_top(12);
+        footer.set_margin_bottom(12);
+        footer.set_margin_start(12);
+        footer.set_margin_end(12);
+        footer.append(&cancel_btn);
+        let footer_spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        footer_spacer.set_hexpand(true);
+        footer.append(&footer_spacer);
+        footer.append(&test_btn);
+        footer.append(&connect_btn);
+        toolbar.add_bottom_bar(&footer);
         dialog.set_child(Some(&toolbar));
 
+        let dialog_operation_generation = Rc::new(Cell::new(0_u64));
+        let dialog_operation_busy = Rc::new(Cell::new(false));
+        let dialog_operation_is_connection = Rc::new(Cell::new(false));
+        let network_cancellation_sender =
+            Rc::new(RefCell::new(None::<tokio::sync::watch::Sender<bool>>));
+
         let dlg_cancel = dialog.clone();
+        let obj_cancel = self.clone();
+        let target_group_cancel = target_group.clone();
+        let auth_group_cancel = auth_group.clone();
+        let test_button_cancel = test_btn.clone();
+        let connect_button_cancel = connect_btn.clone();
+        let cancel_button_cancel = cancel_btn.clone();
+        let status_row_cancel = status_row.clone();
+        let status_badge_cancel = status_badge.clone();
+        let status_spinner_cancel = status_spinner.clone();
+        let operation_generation_cancel = dialog_operation_generation.clone();
+        let operation_busy_cancel = dialog_operation_busy.clone();
+        let operation_is_connection_cancel = dialog_operation_is_connection.clone();
+        let network_cancellation_cancel = network_cancellation_sender.clone();
         cancel_btn.connect_clicked(move |_| {
-            dlg_cancel.close();
+            if operation_busy_cancel.get() {
+                operation_generation_cancel.set(operation_generation_cancel.get().wrapping_add(1));
+                operation_busy_cancel.set(false);
+                if let Some(sender) = network_cancellation_cancel.borrow_mut().take() {
+                    let _ = sender.send(true);
+                }
+                status_spinner_cancel.stop();
+                status_spinner_cancel.set_visible(false);
+                if operation_is_connection_cancel.replace(false) {
+                    let imp = obj_cancel.imp();
+                    imp.connection_attempt_id
+                        .set(imp.connection_attempt_id.get().wrapping_add(1));
+                    imp.is_connecting.set(false);
+                    imp.is_reconnecting.set(false);
+                    imp.pending_connection_target.borrow_mut().take();
+                    obj_cancel.render_connection_status();
+                    status_row_cancel.set_title("Connection attempt cancelled");
+                    status_row_cancel
+                        .set_subtitle("Edit the connection profile or retry when ready.");
+                } else {
+                    status_row_cancel.set_title("Connection test cancelled");
+                    status_row_cancel
+                        .set_subtitle("Update the profile or test the connection again.");
+                }
+                set_connection_badge(&status_badge_cancel, "CANCELLED", "pg-pill-warning");
+                set_connection_dialog_busy(
+                    &dlg_cancel,
+                    &target_group_cancel,
+                    &auth_group_cancel,
+                    &test_button_cancel,
+                    &connect_button_cancel,
+                    &cancel_button_cancel,
+                    false,
+                    "Cancel",
+                );
+            } else {
+                dlg_cancel.close();
+            }
         });
 
         let collect_form = {
@@ -3128,8 +3275,19 @@ impl PgwatchWindow {
             let test_btn_w = test_btn.clone();
             let connect_btn_w = connect_btn.clone();
             let remember_pw_row_w = remember_pw_row.clone();
+            let dialog = dialog.clone();
+            let target_group = target_group.clone();
+            let auth_group = auth_group.clone();
+            let cancel_btn = cancel_btn.clone();
+            let operation_generation = dialog_operation_generation.clone();
+            let operation_busy = dialog_operation_busy.clone();
+            let operation_is_connection = dialog_operation_is_connection.clone();
+            let network_cancellation = network_cancellation_sender.clone();
 
             test_btn.connect_clicked(move |_| {
+                if operation_busy.get() {
+                    return;
+                }
                 let (cfg, pw_opt) = match collect_form() {
                     Ok(v) => v,
                     Err(msg) => {
@@ -3141,9 +3299,23 @@ impl PgwatchWindow {
                     }
                 };
 
-                test_btn_w.set_sensitive(false);
-                connect_btn_w.set_sensitive(false);
-                status_row.set_title("Testing connection...");
+                let operation_id = operation_generation.get().wrapping_add(1);
+                operation_generation.set(operation_id);
+                operation_busy.set(true);
+                operation_is_connection.set(false);
+                let (cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
+                *network_cancellation.borrow_mut() = Some(cancel_sender);
+                set_connection_dialog_busy(
+                    &dialog,
+                    &target_group,
+                    &auth_group,
+                    &test_btn_w,
+                    &connect_btn_w,
+                    &cancel_btn,
+                    true,
+                    "Cancel test",
+                );
+                status_row.set_title("Testing");
                 status_row.set_subtitle(&cfg.display_target());
                 set_connection_badge(&status_badge, "TESTING", "pg-pill-accent");
                 status_spinner.set_visible(true);
@@ -3154,6 +3326,13 @@ impl PgwatchWindow {
                 let status_spinner_cb = status_spinner.clone();
                 let test_btn_cb = test_btn_w.clone();
                 let connect_btn_cb = connect_btn_w.clone();
+                let dialog_cb = dialog.clone();
+                let target_group_cb = target_group.clone();
+                let auth_group_cb = auth_group.clone();
+                let cancel_btn_cb = cancel_btn.clone();
+                let operation_generation_cb = operation_generation.clone();
+                let operation_busy_cb = operation_busy.clone();
+                let network_cancellation_cb = network_cancellation.clone();
                 let remember_pw = remember_pw_row_w.is_active();
 
                 glib::spawn_future_local(async move {
@@ -3164,35 +3343,54 @@ impl PgwatchWindow {
                                 .map_err(|err| format!("Secure password storage failed: {err}"))?,
                             None => None,
                         };
-                        test_connection_blocking(&cfg, password.as_deref())
-                            .map_err(|err| format_connection_error(&err, password.as_deref()))
+                        PgSession::connect_and_fetch_schemas_blocking_cancellable(
+                            &cfg,
+                            password.as_deref(),
+                            cancel_receiver,
+                        )
+                        .map(|(_, schemas)| schemas)
+                        .map_err(|err| format_connection_error(&err, password.as_deref()))
                     });
 
-                    match handle.await {
+                    let result = handle.await;
+                    if operation_generation_cb.get() != operation_id {
+                        return;
+                    }
+                    network_cancellation_cb.borrow_mut().take();
+                    match result {
                         Ok(Ok(schemas)) => {
-                            status_row_cb.set_title("Connection reachable");
+                            status_row_cb.set_title("Success");
                             status_row_cb.set_subtitle(&format!(
                                 "Authenticated successfully • {} visible schemas",
                                 schemas.len()
                             ));
-                            set_connection_badge(&status_badge_cb, "OK", "pg-pill-success");
+                            set_connection_badge(&status_badge_cb, "SUCCESS", "pg-pill-success");
                         }
                         Ok(Err(err_msg)) => {
-                            status_row_cb.set_title("Connection failed");
+                            status_row_cb.set_title("Failure");
                             status_row_cb.set_subtitle(&err_msg);
-                            set_connection_badge(&status_badge_cb, "FAILED", "pg-pill-error");
+                            set_connection_badge(&status_badge_cb, "FAILURE", "pg-pill-error");
                         }
                         Err(join_err) => {
-                            status_row_cb.set_title("Connection test error");
+                            status_row_cb.set_title("Failure");
                             status_row_cb.set_subtitle(&format!("{join_err:?}"));
-                            set_connection_badge(&status_badge_cb, "ERROR", "pg-pill-error");
+                            set_connection_badge(&status_badge_cb, "FAILURE", "pg-pill-error");
                         }
                     }
 
+                    operation_busy_cb.set(false);
                     status_spinner_cb.stop();
                     status_spinner_cb.set_visible(false);
-                    test_btn_cb.set_sensitive(true);
-                    connect_btn_cb.set_sensitive(true);
+                    set_connection_dialog_busy(
+                        &dialog_cb,
+                        &target_group_cb,
+                        &auth_group_cb,
+                        &test_btn_cb,
+                        &connect_btn_cb,
+                        &cancel_btn_cb,
+                        false,
+                        "Cancel",
+                    );
                 });
             });
         }
@@ -3207,8 +3405,19 @@ impl PgwatchWindow {
             let connect_btn_w = connect_btn.clone();
             let remember_pw_row_w = remember_pw_row.clone();
             let saved_conn_for_connect = saved_conn.clone();
+            let dialog = dialog.clone();
+            let target_group = target_group.clone();
+            let auth_group = auth_group.clone();
+            let cancel_btn = cancel_btn.clone();
+            let operation_generation = dialog_operation_generation.clone();
+            let operation_busy = dialog_operation_busy.clone();
+            let operation_is_connection = dialog_operation_is_connection.clone();
+            let network_cancellation = network_cancellation_sender.clone();
 
             connect_btn.connect_clicked(move |_| {
+                if operation_busy.get() || obj.imp().is_connecting.get() {
+                    return;
+                }
                 let (cfg, pw_opt) = match collect_form() {
                     Ok(v) => v,
                     Err(msg) => {
@@ -3220,15 +3429,34 @@ impl PgwatchWindow {
                     }
                 };
 
-                test_btn_w.set_sensitive(false);
-                connect_btn_w.set_sensitive(false);
-                let reconnecting = obj.imp().last_conn_error.borrow().is_some()
+                let operation_id = operation_generation.get().wrapping_add(1);
+                operation_generation.set(operation_id);
+                operation_busy.set(true);
+                operation_is_connection.set(true);
+                let imp = obj.imp();
+                let attempt_id = imp.connection_attempt_id.get().wrapping_add(1);
+                imp.connection_attempt_id.set(attempt_id);
+                *imp.pending_connection_target.borrow_mut() = Some(cfg.display_target());
+                let (cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
+                *network_cancellation.borrow_mut() = Some(cancel_sender);
+                let reconnecting = !imp.is_connected.get()
+                    && imp.last_conn_error.borrow().is_some()
                     && obj
                         .imp()
                         .active_config
                         .borrow()
                         .as_ref()
                         .is_some_and(|active| active == &cfg);
+                set_connection_dialog_busy(
+                    &dialog,
+                    &target_group,
+                    &auth_group,
+                    &test_btn_w,
+                    &connect_btn_w,
+                    &cancel_btn,
+                    true,
+                    "Cancel attempt",
+                );
                 status_row.set_title(if reconnecting {
                     "Reconnecting..."
                 } else {
@@ -3257,6 +3485,14 @@ impl PgwatchWindow {
                 let status_spinner_cb = status_spinner.clone();
                 let test_btn_cb = test_btn_w.clone();
                 let connect_btn_cb = connect_btn_w.clone();
+                let dialog_cb = dialog.clone();
+                let target_group_cb = target_group.clone();
+                let auth_group_cb = auth_group.clone();
+                let cancel_btn_cb = cancel_btn.clone();
+                let operation_generation_cb = operation_generation.clone();
+                let operation_busy_cb = operation_busy.clone();
+                let operation_is_connection_cb = operation_is_connection.clone();
+                let network_cancellation_cb = network_cancellation.clone();
                 let remember_pw = remember_pw_row_w.is_active();
                 let previous_saved = saved_conn_for_connect.clone();
                 let target = cfg.display_target();
@@ -3286,14 +3522,15 @@ impl PgwatchWindow {
                             }
                         }
 
-                        let session =
-                            PgSession::connect_blocking(&cfg_bg, resolved_password.as_deref())
-                                .map_err(|err| {
-                                    ConnectError::Database(err, resolved_password.clone())
-                                })?;
-                        let schemas = session.fetch_schemas_blocking().map_err(|err| {
-                            ConnectError::Database(err, resolved_password.clone())
-                        })?;
+                        let (session, schemas) =
+                            PgSession::connect_and_fetch_schemas_blocking_cancellable(
+                                &cfg_bg,
+                                resolved_password.as_deref(),
+                                cancel_receiver,
+                            )
+                            .map_err(|err| {
+                                ConnectError::Database(err, resolved_password.clone())
+                            })?;
                         Ok::<(PgSession, Vec<String>, Option<String>), ConnectError>((
                             session,
                             schemas,
@@ -3301,13 +3538,34 @@ impl PgwatchWindow {
                         ))
                     });
 
-                    match handle.await {
+                    let result = handle.await;
+                    if operation_generation_cb.get() != operation_id
+                        || obj_cb.imp().connection_attempt_id.get() != attempt_id
+                    {
+                        return;
+                    }
+                    operation_busy_cb.set(false);
+                    operation_is_connection_cb.set(false);
+                    network_cancellation_cb.borrow_mut().take();
+                    set_connection_dialog_busy(
+                        &dialog_cb,
+                        &target_group_cb,
+                        &auth_group_cb,
+                        &test_btn_cb,
+                        &connect_btn_cb,
+                        &cancel_btn_cb,
+                        false,
+                        "Cancel",
+                    );
+
+                    match result {
                         Ok(Ok((session, schemas, resolved_password))) => {
                             if let Err(err) = persist_connection(&cfg, remember_pw) {
                                 obj_cb.imp().toast_overlay.add_toast(adw::Toast::new(&err));
                             }
                             *obj_cb.imp().active_config.borrow_mut() = Some(cfg);
                             *obj_cb.imp().active_password.borrow_mut() = resolved_password;
+                            obj_cb.imp().pending_connection_target.borrow_mut().take();
                             obj_cb.reset_sessions_monitoring_status();
                             obj_cb.observe_connection(&session);
                             *obj_cb.imp().active_session.borrow_mut() = Some(session);
@@ -3336,17 +3594,24 @@ impl PgwatchWindow {
                         Ok(Err(ConnectError::Database(err_msg, resolved_password))) => {
                             let message =
                                 format_connection_error(&err_msg, resolved_password.as_deref());
-                            if let Err(settings_err) = persist_connection(&cfg, remember_pw) {
-                                obj_cb
-                                    .imp()
-                                    .toast_overlay
-                                    .add_toast(adw::Toast::new(&format!(
-                                        "Connection settings could not be saved: {settings_err}"
-                                    )));
+                            obj_cb.imp().pending_connection_target.borrow_mut().take();
+                            if obj_cb.imp().is_connected.get() {
+                                obj_cb.imp().is_connecting.set(false);
+                                obj_cb.imp().is_reconnecting.set(false);
+                                obj_cb.render_connection_status();
+                            } else {
+                                if let Err(settings_err) = persist_connection(&cfg, remember_pw) {
+                                    obj_cb.imp().toast_overlay.add_toast(adw::Toast::new(
+                                        &format!(
+                                            "Connection settings could not be saved: {settings_err}"
+                                        ),
+                                    ));
+                                }
+                                *obj_cb.imp().active_config.borrow_mut() = Some(cfg);
+                                *obj_cb.imp().active_password.borrow_mut() =
+                                    resolved_password.clone();
+                                obj_cb.mark_disconnected_with_error(Some(message.clone()));
                             }
-                            *obj_cb.imp().active_config.borrow_mut() = Some(cfg);
-                            *obj_cb.imp().active_password.borrow_mut() = resolved_password;
-                            obj_cb.mark_disconnected_with_error(Some(message.clone()));
 
                             status_row_cb.set_title("Connection failed");
                             status_row_cb.set_subtitle(&message);
@@ -3362,6 +3627,7 @@ impl PgwatchWindow {
                                 .add_toast(adw::Toast::new(&message));
                         }
                         Ok(Err(ConnectError::SecureStorage(err_msg))) => {
+                            obj_cb.imp().pending_connection_target.borrow_mut().take();
                             obj_cb.imp().is_connecting.set(false);
                             obj_cb.imp().is_reconnecting.set(false);
                             obj_cb.render_connection_status();
@@ -3381,7 +3647,14 @@ impl PgwatchWindow {
                             let msg = format!(
                                 "worker/runtime: background connection task failed: {join_err:?}"
                             );
-                            obj_cb.mark_disconnected_with_error(Some(msg.clone()));
+                            obj_cb.imp().pending_connection_target.borrow_mut().take();
+                            if obj_cb.imp().is_connected.get() {
+                                obj_cb.imp().is_connecting.set(false);
+                                obj_cb.imp().is_reconnecting.set(false);
+                                obj_cb.render_connection_status();
+                            } else {
+                                obj_cb.mark_disconnected_with_error(Some(msg.clone()));
+                            }
                             status_row_cb.set_title("Worker error");
                             status_row_cb.set_subtitle(&msg);
                             set_connection_badge(&status_badge_cb, "ERROR", "pg-pill-error");
@@ -3632,7 +3905,6 @@ impl PgwatchWindow {
                 .title(schema)
                 .title_lines(1)
                 .use_markup(false)
-                .expanded(is_expanded)
                 .build();
 
             let icon = gtk::Image::from_icon_name(if is_selected {
@@ -3768,6 +4040,9 @@ impl PgwatchWindow {
                 }
             }
 
+            imp.schema_group.add(&row);
+            row.set_expanded(is_expanded);
+
             let schema_name = schema.clone();
             let obj = self.clone();
             row.connect_expanded_notify(move |row| {
@@ -3783,7 +4058,6 @@ impl PgwatchWindow {
                 obj.apply_sidebar_filter();
             });
 
-            imp.schema_group.add(&row);
             imp.schema_expander_rows.borrow_mut().push(row);
         }
 
@@ -4481,6 +4755,7 @@ impl PgwatchWindow {
         let reconnecting = imp.is_reconnecting.get();
         let active_cfg = imp.active_config.borrow().clone();
         let last_err = imp.last_conn_error.borrow().clone();
+        let connection_state = connection_ui_state(connected, connecting, last_err.is_some());
 
         imp.refresh_schema_button.set_sensitive(connected);
         imp.refresh_sessions_button
@@ -4491,14 +4766,17 @@ impl PgwatchWindow {
         imp.connection_status_button.set_sensitive(!connecting);
 
         if connecting {
-            imp.connection_status_label.set_text(if reconnecting {
-                "Reconnecting…"
-            } else {
-                "Connecting…"
-            });
+            imp.connection_status_label
+                .set_text(match connection_state {
+                    ConnectionUiState::Switching => "Switching…",
+                    ConnectionUiState::Connecting if reconnecting => "Reconnecting…",
+                    _ => "Connecting…",
+                });
             imp.connection_status_button
                 .set_tooltip_text(Some(if reconnecting {
                     "Reconnecting to PostgreSQL"
+                } else if connection_state == ConnectionUiState::Switching {
+                    "Connecting to the selected profile; the current session remains available"
                 } else {
                     "Connecting to PostgreSQL"
                 }));
@@ -4525,9 +4803,9 @@ impl PgwatchWindow {
         for class in ["success", "error"] {
             imp.connection_status_icon.remove_css_class(class);
         }
-        if connected && !connecting {
+        if connection_state == ConnectionUiState::Connected {
             imp.connection_status_icon.add_css_class("success");
-        } else if !connected && last_err.is_some() && !connecting {
+        } else if connection_state == ConnectionUiState::Failed {
             imp.connection_status_icon.add_css_class("error");
             imp.connection_status_icon
                 .set_icon_name(Some("dialog-warning-symbolic"));
@@ -4538,23 +4816,45 @@ impl PgwatchWindow {
 
         match (connected, active_cfg) {
             (true, Some(cfg)) => {
+                if let Some(sidebar) = imp.split_view.sidebar() {
+                    sidebar.set_visible(true);
+                }
+                imp.split_view.set_min_sidebar_width(250.0);
+                imp.split_view.set_max_sidebar_width(360.0);
+                imp.split_view.set_sidebar_width_fraction(0.26);
+                if imp.split_view.is_collapsed() {
+                    imp.split_view.set_show_content(true);
+                }
                 imp.root_stack.set_visible_child_name("connected");
                 imp.workspace_title_stack.set_visible(true);
 
                 let paned = imp.sql_output_paned.get();
                 self.schedule_initial_split(&paned);
 
-                let row = adw::ActionRow::builder()
-                    .title(&cfg.name)
-                    .title_lines(1)
-                    .subtitle(format!(
+                let connection_subtitle = if connecting {
+                    format!(
+                        "Connected · {}{}\nConnecting to {}",
+                        cfg.display_target(),
+                        if cfg.read_only { " · Read-only" } else { "" },
+                        imp.pending_connection_target
+                            .borrow()
+                            .as_deref()
+                            .unwrap_or("selected profile")
+                    )
+                } else {
+                    format!(
                         "Connected · {}{}",
                         cfg.display_target(),
                         if cfg.read_only { " · Read-only" } else { "" }
-                    ))
-                    .subtitle_lines(2)
+                    )
+                };
+                let row = adw::ActionRow::builder()
+                    .title(&cfg.name)
+                    .title_lines(1)
+                    .subtitle(connection_subtitle)
+                    .subtitle_lines(3)
                     .use_markup(false)
-                    .activatable(true)
+                    .activatable(!connecting)
                     .build();
 
                 let server_icon = gtk::Image::from_icon_name("network-server-symbolic");
@@ -4576,10 +4876,19 @@ impl PgwatchWindow {
                 }
             }
             (_, cfg_opt) => {
+                if let Some(sidebar) = imp.split_view.sidebar() {
+                    sidebar.set_visible(false);
+                }
+                imp.split_view.set_min_sidebar_width(0.0);
+                imp.split_view.set_max_sidebar_width(0.0);
+                imp.split_view.set_sidebar_width_fraction(0.0);
                 imp.root_stack.set_visible_child_name("disconnected");
                 imp.workspace_title_stack.set_visible(false);
 
-                if connecting {
+                if matches!(
+                    connection_state,
+                    ConnectionUiState::Connecting | ConnectionUiState::Switching
+                ) {
                     imp.status_page.set_title(if reconnecting {
                         "Reconnecting to PostgreSQL"
                     } else {
@@ -4588,16 +4897,30 @@ impl PgwatchWindow {
                     imp.status_page.set_description(Some(if reconnecting {
                         "Restoring the saved PostgreSQL connection."
                     } else {
-                        "The connection attempt is in progress."
+                        "The connection attempt is in progress. Cancel it or wait for the result."
                     }));
-                } else if let Some(err) = last_err.as_ref() {
+                } else if connection_state == ConnectionUiState::Failed {
+                    let err = last_err.as_deref().unwrap_or("The connection failed.");
                     imp.status_page.set_title("Connection Failed");
-                    imp.status_page.set_description(Some(err));
+                    let profile = cfg_opt
+                        .as_ref()
+                        .map(|cfg| {
+                            format!("\n\nSaved profile: {} · {}", cfg.name, cfg.display_target())
+                        })
+                        .unwrap_or_default();
+                    imp.status_page
+                        .set_description(Some(&format!("{err}{profile}")));
                 } else {
                     imp.status_page.set_title("Connect to PostgreSQL");
-                    imp.status_page.set_description(Some(
-                        "Browse catalogs, inspect indexes, run guarded SQL, analyze EXPLAIN plans, and monitor locks.",
-                    ));
+                    let profile = cfg_opt
+                        .as_ref()
+                        .map(|cfg| {
+                            format!("Saved profile: {} · {}.", cfg.name, cfg.display_target())
+                        })
+                        .unwrap_or_else(|| "Choose a PostgreSQL connection profile.".to_string());
+                    imp.status_page.set_description(Some(&format!(
+                        "{profile} Select Connect to review or edit the profile. Preferences are available here or from the app menu."
+                    )));
                 }
 
                 let (title, subtitle, icon_cls) = match cfg_opt {
@@ -4658,6 +4981,37 @@ impl PgwatchWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_ui_state_distinguishes_idle_attempt_success_and_switching() {
+        assert_eq!(
+            connection_ui_state(false, false, false),
+            ConnectionUiState::Disconnected
+        );
+        assert_eq!(
+            connection_ui_state(false, true, false),
+            ConnectionUiState::Connecting
+        );
+        assert_eq!(
+            connection_ui_state(false, false, true),
+            ConnectionUiState::Failed
+        );
+        assert_eq!(
+            connection_ui_state(true, false, false),
+            ConnectionUiState::Connected
+        );
+        assert_eq!(
+            connection_ui_state(true, true, false),
+            ConnectionUiState::Switching
+        );
+    }
+
+    #[test]
+    fn connection_dialog_height_adapts_to_short_and_tall_windows() {
+        assert_eq!(connection_dialog_content_height(520), 440);
+        assert_eq!(connection_dialog_content_height(900), 640);
+        assert_eq!(connection_dialog_content_height(320), 240);
+    }
 
     #[test]
     fn sql_history_preview_compacts_and_truncates_by_characters() {

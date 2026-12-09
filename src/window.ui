@@ -163,13 +163,28 @@
                                 <property name="title" translatable="yes">Connect to PostgreSQL</property>
                                 <property name="description" translatable="yes">Browse catalogs, inspect indexes, run guarded SQL, analyze EXPLAIN plans, and monitor locks.</property>
                                 <child>
-                                  <object class="GtkButton" id="empty_connect_button">
-                                    <property name="label" translatable="yes">Connect</property>
+                                  <object class="GtkBox">
+                                    <property name="orientation">horizontal</property>
+                                    <property name="spacing">8</property>
                                     <property name="halign">center</property>
-                                    <style>
-                                      <class name="suggested-action"/>
-                                      <class name="pill"/>
-                                    </style>
+                                    <child>
+                                      <object class="GtkButton" id="empty_connect_button">
+                                        <property name="label" translatable="yes">Connect</property>
+                                        <style>
+                                          <class name="suggested-action"/>
+                                          <class name="pill"/>
+                                        </style>
+                                      </object>
+                                    </child>
+                                    <child>
+                                      <object class="GtkButton">
+                                        <property name="label" translatable="yes">Preferences</property>
+                                        <property name="action-name">app.preferences</property>
+                                        <style>
+                                          <class name="flat"/>
+                                        </style>
+                                      </object>
+                                    </child>
                                   </object>
                                 </child>
                               </object>

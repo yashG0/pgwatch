@@ -348,38 +348,70 @@ impl PgSession {
     ) -> Result<Self, String> {
         let cfg = cfg.clone();
         let pw = password.map(str::to_string);
+        runtime()?.block_on(Self::connect_async(cfg, pw))
+    }
+
+    pub fn connect_and_fetch_schemas_blocking_cancellable(
+        cfg: &PgConnectionConfig,
+        password: Option<&str>,
+        mut cancellation: watch::Receiver<bool>,
+    ) -> Result<(Self, Vec<String>), String> {
+        let cfg = cfg.clone();
+        let password = password.map(str::to_string);
         runtime()?.block_on(async move {
-            let (client, connection_events) =
-                connect_postgres_with_events(&cfg, pw.as_deref(), "primary")
-                    .await
-                    .map_err(|e| e.classified_message())?;
-            let mut monitor_cfg = cfg.clone();
-            monitor_cfg.read_only = true;
-            let monitor_connection =
-                match connect_postgres_with_events(&monitor_cfg, pw.as_deref(), "monitoring").await
-                {
-                    Ok((client, events)) => MonitorConnection {
-                        client: Some(client),
-                        events: Some(events),
-                    },
-                    Err(_) => MonitorConnection {
-                        client: None,
-                        events: None,
-                    },
-                };
-            let cancel_token = client.cancel_token();
-            Ok(Self {
-                client: Arc::new(Mutex::new(client)),
-                monitor_connection: Arc::new(Mutex::new(monitor_connection)),
-                monitor_refresh_gate: Arc::new(MonitorRefreshGate::default()),
-                cancel_token,
-                explain_lock: Arc::new(Mutex::new(())),
-                explain_cancel_token: Arc::new(Mutex::new(None)),
-                connection_events,
-                ssl_mode: cfg.ssl_mode,
-                connection_config: cfg,
-                password: pw,
-            })
+            tokio::select! {
+                biased;
+                _ = wait_for_cancellation(&mut cancellation) => {
+                    Err("cancellation: Connection attempt cancelled".to_string())
+                }
+                result = async {
+                    let session = Self::connect_async(cfg, password).await?;
+                    let client = Arc::clone(&session.client);
+                    let guard = client.lock().await;
+                    let schemas = list_schemas(&guard)
+                        .await
+                        .map_err(|error| error.classified_message())?;
+                    Ok((session, schemas))
+                } => result,
+            }
+        })
+    }
+
+    async fn connect_async(
+        cfg: PgConnectionConfig,
+        password: Option<String>,
+    ) -> Result<Self, String> {
+        let (client, connection_events) =
+            connect_postgres_with_events(&cfg, password.as_deref(), "primary")
+                .await
+                .map_err(|error| error.classified_message())?;
+        let mut monitor_cfg = cfg.clone();
+        monitor_cfg.read_only = true;
+        let monitor_connection =
+            match connect_postgres_with_events(&monitor_cfg, password.as_deref(), "monitoring")
+                .await
+            {
+                Ok((client, events)) => MonitorConnection {
+                    client: Some(client),
+                    events: Some(events),
+                },
+                Err(_) => MonitorConnection {
+                    client: None,
+                    events: None,
+                },
+            };
+        let cancel_token = client.cancel_token();
+        Ok(Self {
+            client: Arc::new(Mutex::new(client)),
+            monitor_connection: Arc::new(Mutex::new(monitor_connection)),
+            monitor_refresh_gate: Arc::new(MonitorRefreshGate::default()),
+            cancel_token,
+            explain_lock: Arc::new(Mutex::new(())),
+            explain_cancel_token: Arc::new(Mutex::new(None)),
+            connection_events,
+            ssl_mode: cfg.ssl_mode,
+            connection_config: cfg,
+            password,
         })
     }
 
@@ -765,6 +797,17 @@ impl PgSession {
 
 /// Tests connectivity on a short-lived connection using the shared Tokio runtime
 /// and returns visible schema names on success.
+async fn wait_for_cancellation(cancellation: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancellation.borrow() {
+            return;
+        }
+        if cancellation.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 pub fn test_connection_blocking(
     cfg: &PgConnectionConfig,
     password: Option<&str>,
@@ -1386,6 +1429,8 @@ pub fn redact_sensitive_sql(sql: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
+    use std::net::TcpListener;
     use std::sync::Barrier;
     use std::thread;
 
@@ -1461,6 +1506,65 @@ mod tests {
         assert!(parse_explain_plan("not json").is_err());
         assert!(parse_explain_plan("[]").is_err());
         assert!(parse_explain_plan(r#"[{"Plan":{"Plan Rows":1}}]"#).is_err());
+    }
+
+    #[test]
+    fn cancelled_connection_attempt_does_not_start_a_connection() {
+        let config = PgConnectionConfig::new("test", "127.0.0.1", 1, "postgres", "postgres");
+        let (sender, receiver) = watch::channel(true);
+
+        let result =
+            PgSession::connect_and_fetch_schemas_blocking_cancellable(&config, None, receiver);
+
+        assert!(matches!(
+            result,
+            Err(error) if error == "cancellation: Connection attempt cancelled"
+        ));
+        drop(sender);
+    }
+
+    #[test]
+    fn cancellation_interrupts_a_connection_waiting_for_server_handshake() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (accepted_sender, accepted_receiver) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            accepted_sender.send(()).unwrap();
+            let mut buffer = [0; 512];
+            while stream.read(&mut buffer).unwrap_or(0) > 0 {}
+        });
+
+        let mut config = PgConnectionConfig::new("test", "127.0.0.1", port, "postgres", "postgres");
+        config.ssl_mode = SslMode::Disable;
+        config.connect_timeout_secs = 30;
+        let (cancel_sender, cancel_receiver) = watch::channel(false);
+        let (result_sender, result_receiver) = std::sync::mpsc::channel();
+        let attempt = thread::spawn(move || {
+            let result = PgSession::connect_and_fetch_schemas_blocking_cancellable(
+                &config,
+                None,
+                cancel_receiver,
+            );
+            result_sender
+                .send(result.map(|(_, schemas)| schemas))
+                .unwrap();
+        });
+
+        accepted_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        cancel_sender.send(true).unwrap();
+        let result = result_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cancelled connection should not wait for the connection timeout");
+
+        assert!(matches!(
+            result,
+            Err(error) if error == "cancellation: Connection attempt cancelled"
+        ));
+        attempt.join().unwrap();
+        server.join().unwrap();
     }
 
     #[test]
