@@ -1,106 +1,224 @@
-<div align="center">
+ <div align="center">
   <p align="center">
     <img src="data/icons/hicolor/scalable/apps/me.yashgaurkar.PgWatch.svg" width="84" height="84" alt="PgWatch Logo" />
   </p>
 
   <h1>PgWatch</h1>
-  <p><strong>Inspect PostgreSQL catalogs, analyze query plans, monitor sessions and locks, and run guarded SQL natively on GNOME.</strong></p>
+  <p><strong>A native PostgreSQL workspace for GNOME.</strong></p>
+  <p>Explore databases, write SQL, inspect query plans, monitor sessions and locks, and understand PostgreSQL performance.</p>
 
   <p>
-    <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-Edition%202021-orange?logo=rust" alt="Rust Edition 2021" /></a>
-    <a href="https://www.postgresql.org/"><img src="https://img.shields.io/badge/PostgreSQL-tokio--postgres-336791?logo=postgresql&logoColor=white" alt="PostgreSQL" /></a>
-    <a href="https://gtk.org/"><img src="https://img.shields.io/badge/GTK-4-4A86CF?logo=gtk" alt="GTK 4" /></a>
-    <a href="https://gnome.pages.gitlab.gnome.org/libadwaita/"><img src="https://img.shields.io/badge/Libadwaita-1.6-1C71D8?logo=gnome" alt="Libadwaita 1.6" /></a>
-    <a href="https://mesonbuild.com/"><img src="https://img.shields.io/badge/Build-Meson%20%2B%20Cargo-2EC27E" alt="Meson + Cargo" /></a>
+    <img src="https://img.shields.io/badge/Version-1.2.0-blue" alt="Version 1.2.0" />
+    <img src="https://img.shields.io/badge/Rust-Edition%202024-orange?logo=rust" alt="Rust" />
+    <img src="https://img.shields.io/badge/PostgreSQL-tokio--postgres-336791?logo=postgresql&logoColor=white" alt="PostgreSQL" />
+    <img src="https://img.shields.io/badge/GTK-4-4A86CF?logo=gtk" alt="GTK 4" />
+    <img src="https://img.shields.io/badge/Libadwaita-GNOME-1C71D8?logo=gnome" alt="Libadwaita" />
+    <img src="https://img.shields.io/badge/Build-Meson%20%2B%20Cargo-2EC27E" alt="Meson and Cargo" />
     <a href="COPYING"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg" alt="GPL-3.0-or-later" /></a>
   </p>
 </div>
 
-**PgWatch** (`me.yashgaurkar.PgWatch`) is a native Linux PostgreSQL client built with **Rust**, **GTK4**, **Libadwaita**, and **Meson**, backed by a headless `tokio-postgres`, `postgres-native-tls`, and `sqlparser` core.
+**PgWatch** (`me.yashgaurkar.PgWatch`) is a native Linux PostgreSQL client built with Rust, GTK4, Libadwaita, and Meson.
+
+It provides an integrated workspace for SQL development, database exploration, query analysis, session monitoring, and PostgreSQL performance insights.
+
+PgWatch is designed around GNOME conventions: a focused interface, native desktop integration, lightweight architecture, and clear presentation of database information.
 
 ---
 
 ## Features
 
-- **Persistent Sessions, TLS & Connection Diagnostics**
-  - Maintains a long-lived PostgreSQL session (`PgSession`) per window on a shared Tokio runtime—supporting multi-statement transactions (`BEGIN`/`COMMIT`), `SET` parameters, temp tables, and live query cancellation.
-  - Configurable **SSL / TLS Mode** (`Prefer`, `Require`, `Disable`) via `postgres-native-tls`, **Test Connection** diagnostics, optional **Session Read-Only Mode** (`SET default_transaction_read_only = on`), and remembered passwords stored through the system keyring/secret portal.
-  - Connection errors are classified by category and SQLSTATE where available; structured connection logs omit error details and secret values.
-  - Lifecycle guard (`is_connected`) with clean fallback to the disconnected view and error details when connecting fails.
-- **Schema & Catalog Browsing**
-  - Discovers schemas (`pg_namespace`) and relations (`pg_class`)—including tables, partitioned tables, views, and materialized views—alongside relation sizes (`pg_total_relation_size`).
-  - Prioritizes `public` and user schemas above `pg_catalog` (`SYSTEM` badge), highlights active items with accent indicators, includes debounced search, and provides one-click **Quick Query** buttons on every table and view.
-- **Relation Inspector**
-  - Displays column types, nullability, defaults, primary keys (`pg_attribute` / `pg_index`), and index definitions (`pg_get_indexdef`).
-  - Renders a bounded `LIMIT 100` row preview sized dynamically to the current window dimensions.
-- **SQL Editor, 50/50 Split & Bundled JetBrains Mono**
-  - Resizable initial 50/50 vertical split between the SQL editor and output grid while keeping manual divider resizing unrestricted.
-  - Bundles `JetBrainsMono-Regular.ttf` via GResources and registers it with Fontconfig (`FcConfigAppFontAddFile`) at startup.
-  - Selection-aware **Run Query** (`Ctrl+Enter` executes highlighted SQL or the full buffer), a live **Cancel** button during execution, elapsed query duration in the status pill, and an overflow menu for **EXPLAIN (ANALYZE, BUFFERS)**, **Sample SQL**, and **Clear**.
-- **Text-Mode Result Grid, Safety Guards & Export**
-  - Executes queries in PostgreSQL simple-query text mode so all PostgreSQL types (`uuid`, `numeric`, `timestamptz`, `date`, `jsonb`, arrays) render accurately while keeping `NULL` distinct from `""`, up to a `10,000`-row UI cap (`truncated` flag).
-  - Fail-closed SQL risk guard via `sqlparser` (`PostgreSqlDialect`, preserving `$$...$$` dollar-quoted blocks) that prompts with `AdwAlertDialog` before `DROP`, `TRUNCATE`, unfiltered `DELETE`/`UPDATE`, or unparseable statements.
-  - Runs `EXPLAIN (ANALYZE, BUFFERS)` on a separate read-only connection so it cannot roll back the user's transaction. The isolated connection does not share temporary tables or session-local `SET` values.
-  - Supports one-click **Copy TSV** and a consolidated **Export** menu for **CSV** and **TSV** via `gtk::FileDialog::save`.
-- **Query History & Live Session Monitoring**
-  - Records executed queries and `EXPLAIN` plans with local timestamps, elapsed duration, status badges, click-to-reload into the SQL editor, and automatic `PASSWORD '...'` redaction.
-  - Monitors `pg_stat_activity` and `pg_blocking_pids(pid)` over a dedicated read-only connection, independently of SQL execution and user transactions. Lost monitor connections are reconnected by the next refresh without marking the query connection disconnected.
-  - Supports manual refresh or a 3-second auto-refresh that runs only while Sessions & Locks is open; refresh ticks are skipped while a prior request is still in flight.
+### 1. SQL Editor & Query Execution
+
+- Persistent PostgreSQL query sessions.
+- Multi-statement transactions, temporary tables, and session-level `SET` parameters.
+- Selection-aware query execution with `Ctrl+Enter`.
+- Query cancellation while execution is in progress.
+- Execution duration and query status feedback.
+- Resizable editor and results split.
+- Bundled JetBrains Mono font.
+- EXPLAIN tools, sample SQL, and editor utilities.
+
+### 2. Database Explorer & Table Inspector
+
+- Browse PostgreSQL schemas and relations.
+- Discover tables, partitioned tables, views, and materialized views.
+- Search and navigate database objects.
+- Inspect column names, data types, nullability, and defaults.
+- Explore primary keys, constraints, and indexes.
+- View relation sizes and estimated row counts.
+- Preview table data with a bounded 100-row limit.
+- Distinguish estimated statistics from exact query results.
+
+### 3. Query Results Grid
+
+- Virtualized GTK column-based results view.
+- Resizable columns with compact numeric presentation.
+- Distinguishes SQL `NULL` from empty values.
+- Supports PostgreSQL types including UUID, numeric, timestamps, dates, JSONB, and arrays through text-mode results.
+- Row selection and result copying.
+- Export query results to CSV and JSON where supported by the current build.
+- Bounded result fetching with truncation feedback.
+- Loading, empty, and error states.
+
+### 4. Sessions & Locks Monitoring
+
+- Dedicated read-only monitoring connection.
+- Inspect active PostgreSQL sessions through `pg_stat_activity`.
+- View application names, database names, query duration, and wait events.
+- Identify blocking and blocked sessions using `pg_blocking_pids()`.
+- Manual refresh and configurable automatic refresh.
+- Refresh only while the monitoring page is visible.
+- Prevent overlapping monitoring requests.
+- Keep monitoring independent of the main SQL execution session.
+
+### 5. Query History
+
+- Automatically record executed queries and EXPLAIN operations.
+- Search and filter historical queries.
+- Inspect SQL text, execution status, timestamps, and duration.
+- Reload previous queries into the editor.
+- Copy historical SQL.
+- Clear history with confirmation.
+- Redact recognized password literals before storing query history.
+
+### 6. Query Plan Analysis
+
+- Execute PostgreSQL `EXPLAIN` operations.
+- Parse JSON execution plans into an expandable plan tree.
+- Inspect plan nodes, scan and join strategies, and execution statistics where available.
+- Compare estimated and actual row counts when using `EXPLAIN ANALYZE`.
+- Highlight potentially expensive plan operations.
+- Run EXPLAIN ANALYZE through an isolated connection to avoid interfering with the user's active transaction.
+
+### 7. PostgreSQL Performance Insights
+
+- Overview of PostgreSQL database statistics.
+- Transaction and activity statistics.
+- Cache hit information.
+- Index usage observations.
+- Index scan counts and related statistics where available.
+- Identify potentially interesting performance patterns.
+- Present estimated and cumulative statistics with appropriate context.
+
+Performance observations are diagnostic information, not guaranteed optimization recommendations. PostgreSQL statistics depend on workload, permissions, and the statistics collection period.
+
+### 8. Connection Management & Security
+
+- PostgreSQL connection configuration.
+- Connection testing and diagnostics.
+- TLS modes: `Prefer`, `Require`, and `Disable`.
+- Optional session read-only mode.
+- Password storage through the system Secret Service/keyring integration.
+- Categorized connection errors and SQLSTATE information where available.
+- Separate query and monitoring connection lifecycles.
+- Sensitive values excluded from structured connection logs.
+
+### 9. Preferences & GNOME Integration
+
+- Native GTK4 and Libadwaita interface.
+- Appearance preferences.
+- SQL editor preferences.
+- Query result preferences.
+- Monitoring refresh configuration.
+- Persisted application settings.
+- Keyboard shortcuts and shortcut reference.
+- Responsive navigation and workspace layout.
+- GNOME application launcher and desktop integration.
 
 ---
 
 ## Architecture
 
-PgWatch keeps database sessions, TLS, catalog introspection, and SQL parsing in `pgwatch-core`, isolated from the GTK4 / Libadwaita UI thread:
+PgWatch separates database operations from the graphical interface through a dedicated core library.
 
 ```mermaid
 flowchart TB
-    subgraph UI["GTK4 + Libadwaita Frontend (src/)"]
-        Main["main.rs\n(GResources + Fontconfig JetBrains Mono)"]
-        App["PgwatchApplication\n(me.yashgaurkar.PgWatch)"]
-        Win["PgwatchWindow\n(Sidebar Hierarchy, 50/50 SQL & Grid,\nCancel & Timing, Inspector, Sessions & History)"]
+    subgraph UI["GTK4 + Libadwaita Frontend"]
+        App["Application"]
+        Window["Main Workspace"]
+        Editor["SQL Editor & Results"]
+        Explorer["Database Explorer"]
+        Monitor["Sessions & Performance"]
+        History["Query History"]
+        Preferences["Preferences"]
     end
 
-    subgraph Core["pgwatch-core (crates/pg-core)"]
-        Parser["SQL Splitter, Fail-Closed Risk Guard\n& Password Redactor (PostgreSqlDialect)"]
-        Session["Persistent PgSession + Shared Tokio Runtime\n(TLS Prefer/Require/Disable, CancelToken)"]
-        Query["Simple-Query Text Mode, Read-Only EXPLAIN\n& Catalog/Session Introspection"]
+    subgraph Core["pgwatch-core"]
+        Parser["SQL Parser & Risk Guard"]
+        Session["Persistent Query Session"]
+        MonitorConn["Read-only Monitor Connection"]
+        Catalog["Catalog Introspection"]
+        Explain["EXPLAIN Plan Processing"]
+        Storage["Settings & History"]
     end
 
-    subgraph DB["PostgreSQL Server"]
-        Pg["PostgreSQL Backend\n(pg_catalog, EXPLAIN ANALYZE, pg_stat_activity)"]
+    subgraph DB["PostgreSQL"]
+        Server["PostgreSQL Server"]
+        Catalogs["System Catalogs"]
+        Stats["Statistics & Activity Views"]
     end
 
-    Main --> App --> Win
-    Win <--> Parser
-    Win <--> Session
-    Session <--> Query
-    Query <--> Pg
+    App --> Window
+    Window --> Editor
+    Window --> Explorer
+    Window --> Monitor
+    Window --> History
+    Window --> Preferences
+
+    Editor --> Parser
+    Editor --> Session
+    Explorer --> Catalog
+    Monitor --> MonitorConn
+    Monitor --> Stats
+    History --> Storage
+    Preferences --> Storage
+
+    Session --> Server
+    MonitorConn --> Server
+    Catalog --> Catalogs
+    Explain --> Server
 ```
 
----
+### Technology Stack
 
-## Repository Layout
+| Component | Technology |
+|---|---|
+| Language | Rust |
+| GUI | GTK4 |
+| Desktop UI | Libadwaita |
+| Database driver | tokio-postgres |
+| TLS | postgres-native-tls |
+| SQL parsing | sqlparser |
+| Async runtime | Tokio |
+| Build system | Meson + Cargo |
+| Resources | GResources |
+| Password storage | System Secret Service |
+
+### Project Structure
 
 ```text
 PgWatch/
-├── Cargo.toml                  # Workspace manifest (. + crates/pg-core)
-├── meson.build                 # Top-level Meson build configuration
+├── Cargo.toml
+├── Cargo.lock
+├── meson.build
 ├── data/
-│   └── icons/hicolor/scalable/apps/
-│       └── me.yashgaurkar.PgWatch.svg
+│   ├── icons/
+│   ├── me.yashgaurkar.PgWatch.metainfo.xml.in
+│   └── me.yashgaurkar.PgWatch.gschema.xml
 ├── crates/
-│   └── pg-core/                # Headless Rust library (tokio-postgres, postgres-native-tls, sqlparser)
+│   └── pg-core/
 │       ├── Cargo.toml
 │       └── src/
 │           └── lib.rs
-└── src/                        # GTK4 + Libadwaita application
+└── src/
     ├── main.rs
     ├── application.rs
     ├── window.rs
     ├── window.ui
+    ├── settings.rs
+    ├── config.rs
     ├── fonts/
-    │   └── JetBrainsMono-Regular.ttf
     └── pgwatch.gresource.xml
 ```
 
@@ -108,24 +226,79 @@ PgWatch/
 
 ## Building & Running
 
-### Run Core Unit Tests
+### Requirements
 
-```fish
-cargo test -p pgwatch-core
-```
+- Linux
+- Rust toolchain
+- Cargo
+- Meson
+- Ninja
+- GTK4 development libraries
+- Libadwaita development libraries
+- PostgreSQL development/runtime dependencies required by the project
 
-### Build & Run with Meson
+### Build
 
-```fish
+```bash
 meson setup _build
 meson compile -C _build
+```
+
+### Run
+
+```bash
 _build/src/pgwatch
 ```
 
-*(In **GNOME Builder**, select the **Host** build configuration and press **Ctrl+F5** to build and run.)*
+### Run Core Tests
+
+```bash
+cargo test -p pgwatch-core
+```
+
+### Install System-Wide
+
+```bash
+sudo meson install -C _build
+```
+
+After installation, launch PgWatch using:
+
+```bash
+pgwatch
+```
+
+Or search for **PgWatch** in GNOME Activities.
+
+### Development Workflow
+
+After changing the source code:
+
+```bash
+meson compile -C _build
+sudo meson install -C _build
+```
+
+---
+
+## Design Philosophy
+
+PgWatch is not intended to replicate the complexity of large database administration suites.
+
+Its goals are:
+
+- Keep the interface native to GNOME.
+- Make PostgreSQL information easy to inspect.
+- Keep query execution and monitoring independent.
+- Avoid unnecessary background database activity.
+- Distinguish estimated statistics from exact results.
+- Make potentially destructive SQL operations harder to execute accidentally.
+- Keep the architecture modular and maintainable.
 
 ---
 
 ## License
 
-Licensed under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`). See `COPYING` for details.
+PgWatch is licensed under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`).
+
+See [COPYING](COPYING) for details.
