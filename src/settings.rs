@@ -15,6 +15,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gtk::{gdk, glib};
 use pgwatch_core::{PgConnectionConfig, SslMode};
 
+pub const DEFAULT_RESULT_ROW_LIMIT: u32 = 10_000;
+pub const MIN_RESULT_ROW_LIMIT: u32 = 100;
+pub const MAX_RESULT_ROW_LIMIT: u32 = 10_000;
+pub const DEFAULT_EDITOR_FONT_SIZE: u32 = 14;
+pub const DEFAULT_MONITOR_REFRESH_SECONDS: u32 = 3;
+pub const MIN_MONITOR_REFRESH_SECONDS: u32 = 3;
+pub const MAX_MONITOR_REFRESH_SECONDS: u32 = 60;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppTheme {
     System,
@@ -83,6 +91,8 @@ impl Default for SavedConnection {
 pub struct AppSettings {
     pub theme: AppTheme,
     pub editor_font_size: u32,
+    pub result_row_limit: u32,
+    pub monitor_refresh_seconds: u32,
     pub saved_connection: SavedConnection,
 }
 
@@ -90,7 +100,9 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: AppTheme::System,
-            editor_font_size: 14,
+            editor_font_size: DEFAULT_EDITOR_FONT_SIZE,
+            result_row_limit: DEFAULT_RESULT_ROW_LIMIT,
+            monitor_refresh_seconds: DEFAULT_MONITOR_REFRESH_SECONDS,
             saved_connection: SavedConnection::default(),
         }
     }
@@ -133,11 +145,14 @@ fn unescape_val(s: &str) -> String {
 }
 
 pub fn load_settings() -> AppSettings {
-    let mut settings = AppSettings::default();
     let Ok(content) = std::fs::read_to_string(config_path()) else {
-        return settings;
+        return AppSettings::default();
     };
+    parse_settings(&content)
+}
 
+fn parse_settings(content: &str) -> AppSettings {
+    let mut settings = AppSettings::default();
     let mut conn_name = settings.saved_connection.config.name.clone();
     let mut conn_host = settings.saved_connection.config.host.clone();
     let mut conn_port = settings.saved_connection.config.port;
@@ -158,6 +173,18 @@ pub fn load_settings() -> AppSettings {
             "editor_font_size" => {
                 if let Ok(sz) = val.trim().parse::<u32>() {
                     settings.editor_font_size = sz.clamp(10, 26);
+                }
+            }
+            "result_row_limit" => {
+                if let Ok(limit) = val.trim().parse::<u32>() {
+                    settings.result_row_limit =
+                        limit.clamp(MIN_RESULT_ROW_LIMIT, MAX_RESULT_ROW_LIMIT);
+                }
+            }
+            "monitor_refresh_seconds" => {
+                if let Ok(seconds) = val.trim().parse::<u32>() {
+                    settings.monitor_refresh_seconds =
+                        seconds.clamp(MIN_MONITOR_REFRESH_SECONDS, MAX_MONITOR_REFRESH_SECONDS);
                 }
             }
             "conn_name" if !val.trim().is_empty() => conn_name = val,
@@ -207,9 +234,16 @@ fn settings_body(settings: &AppSettings, legacy_password: Option<&str>) -> Strin
     let pw_str = legacy_password.unwrap_or("");
 
     format!(
-        "theme={}\neditor_font_size={}\nconn_name={}\nconn_host={}\nconn_port={}\nconn_db={}\nconn_user={}\nconn_ssl={}\nconn_read_only={}\nremember_password={}\nconn_password={}\n",
+        "theme={}\neditor_font_size={}\nresult_row_limit={}\nmonitor_refresh_seconds={}\nconn_name={}\nconn_host={}\nconn_port={}\nconn_db={}\nconn_user={}\nconn_ssl={}\nconn_read_only={}\nremember_password={}\nconn_password={}\n",
         settings.theme.as_str(),
         settings.editor_font_size.clamp(10, 26),
+        settings
+            .result_row_limit
+            .clamp(MIN_RESULT_ROW_LIMIT, MAX_RESULT_ROW_LIMIT),
+        settings.monitor_refresh_seconds.clamp(
+            MIN_MONITOR_REFRESH_SECONDS,
+            MAX_MONITOR_REFRESH_SECONDS
+        ),
         escape_val(&settings.saved_connection.config.name),
         escape_val(&settings.saved_connection.config.host),
         settings.saved_connection.config.port,
@@ -375,5 +409,27 @@ mod tests {
         let body = settings_body(&settings, Some("legacy-secret"));
 
         assert!(body.contains("conn_password=legacy-secret\n"));
+    }
+
+    #[test]
+    fn preference_values_are_bounded_when_loading() {
+        let settings = parse_settings("result_row_limit=1\nmonitor_refresh_seconds=500\n");
+
+        assert_eq!(settings.result_row_limit, MIN_RESULT_ROW_LIMIT);
+        assert_eq!(
+            settings.monitor_refresh_seconds,
+            MAX_MONITOR_REFRESH_SECONDS
+        );
+    }
+
+    #[test]
+    fn bounded_preferences_are_saved() {
+        let mut settings = AppSettings::default();
+        settings.result_row_limit = 5_000;
+        settings.monitor_refresh_seconds = 15;
+        let body = settings_body(&settings, None);
+
+        assert!(body.contains("result_row_limit=5000\n"));
+        assert!(body.contains("monitor_refresh_seconds=15\n"));
     }
 }

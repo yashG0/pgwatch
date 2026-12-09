@@ -502,7 +502,32 @@
                                   </object>
                                 </child>
 
-                                <!-- TAB 4: QUERY HISTORY -->
+                                <!-- TAB 4: PERFORMANCE OVERVIEW -->
+                                <child>
+                                  <object class="AdwViewStackPage">
+                                    <property name="name">performance</property>
+                                    <property name="title" translatable="yes">Performance</property>
+                                    <property name="icon-name">utilities-system-monitor-symbolic</property>
+                                    <property name="child">
+                                      <object class="AdwStatusPage" id="performance_status_page">
+                                        <property name="vexpand">True</property>
+                                        <property name="icon-name">utilities-system-monitor-symbolic</property>
+                                        <property name="title" translatable="yes">Performance overview</property>
+                                        <property name="description" translatable="yes">Refresh to load lightweight PostgreSQL statistics. Row totals are estimates, not exact counts.</property>
+                                        <child>
+                                          <object class="GtkButton" id="performance_refresh_button">
+                                            <property name="label" translatable="yes">Refresh</property>
+                                            <style>
+                                              <class name="suggested-action"/>
+                                            </style>
+                                          </object>
+                                        </child>
+                                      </object>
+                                    </property>
+                                  </object>
+                                </child>
+
+                                <!-- TAB 5: QUERY HISTORY -->
                                 <child>
                                   <object class="AdwViewStackPage">
                                     <property name="name">history</property>
@@ -524,8 +549,22 @@
                                                 <property name="orientation">horizontal</property>
                                                 <property name="spacing">8</property>
                                                 <child>
+                                                  <object class="GtkSearchEntry" id="history_search_entry">
+                                                    <property name="hexpand">True</property>
+                                                    <property name="placeholder-text" translatable="yes">Search SQL history</property>
+                                                    <property name="tooltip-text" translatable="yes">Search saved SQL statements and result summaries</property>
+                                                  </object>
+                                                </child>
+                                                <child>
+                                                  <object class="GtkDropDown" id="history_status_filter">
+                                                    <property name="width-request">140</property>
+                                                    <property name="tooltip-text" translatable="yes">Filter query history by execution status</property>
+                                                  </object>
+                                                </child>
+                                                <child>
                                                   <object class="GtkButton" id="clear_history_button">
                                                     <property name="label" translatable="yes">Clear History</property>
+                                                    <property name="tooltip-text" translatable="yes">Clear all query history</property>
                                                     <style>
                                                       <class name="destructive-action"/>
                                                     </style>

@@ -29,8 +29,9 @@ use adw::subclass::prelude::*;
 use gtk::{gdk, gio, glib};
 use pgwatch_core::{
     classify_statement_risk, redact_sensitive_sql, split_sql_statements, test_connection_blocking,
-    ActiveSessionInfo, ColumnInfo, ConstraintInfo, IndexInfo, PgConnectionConfig, PgSession,
-    RelationInfo, SslMode, StatementRisk, TextResultSet, GRID_MAX_ROWS, INSPECTOR_PREVIEW_LIMIT,
+    ActiveSessionInfo, ColumnInfo, ConstraintInfo, DatabasePerformanceOverview, ExplainPlan,
+    ExplainPlanNode, IndexInfo, PgConnectionConfig, PgSession, RelationInfo, SslMode,
+    StatementRisk, TextResultSet, INSPECTOR_PREVIEW_LIMIT,
 };
 
 use crate::secrets;
@@ -53,7 +54,33 @@ struct QueryHistoryEntry {
     sql: String,
     timestamp: String,
     summary: String,
-    is_error: bool,
+    duration: Option<String>,
+    status: HistoryStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistoryStatus {
+    Success,
+    Failed,
+    Cancelled,
+}
+
+impl HistoryStatus {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Success => "SUCCESS",
+            Self::Failed => "FAILED",
+            Self::Cancelled => "CANCELLED",
+        }
+    }
+
+    fn css_class(self) -> &'static str {
+        match self {
+            Self::Success => "pg-pill-success",
+            Self::Failed => "pg-pill-error",
+            Self::Cancelled => "pg-pill-warning",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +106,7 @@ enum SessionColumn {
     User,
     Database,
     Duration,
+    TransactionDuration,
     WaitEvent,
     BlockedBy,
     Blocking,
@@ -92,7 +120,8 @@ impl SessionColumn {
             Self::State => "State",
             Self::User => "User",
             Self::Database => "Database",
-            Self::Duration => "Duration",
+            Self::Duration => "Query duration",
+            Self::TransactionDuration => "Transaction duration",
             Self::WaitEvent => "Wait event",
             Self::BlockedBy => "Blocked by",
             Self::Blocking => "Blocking",
@@ -106,6 +135,7 @@ impl SessionColumn {
             Self::State => 112,
             Self::User | Self::Database => 132,
             Self::Duration => 100,
+            Self::TransactionDuration => 130,
             Self::WaitEvent => 180,
             Self::BlockedBy | Self::Blocking => 112,
             Self::Query => 360,
@@ -113,7 +143,7 @@ impl SessionColumn {
     }
 
     fn is_numeric(self) -> bool {
-        matches!(self, Self::Pid | Self::Duration)
+        matches!(self, Self::Pid | Self::Duration | Self::TransactionDuration)
     }
 }
 
@@ -291,6 +321,10 @@ fn session_column_factory(column: SessionColumn) -> gtk::SignalListItemFactory {
             SessionColumn::User => (session.user.clone(), None),
             SessionColumn::Database => (session.database.clone(), None),
             SessionColumn::Duration => (format_session_duration(session.duration_ms), None),
+            SessionColumn::TransactionDuration => (
+                format_session_duration(session.transaction_duration_ms),
+                None,
+            ),
             SessionColumn::WaitEvent => {
                 let wait = match (&session.wait_event_type, &session.wait_event) {
                     (Some(event_type), Some(event)) => format!("{event_type} · {event}"),
@@ -497,6 +531,78 @@ fn format_duration(d: Duration) -> String {
     } else {
         format!("{:.2} s", d.as_secs_f64())
     }
+}
+
+fn sql_preview(sql: &str, max_chars: usize) -> String {
+    let compact = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = compact.chars();
+    let preview = chars.by_ref().take(max_chars).collect::<String>();
+    if chars.next().is_some() {
+        format!("{preview}…")
+    } else {
+        preview
+    }
+}
+
+fn history_status_for_error(message: &str) -> HistoryStatus {
+    let message = message.to_ascii_lowercase();
+    if message.starts_with("cancellation:")
+        || message.contains("canceling statement due to user request")
+    {
+        HistoryStatus::Cancelled
+    } else {
+        HistoryStatus::Failed
+    }
+}
+
+fn history_entry_matches(
+    entry: &QueryHistoryEntry,
+    query: &str,
+    status_filter: Option<HistoryStatus>,
+) -> bool {
+    (query.is_empty()
+        || entry.sql.to_lowercase().contains(query)
+        || entry.summary.to_lowercase().contains(query))
+        && status_filter.map_or(true, |status| entry.status == status)
+}
+
+fn format_connection_error(message: &str, password: Option<&str>) -> String {
+    let details = redact_known_secret(message, password);
+
+    let guidance = if details.starts_with("authentication:") {
+        "Authentication failed. Check the username, password, and server authentication rules."
+    } else if details.starts_with("network/connectivity:") {
+        "Could not reach PostgreSQL. Check the host, port, server availability, and network rules."
+    } else if details.starts_with("TLS/certificate:") {
+        "TLS setup or certificate validation failed. Check the server certificate and SSL/TLS mode."
+    } else if details.starts_with("database unavailable:") {
+        "The database is unavailable. Check the database name and server status."
+    } else {
+        "The connection could not be completed. Review the details below."
+    };
+
+    format!("{guidance}\n\nDetails: {details}")
+}
+
+fn redact_known_secret(message: &str, password: Option<&str>) -> String {
+    let mut details = message.to_string();
+    if let Some(password) = password.filter(|password| !password.is_empty()) {
+        details = details.replace(password, "[redacted]");
+    }
+    redact_sensitive_sql(&details)
+}
+
+fn set_connection_badge(badge: &gtk::Label, text: &str, status_class: &str) {
+    for class in [
+        "pg-pill-accent",
+        "pg-pill-success",
+        "pg-pill-error",
+        "pg-pill-warning",
+    ] {
+        badge.remove_css_class(class);
+    }
+    badge.set_text(text);
+    badge.add_css_class(status_class);
 }
 
 fn format_bytes(bytes: i64) -> String {
@@ -1073,27 +1179,146 @@ fn build_result_table(
     table
 }
 
-fn build_plan_table(lines: &[String]) -> gtk::Grid {
-    let table = gtk::Grid::new();
-    table.set_hexpand(true);
-    let header = gtk::Label::new(Some("QUERY PLAN — EXPLAIN (ANALYZE, BUFFERS)"));
-    header.set_xalign(0.0);
-    header.set_hexpand(true);
-    header.add_css_class("pg-grid-header");
-    table.attach(&header, 0, 0, 1, 1);
+fn format_plan_value(value: Option<f64>) -> String {
+    value
+        .map(|value| format!("{value:.2}"))
+        .unwrap_or_else(|| "n/a".to_string())
+}
 
-    for (idx, line) in lines.iter().enumerate() {
-        let lbl = gtk::Label::new(Some(line));
-        lbl.set_xalign(0.0);
-        lbl.set_hexpand(true);
-        lbl.set_selectable(true);
-        lbl.add_css_class("pg-grid-cell");
-        if idx % 2 == 1 {
-            lbl.add_css_class("pg-grid-cell-alt");
-        }
-        table.attach(&lbl, 0, (idx + 1) as i32, 1, 1);
+fn count_plan_nodes(node: &ExplainPlanNode) -> usize {
+    1 + node.children.iter().map(count_plan_nodes).sum::<usize>()
+}
+
+fn build_plan_node_widget(node: &ExplainPlanNode, depth: usize) -> gtk::Expander {
+    let mut title = node.node_type.clone();
+    if let Some(join_type) = &node.join_type {
+        title = format!("{join_type} {title}");
     }
-    table
+    if let Some(relation) = &node.relation_name {
+        title.push_str(&format!(" on {relation}"));
+    }
+    if let Some(alias) = &node.alias {
+        if node.relation_name.as_deref() != Some(alias) {
+            title.push_str(&format!(" ({alias})"));
+        }
+    }
+
+    let mut details = Vec::new();
+    match (node.actual_rows, node.estimated_rows) {
+        (Some(actual), Some(estimated)) => details.push(format!(
+            "Rows: {} actual / {} estimated per loop",
+            format_plan_value(Some(actual)),
+            format_plan_value(Some(estimated))
+        )),
+        (Some(actual), None) => {
+            details.push(format!("Rows: {} actual", format_plan_value(Some(actual))))
+        }
+        (None, Some(estimated)) => details.push(format!(
+            "Rows: {} estimated",
+            format_plan_value(Some(estimated))
+        )),
+        (None, None) => {}
+    }
+    if let Some(time) = node.actual_total_time_ms {
+        details.push(format!("Node time: {time:.2} ms per loop"));
+    }
+    if let Some(loops) = node.actual_loops {
+        details.push(format!("Loops: {}", format_plan_value(Some(loops))));
+    }
+    if let Some(cost) = node.total_cost {
+        details.push(format!("Estimated total cost: {cost:.2}"));
+    }
+    if node.shared_hit_blocks.is_some() || node.shared_read_blocks.is_some() {
+        details.push(format!(
+            "Shared buffers: {} hit / {} read",
+            node.shared_hit_blocks.unwrap_or_default(),
+            node.shared_read_blocks.unwrap_or_default()
+        ));
+    }
+
+    let expander = gtk::Expander::new(Some(&title));
+    expander.set_expanded(depth == 0);
+    expander.set_hexpand(true);
+    expander.add_css_class("card");
+
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    content.set_margin_start(12);
+    content.set_margin_end(8);
+    content.set_margin_top(4);
+    content.set_margin_bottom(8);
+    if !details.is_empty() {
+        let details_label = gtk::Label::new(Some(&details.join(" · ")));
+        details_label.set_xalign(0.0);
+        details_label.set_wrap(true);
+        details_label.set_selectable(true);
+        details_label.add_css_class("dim-label");
+        content.append(&details_label);
+    }
+
+    let estimate_differs =
+        node.actual_rows
+            .zip(node.estimated_rows)
+            .is_some_and(|(actual, estimated)| {
+                estimated > 0.0 && (actual / estimated >= 10.0 || actual / estimated <= 0.1)
+            });
+    if estimate_differs {
+        let badge = gtk::Label::new(Some("Actual rows differ from estimate by 10x or more"));
+        badge.set_xalign(0.0);
+        badge.add_css_class("pg-pill");
+        badge.add_css_class("pg-pill-warning");
+        content.append(&badge);
+    }
+    if node.node_type.contains("Seq Scan") {
+        let badge = gtk::Label::new(Some(
+            "Sequential scan observed; not by itself a recommendation",
+        ));
+        badge.set_xalign(0.0);
+        badge.add_css_class("dim-label");
+        content.append(&badge);
+    }
+    if node.actual_total_time_ms.is_some_and(|time| time >= 100.0) {
+        let badge = gtk::Label::new(Some("Node took at least 100 ms per loop"));
+        badge.set_xalign(0.0);
+        badge.add_css_class("pg-pill");
+        badge.add_css_class("pg-pill-warning");
+        content.append(&badge);
+    }
+
+    for child in &node.children {
+        let child_widget = build_plan_node_widget(child, depth + 1);
+        content.append(&child_widget);
+    }
+    expander.set_child(Some(&content));
+    expander
+}
+
+fn build_plan_table(plan: &ExplainPlan) -> gtk::Box {
+    let container = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    container.set_hexpand(true);
+    container.set_margin_top(10);
+    container.set_margin_bottom(10);
+    container.set_margin_start(10);
+    container.set_margin_end(10);
+
+    let header = gtk::Label::new(Some(&format!(
+        "Planning: {} ms · Execution: {} ms",
+        format_plan_value(plan.planning_time_ms),
+        format_plan_value(plan.execution_time_ms)
+    )));
+    header.set_xalign(0.0);
+    header.set_wrap(true);
+    header.add_css_class("heading");
+    container.append(&header);
+
+    let note = gtk::Label::new(Some(
+        "Estimated costs and rows come from the planner; actual rows and timings come from EXPLAIN ANALYZE. Row-mismatch and timing markers describe observations, not guaranteed improvements.",
+    ));
+    note.set_xalign(0.0);
+    note.set_wrap(true);
+    note.add_css_class("dim-label");
+    container.append(&note);
+    container.append(&build_plan_node_widget(&plan.root, 0));
+    container
 }
 
 mod imp {
@@ -1175,6 +1400,10 @@ mod imp {
         #[template_child]
         pub refresh_sessions_button: TemplateChild<gtk::Button>,
         #[template_child]
+        pub performance_status_page: TemplateChild<adw::StatusPage>,
+        #[template_child]
+        pub performance_refresh_button: TemplateChild<gtk::Button>,
+        #[template_child]
         pub auto_refresh_sessions_toggle: TemplateChild<gtk::ToggleButton>,
         #[template_child]
         pub sessions_status_label: TemplateChild<gtk::Label>,
@@ -1182,6 +1411,10 @@ mod imp {
         pub sessions_table_scroller: TemplateChild<gtk::ScrolledWindow>,
         #[template_child]
         pub clear_history_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub history_search_entry: TemplateChild<gtk::SearchEntry>,
+        #[template_child]
+        pub history_status_filter: TemplateChild<gtk::DropDown>,
         #[template_child]
         pub history_group: TemplateChild<adw::PreferencesGroup>,
 
@@ -1192,6 +1425,7 @@ mod imp {
         pub active_session: RefCell<Option<PgSession>>,
         pub is_connected: Cell<bool>,
         pub is_connecting: Cell<bool>,
+        pub is_reconnecting: Cell<bool>,
         pub last_conn_error: RefCell<Option<String>>,
         pub all_schemas: RefCell<Vec<String>>,
         pub selected_schema: RefCell<Option<String>>,
@@ -1220,7 +1454,7 @@ mod imp {
         pub session_store: RefCell<Option<gio::ListStore>>,
         pub session_last_refreshed: RefCell<Option<String>>,
         pub session_refresh_in_flight: Cell<bool>,
-        pub history_rows: RefCell<Vec<adw::ActionRow>>,
+        pub history_rows: RefCell<Vec<adw::PreferencesRow>>,
         pub session_timer: RefCell<Option<glib::SourceId>>,
         pub search_debounce_timer: RefCell<Option<glib::SourceId>>,
         pub initial_split_applied: Cell<bool>,
@@ -1265,10 +1499,14 @@ mod imp {
                 preview_header_label: TemplateChild::default(),
                 preview_grid_scroller: TemplateChild::default(),
                 refresh_sessions_button: TemplateChild::default(),
+                performance_status_page: TemplateChild::default(),
+                performance_refresh_button: TemplateChild::default(),
                 auto_refresh_sessions_toggle: TemplateChild::default(),
                 sessions_status_label: TemplateChild::default(),
                 sessions_table_scroller: TemplateChild::default(),
                 clear_history_button: TemplateChild::default(),
+                history_search_entry: TemplateChild::default(),
+                history_status_filter: TemplateChild::default(),
                 history_group: TemplateChild::default(),
                 sql_catalog: SqlCompletionCatalog::new(),
                 cancel_sql_button: RefCell::new(None),
@@ -1277,6 +1515,7 @@ mod imp {
                 active_session: RefCell::new(None),
                 is_connected: Cell::new(false),
                 is_connecting: Cell::new(false),
+                is_reconnecting: Cell::new(false),
                 last_conn_error: RefCell::new(None),
                 all_schemas: RefCell::new(Vec::new()),
                 selected_schema: RefCell::new(None),
@@ -1397,8 +1636,13 @@ mod imp {
             let saved = load_settings().saved_connection;
             *self.active_config.borrow_mut() = Some(saved.config);
 
+            obj.apply_monitor_refresh_setting(load_settings().monitor_refresh_seconds);
             obj.configure_responsive_layout();
             obj.render_connection_status();
+            let history_statuses =
+                gtk::StringList::new(&["All statuses", "Success", "Failed", "Cancelled"]);
+            self.history_status_filter
+                .set_model(Some(&history_statuses));
             obj.render_history();
             obj.update_compact_workspace_title();
 
@@ -1543,6 +1787,13 @@ mod imp {
                 }
             ));
 
+            self.performance_refresh_button
+                .connect_clicked(glib::clone!(
+                    #[weak]
+                    obj,
+                    move |_| obj.refresh_performance_async()
+                ));
+
             self.auto_refresh_sessions_toggle
                 .connect_toggled(glib::clone!(
                     #[weak]
@@ -1556,13 +1807,52 @@ mod imp {
                 #[weak]
                 obj,
                 move |_| {
-                    obj.imp().history_entries.borrow_mut().clear();
-                    obj.render_history();
-                    obj.imp()
-                        .toast_overlay
-                        .add_toast(adw::Toast::new("Query history cleared"));
+                    if obj.imp().history_entries.borrow().is_empty() {
+                        return;
+                    }
+                    let dialog = adw::AlertDialog::builder()
+                        .heading("Clear query history?")
+                        .body("This removes all saved query history and cannot be undone.")
+                        .build();
+                    dialog.add_response("cancel", "Keep History");
+                    dialog.add_response("clear", "Clear History");
+                    dialog.set_response_appearance("clear", adw::ResponseAppearance::Destructive);
+                    dialog.set_default_response(Some("cancel"));
+                    dialog.set_close_response("cancel");
+                    dialog.connect_response(
+                        None,
+                        glib::clone!(
+                            #[weak]
+                            obj,
+                            move |_, response| {
+                                if response == "clear" {
+                                    obj.imp().history_entries.borrow_mut().clear();
+                                    obj.imp().history_search_entry.set_text("");
+                                    obj.imp().history_status_filter.set_selected(0);
+                                    obj.render_history();
+                                    obj.imp()
+                                        .toast_overlay
+                                        .add_toast(adw::Toast::new("Query history cleared"));
+                                }
+                            }
+                        ),
+                    );
+                    dialog.present(Some(&obj));
                 }
             ));
+
+            self.history_search_entry
+                .connect_search_changed(glib::clone!(
+                    #[weak]
+                    obj,
+                    move |_| obj.render_history()
+                ));
+            self.history_status_filter
+                .connect_selected_notify(glib::clone!(
+                    #[weak]
+                    obj,
+                    move |_| obj.render_history()
+                ));
 
             self.workspace_stack
                 .connect_visible_child_name_notify(glib::clone!(
@@ -1582,6 +1872,7 @@ mod imp {
                                 obj.start_session_auto_refresh_timer();
                             }
                         }
+                        Some("performance") => obj.refresh_performance_async(),
                         Some("history") => {
                             obj.render_history();
                         }
@@ -1656,6 +1947,7 @@ impl PgwatchWindow {
         let title = match self.imp().workspace_stack.visible_child_name().as_deref() {
             Some("inspector") => "Tables",
             Some("sessions") => "Sessions & Locks",
+            Some("performance") => "Performance",
             Some("history") => "History",
             _ => "SQL Editor",
         };
@@ -1669,6 +1961,18 @@ impl PgwatchWindow {
             .description(
                 "Write a query above and press Run Query (Ctrl+Enter), or click ▶ on any table in the sidebar.",
             )
+            .vexpand(true)
+            .hexpand(true)
+            .build();
+        status.add_css_class("compact");
+        self.imp().query_result_scroller.set_child(Some(&status));
+    }
+
+    fn show_query_cancelled_state(&self) {
+        let status = adw::StatusPage::builder()
+            .icon_name("process-stop-symbolic")
+            .title("Query cancelled")
+            .description("The running PostgreSQL statement was cancelled.")
             .vexpand(true)
             .hexpand(true)
             .build();
@@ -1724,12 +2028,19 @@ impl PgwatchWindow {
         scroller.set_propagate_natural_height(true);
     }
 
-    fn record_history(&self, sql: String, summary: String, is_error: bool) {
+    fn record_history(
+        &self,
+        sql: String,
+        summary: String,
+        duration: Option<String>,
+        status: HistoryStatus,
+    ) {
         let entry = QueryHistoryEntry {
             sql: redact_sensitive_sql(&sql),
             timestamp: current_local_timestamp(),
-            summary,
-            is_error,
+            summary: redact_sensitive_sql(&summary),
+            duration,
+            status,
         };
         let mut entries = self.imp().history_entries.borrow_mut();
         entries.insert(0, entry);
@@ -1747,56 +2058,122 @@ impl PgwatchWindow {
         }
 
         let entries = imp.history_entries.borrow();
-        imp.history_group
-            .set_title(&format!("Executed Queries ({})", entries.len()));
+        let query = imp.history_search_entry.text().trim().to_lowercase();
+        let status_filter = match imp.history_status_filter.selected() {
+            1 => Some(HistoryStatus::Success),
+            2 => Some(HistoryStatus::Failed),
+            3 => Some(HistoryStatus::Cancelled),
+            _ => None,
+        };
+        let matching_entries = entries
+            .iter()
+            .filter(|entry| history_entry_matches(entry, &query, status_filter))
+            .collect::<Vec<_>>();
+        imp.history_group.set_title(&format!(
+            "Query History ({} of {})",
+            matching_entries.len(),
+            entries.len()
+        ));
 
-        if entries.is_empty() {
+        if matching_entries.is_empty() {
             let empty_row = adw::ActionRow::builder()
-                .title("No queries run yet")
-                .subtitle(
-                    "Executed SQL statements and EXPLAIN plans appear here with date and time.",
-                )
+                .title(if entries.is_empty() {
+                    "No queries run yet"
+                } else {
+                    "No queries match these filters"
+                })
+                .subtitle(if entries.is_empty() {
+                    "Executed SQL statements and EXPLAIN plans appear here with date and time."
+                } else {
+                    "Change the search text or status filter to see more history."
+                })
                 .use_markup(false)
                 .activatable(false)
                 .build();
             imp.history_group.add(&empty_row);
-            imp.history_rows.borrow_mut().push(empty_row);
+            imp.history_rows.borrow_mut().push(empty_row.upcast());
             return;
         }
 
-        for entry in entries.iter() {
-            let compact_sql = entry.sql.split_whitespace().collect::<Vec<_>>().join(" ");
-            let row = adw::ActionRow::builder()
-                .title(&compact_sql)
+        for entry in matching_entries {
+            let duration = entry
+                .duration
+                .as_deref()
+                .map(|duration| format!(" · {duration}"))
+                .unwrap_or_default();
+            let row = adw::ExpanderRow::builder()
+                .title(sql_preview(&entry.sql, 120))
                 .title_lines(2)
-                .subtitle(format!("{} • {}", entry.timestamp, entry.summary))
-                .subtitle_lines(1)
+                .subtitle(format!("{} · {}{duration}", entry.timestamp, entry.summary))
+                .subtitle_lines(2)
                 .use_markup(false)
-                .activatable(true)
                 .build();
 
-            let badge = gtk::Label::new(Some(if entry.is_error { "ERROR" } else { "OK" }));
+            let badge = gtk::Label::new(Some(entry.status.label()));
             badge.add_css_class("pg-pill");
-            badge.add_css_class(if entry.is_error {
-                "pg-pill-error"
-            } else {
-                "pg-pill-success"
-            });
+            badge.add_css_class(entry.status.css_class());
             badge.set_valign(gtk::Align::Center);
             row.add_suffix(&badge);
 
-            let sql_to_load = entry.sql.clone();
+            let sql_to_copy = entry.sql.clone();
+            let copy_button = gtk::Button::with_label("Copy");
+            copy_button.add_css_class("flat");
+            copy_button.set_valign(gtk::Align::Center);
+            copy_button.set_tooltip_text(Some("Copy the redacted SQL to the clipboard"));
             let obj = self.clone();
-            row.connect_activated(move |_| {
-                obj.imp().sql_text_view.buffer().set_text(&sql_to_load);
-                obj.imp().workspace_stack.set_visible_child_name("sql");
-                obj.imp()
-                    .toast_overlay
-                    .add_toast(adw::Toast::new("Loaded query from history"));
+            copy_button.connect_clicked(move |_| {
+                if let Some(display) = gdk::Display::default() {
+                    display.clipboard().set_text(&sql_to_copy);
+                    obj.imp()
+                        .toast_overlay
+                        .add_toast(adw::Toast::new("Redacted query copied"));
+                } else {
+                    obj.imp()
+                        .toast_overlay
+                        .add_toast(adw::Toast::new("Could not access the system clipboard"));
+                }
             });
+            row.add_suffix(&copy_button);
+
+            let sql_to_run = entry.sql.clone();
+            let run_button = gtk::Button::with_label("Run");
+            run_button.add_css_class("flat");
+            run_button.set_valign(gtk::Align::Center);
+            run_button.set_tooltip_text(Some(
+                "Load and execute this redacted query; normal safety confirmation still applies",
+            ));
+            let obj = self.clone();
+            run_button.connect_clicked(move |_| {
+                obj.imp().sql_text_view.buffer().set_text(&sql_to_run);
+                obj.imp().workspace_stack.set_visible_child_name("sql");
+                obj.run_sql_statements();
+            });
+            row.add_suffix(&run_button);
+
+            let full_sql = glib::markup_escape_text(&entry.sql);
+            let detail_row = adw::ActionRow::builder()
+                .title("Full SQL")
+                .subtitle(full_sql)
+                .subtitle_lines(0)
+                .subtitle_selectable(true)
+                .use_markup(false)
+                .activatable(false)
+                .build();
+            detail_row.add_css_class("pg-history-query");
+            row.add_row(&detail_row);
+
+            let summary_row = adw::ActionRow::builder()
+                .title("Result")
+                .subtitle(glib::markup_escape_text(&entry.summary))
+                .subtitle_lines(0)
+                .subtitle_selectable(true)
+                .use_markup(false)
+                .activatable(false)
+                .build();
+            row.add_row(&summary_row);
 
             imp.history_group.add(&row);
-            imp.history_rows.borrow_mut().push(row);
+            imp.history_rows.borrow_mut().push(row.upcast());
         }
     }
 
@@ -1848,6 +2225,7 @@ impl PgwatchWindow {
             SessionColumn::User,
             SessionColumn::Database,
             SessionColumn::Duration,
+            SessionColumn::TransactionDuration,
             SessionColumn::WaitEvent,
             SessionColumn::BlockedBy,
             SessionColumn::Blocking,
@@ -1912,7 +2290,8 @@ impl PgwatchWindow {
         }
 
         let obj = self.clone();
-        let id = glib::timeout_add_local(Duration::from_secs(3), move || {
+        let seconds = load_settings().monitor_refresh_seconds;
+        let id = glib::timeout_add_local(Duration::from_secs(u64::from(seconds)), move || {
             let imp = obj.imp();
             if !imp.is_connected.get()
                 || !imp.auto_refresh_sessions_toggle.is_active()
@@ -1931,6 +2310,85 @@ impl PgwatchWindow {
         if let Some(id) = self.imp().session_timer.borrow_mut().take() {
             id.remove();
         }
+    }
+
+    pub(crate) fn apply_monitor_refresh_setting(&self, seconds: u32) {
+        self.imp()
+            .auto_refresh_sessions_toggle
+            .set_label(&format!("Auto-Refresh ({seconds}s)"));
+        self.imp()
+            .auto_refresh_sessions_toggle
+            .set_tooltip_text(Some(&format!(
+            "Refresh session and lock information every {seconds} seconds while this page is open"
+        )));
+        self.stop_session_auto_refresh_timer();
+        self.start_session_auto_refresh_timer();
+    }
+
+    fn refresh_performance_async(&self) {
+        let imp = self.imp();
+        if !imp.is_connected.get() {
+            imp.performance_status_page.set_description(Some(
+                "Connect to PostgreSQL to load performance statistics.",
+            ));
+            return;
+        }
+        let Some(session) = imp.active_session.borrow().clone() else {
+            imp.performance_status_page
+                .set_description(Some("The PostgreSQL session is not available."));
+            return;
+        };
+
+        imp.performance_refresh_button.set_label("Refreshing…");
+        imp.performance_refresh_button.set_sensitive(false);
+        imp.performance_status_page
+            .set_description(Some("Loading lightweight PostgreSQL statistics…"));
+        let obj = self.clone();
+        glib::spawn_future_local(async move {
+            let handle =
+                gio::spawn_blocking(move || session.database_performance_overview_blocking());
+            match handle.await {
+                Ok(Ok(overview)) => obj.render_performance_overview(&overview),
+                Ok(Err(error)) => {
+                    let password = obj.imp().active_password.borrow().clone();
+                    let error = redact_known_secret(&error, password.as_deref());
+                    let description = format!("Could not load performance statistics.\n\n{error}");
+                    obj.imp()
+                        .performance_status_page
+                        .set_description(Some(&description));
+                    obj.imp().toast_overlay.add_toast(adw::Toast::new(
+                        "Performance statistics could not be refreshed",
+                    ));
+                }
+                Err(error) => {
+                    obj.imp()
+                        .performance_status_page
+                        .set_description(Some(&format!("The statistics worker failed: {error:?}")));
+                }
+            }
+            obj.imp().performance_refresh_button.set_label("Refresh");
+            obj.imp().performance_refresh_button.set_sensitive(true);
+        });
+    }
+
+    fn render_performance_overview(&self, overview: &DatabasePerformanceOverview) {
+        let reset_time = overview.stats_reset_at.as_deref().unwrap_or("not reported");
+        let description = format!(
+            "Database size: {}\nVisible connections: {} ({} active queries)\nTransactions older than 5 minutes: {}\nUser tables: {}\nEstimated user-table rows: ~{} (catalog estimates; not exact counts)\nTable scans since statistics reset: {} sequential, {} index\nUser indexes: {} total, {} with zero recorded scans since the last statistics reset ({reset_time}). This is an observation only; zero scans alone does not establish that an index is unused.",
+            format_bytes(overview.database_size_bytes),
+            overview.connections,
+            overview.active_queries,
+            overview.long_running_transactions,
+            overview.user_tables,
+            overview.estimated_table_rows,
+            overview.sequential_table_scans,
+            overview.index_table_scans,
+            overview.user_indexes,
+            overview.zero_scan_indexes
+        );
+        self.imp()
+            .performance_status_page
+            .set_description(Some(&description));
     }
 
     fn schedule_sidebar_filter(&self) {
@@ -1966,11 +2424,14 @@ impl PgwatchWindow {
 
     fn mark_disconnected_with_error(&self, err_msg: Option<String>) {
         let imp = self.imp();
+        let password = imp.active_password.borrow().clone();
+        let err_msg = err_msg.map(|message| redact_known_secret(&message, password.as_deref()));
         if imp.exact_count_in_flight.get() {
             self.cancel_exact_count_async();
         }
         imp.is_connected.set(false);
         imp.is_connecting.set(false);
+        imp.is_reconnecting.set(false);
         self.stop_session_auto_refresh_timer();
         self.set_query_running(false);
         *imp.active_session.borrow_mut() = None;
@@ -2042,6 +2503,8 @@ impl PgwatchWindow {
             let Some(obj) = obj.upgrade() else {
                 return;
             };
+            let password = obj.imp().active_password.borrow().clone();
+            let reason = format_connection_error(&reason, password.as_deref());
             let is_active = obj
                 .imp()
                 .active_session
@@ -2088,7 +2551,12 @@ impl PgwatchWindow {
             }
             Err(err) => {
                 self.set_status_pill("Parse Error", "pg-pill-error");
-                self.record_history(raw_sql, format!("Parse error: {err}"), true);
+                self.record_history(
+                    raw_sql,
+                    format!("Parse error: {err}"),
+                    None,
+                    HistoryStatus::Failed,
+                );
                 self.imp()
                     .toast_overlay
                     .add_toast(adw::Toast::new(&format!("SQL parse error: {err}")));
@@ -2131,14 +2599,18 @@ impl PgwatchWindow {
         self.set_query_running(true);
         self.set_status_pill("Running...", "pg-pill-accent");
         self.show_query_loading_state("Executing SQL query…");
+        let max_rows = load_settings().result_row_limit as usize;
         let obj = self.clone();
         glib::spawn_future_local(async move {
             let total = statements.len();
             for (idx, sql) in statements.into_iter().enumerate() {
                 let sess = session.clone();
                 let s = sql.clone();
+                let row_limit = max_rows;
                 let started = Instant::now();
-                let handle = gio::spawn_blocking(move || sess.execute_text_query_blocking(&s));
+                let handle = gio::spawn_blocking(move || {
+                    sess.execute_text_query_with_limit_blocking(&s, row_limit)
+                });
 
                 match handle.await {
                     Ok(Ok(grid)) => {
@@ -2147,7 +2619,7 @@ impl PgwatchWindow {
                         let panel = build_result_panel(&obj, Rc::clone(&grid));
                         obj.imp().query_result_scroller.set_child(Some(&panel));
                         let cap = if grid.truncated {
-                            format!(" (capped at {GRID_MAX_ROWS})")
+                            format!(" (capped at {max_rows})")
                         } else {
                             String::new()
                         };
@@ -2165,23 +2637,61 @@ impl PgwatchWindow {
                                 "pg-pill-success"
                             },
                         );
-                        obj.record_history(sql, status_msg, false);
+                        obj.record_history(
+                            sql,
+                            format!("{} rows, {} columns", grid.rows.len(), grid.columns.len()),
+                            Some(elapsed),
+                            HistoryStatus::Success,
+                        );
                     }
                     Ok(Err(err_msg)) => {
+                        let password = obj.imp().active_password.borrow().clone();
+                        let err_msg = redact_known_secret(&err_msg, password.as_deref());
                         let elapsed = format_duration(started.elapsed());
-                        obj.set_status_pill(&format!("Query Failed • {elapsed}"), "pg-pill-error");
-                        obj.show_query_error_state(&err_msg);
-                        obj.record_history(sql, format!("Error ({elapsed}): {err_msg}"), true);
-                        obj.imp()
-                            .toast_overlay
-                            .add_toast(adw::Toast::new(&format!("Query error: {err_msg}")));
+                        let status = history_status_for_error(&err_msg);
+                        if status == HistoryStatus::Cancelled {
+                            obj.set_status_pill(
+                                &format!("Query Cancelled • {elapsed}"),
+                                "pg-pill-warning",
+                            );
+                            obj.show_query_cancelled_state();
+                            obj.record_history(
+                                sql,
+                                "Statement cancelled".to_string(),
+                                Some(elapsed),
+                                status,
+                            );
+                            obj.imp()
+                                .toast_overlay
+                                .add_toast(adw::Toast::new("Query cancelled"));
+                        } else {
+                            obj.set_status_pill(
+                                &format!("Query Failed • {elapsed}"),
+                                "pg-pill-error",
+                            );
+                            obj.show_query_error_state(&err_msg);
+                            obj.record_history(
+                                sql,
+                                format!("Error: {err_msg}"),
+                                Some(elapsed),
+                                status,
+                            );
+                            obj.imp()
+                                .toast_overlay
+                                .add_toast(adw::Toast::new(&format!("Query error: {err_msg}")));
+                        }
                         break;
                     }
                     Err(join_err) => {
                         let msg = format!("worker/runtime: query worker failed: {join_err:?}");
                         obj.set_status_pill("Worker Error", "pg-pill-error");
                         obj.show_query_error_state(&msg);
-                        obj.record_history(sql, msg.clone(), true);
+                        obj.record_history(
+                            sql,
+                            msg.clone(),
+                            Some(format_duration(started.elapsed())),
+                            HistoryStatus::Failed,
+                        );
                         obj.imp().toast_overlay.add_toast(adw::Toast::new(&msg));
                         break;
                     }
@@ -2192,6 +2702,12 @@ impl PgwatchWindow {
     }
 
     fn run_explain_async(&self) {
+        if self.imp().exact_count_in_flight.get() {
+            self.imp().toast_overlay.add_toast(adw::Toast::new(
+                "Wait for the exact row count to finish or cancel it first.",
+            ));
+            return;
+        }
         let Some(session) = self.imp().active_session.borrow().clone() else {
             self.imp()
                 .toast_overlay
@@ -2216,37 +2732,67 @@ impl PgwatchWindow {
             let handle = gio::spawn_blocking(move || session.run_explain_analyze_blocking(&sql));
 
             match handle.await {
-                Ok(Ok(lines)) => {
+                Ok(Ok(plan)) => {
                     let elapsed = format_duration(started.elapsed());
-                    let count = lines.len();
-                    let plan_grid = build_plan_table(&lines);
+                    let count = count_plan_nodes(&plan.root);
+                    let plan_grid = build_plan_table(&plan);
                     obj.imp().query_result_scroller.set_child(Some(&plan_grid));
-                    let msg = format!("EXPLAIN Plan • {count} lines • {elapsed}");
+                    let msg = format!("EXPLAIN Plan • {count} nodes • {elapsed}");
                     obj.set_status_pill(&msg, "pg-pill-success");
                     obj.record_history(
-                        format!("EXPLAIN (ANALYZE, BUFFERS) {sql_for_history}"),
-                        msg,
-                        false,
+                        format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql_for_history}"),
+                        format!("Plan returned {count} nodes"),
+                        Some(elapsed),
+                        HistoryStatus::Success,
                     );
                 }
                 Ok(Err(err_msg)) => {
+                    let password = obj.imp().active_password.borrow().clone();
+                    let err_msg = redact_known_secret(&err_msg, password.as_deref());
                     let elapsed = format_duration(started.elapsed());
-                    obj.set_status_pill(&format!("EXPLAIN Failed • {elapsed}"), "pg-pill-error");
-                    obj.show_query_error_state(&err_msg);
-                    obj.record_history(
-                        format!("EXPLAIN (ANALYZE, BUFFERS) {sql_for_history}"),
-                        format!("Error ({elapsed}): {err_msg}"),
-                        true,
-                    );
-                    obj.imp()
-                        .toast_overlay
-                        .add_toast(adw::Toast::new(&format!("EXPLAIN failed: {err_msg}")));
+                    let status = history_status_for_error(&err_msg);
+                    if status == HistoryStatus::Cancelled {
+                        obj.set_status_pill(
+                            &format!("EXPLAIN Cancelled • {elapsed}"),
+                            "pg-pill-warning",
+                        );
+                        obj.show_query_cancelled_state();
+                        obj.record_history(
+                            format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql_for_history}"),
+                            "EXPLAIN cancelled".to_string(),
+                            Some(elapsed),
+                            status,
+                        );
+                        obj.imp()
+                            .toast_overlay
+                            .add_toast(adw::Toast::new("EXPLAIN cancelled"));
+                    } else {
+                        obj.set_status_pill(
+                            &format!("EXPLAIN Failed • {elapsed}"),
+                            "pg-pill-error",
+                        );
+                        obj.show_query_error_state(&err_msg);
+                        obj.record_history(
+                            format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql_for_history}"),
+                            format!("Error: {err_msg}"),
+                            Some(elapsed),
+                            status,
+                        );
+                        obj.imp()
+                            .toast_overlay
+                            .add_toast(adw::Toast::new(&format!("EXPLAIN failed: {err_msg}")));
+                    }
                 }
                 Err(join_err) => {
                     let msg = format!("worker/runtime: EXPLAIN worker failed: {join_err:?}");
                     obj.set_status_pill("Worker Error", "pg-pill-error");
                     obj.show_query_error_state(&msg);
-                    obj.record_history(sql_for_history, msg.clone(), true);
+                    obj.record_history(
+                        sql_for_history,
+                        msg.clone(),
+                        Some(format_duration(started.elapsed())),
+                        HistoryStatus::Failed,
+                    );
                     obj.imp().toast_overlay.add_toast(adw::Toast::new(&msg));
                 }
             }
@@ -2375,7 +2921,11 @@ impl PgwatchWindow {
         let default_cfg = existing.unwrap_or_else(|| saved_conn.config.clone());
 
         let dialog = adw::Dialog::builder()
-            .title("Connect to PostgreSQL")
+            .title(if self.imp().is_connected.get() {
+                "Edit Connection"
+            } else {
+                "Connect to PostgreSQL"
+            })
             .content_width(620)
             .content_height(740)
             .build();
@@ -2487,6 +3037,10 @@ impl PgwatchWindow {
             .subtitle("Verify reachability and credentials before connecting")
             .use_markup(false)
             .build();
+        let status_spinner = gtk::Spinner::new();
+        status_spinner.set_visible(false);
+        status_spinner.set_tooltip_text(Some("Connection test in progress"));
+        status_row.add_prefix(&status_spinner);
         let status_badge = gtk::Label::new(Some("IDLE"));
         status_badge.add_css_class("pg-pill");
         status_badge.add_css_class("pg-pill-accent");
@@ -2570,6 +3124,7 @@ impl PgwatchWindow {
             let collect_form = collect_form.clone();
             let status_row = status_row.clone();
             let status_badge = status_badge.clone();
+            let status_spinner = status_spinner.clone();
             let test_btn_w = test_btn.clone();
             let connect_btn_w = connect_btn.clone();
             let remember_pw_row_w = remember_pw_row.clone();
@@ -2580,7 +3135,7 @@ impl PgwatchWindow {
                     Err(msg) => {
                         status_row.set_title("Invalid configuration");
                         status_row.set_subtitle(msg);
-                        status_badge.set_text("INVALID");
+                        set_connection_badge(&status_badge, "INVALID", "pg-pill-error");
                         obj.imp().toast_overlay.add_toast(adw::Toast::new(msg));
                         return;
                     }
@@ -2590,10 +3145,13 @@ impl PgwatchWindow {
                 connect_btn_w.set_sensitive(false);
                 status_row.set_title("Testing connection...");
                 status_row.set_subtitle(&cfg.display_target());
-                status_badge.set_text("TESTING");
+                set_connection_badge(&status_badge, "TESTING", "pg-pill-accent");
+                status_spinner.set_visible(true);
+                status_spinner.start();
 
                 let status_row_cb = status_row.clone();
                 let status_badge_cb = status_badge.clone();
+                let status_spinner_cb = status_spinner.clone();
                 let test_btn_cb = test_btn_w.clone();
                 let connect_btn_cb = connect_btn_w.clone();
                 let remember_pw = remember_pw_row_w.is_active();
@@ -2602,10 +3160,12 @@ impl PgwatchWindow {
                     let handle = gio::spawn_blocking(move || {
                         let password = match pw_opt {
                             Some(password) => Some(password),
-                            None if remember_pw => secrets::load_password(&cfg)?,
+                            None if remember_pw => secrets::load_password(&cfg)
+                                .map_err(|err| format!("Secure password storage failed: {err}"))?,
                             None => None,
                         };
                         test_connection_blocking(&cfg, password.as_deref())
+                            .map_err(|err| format_connection_error(&err, password.as_deref()))
                     });
 
                     match handle.await {
@@ -2615,20 +3175,22 @@ impl PgwatchWindow {
                                 "Authenticated successfully • {} visible schemas",
                                 schemas.len()
                             ));
-                            status_badge_cb.set_text("OK");
+                            set_connection_badge(&status_badge_cb, "OK", "pg-pill-success");
                         }
                         Ok(Err(err_msg)) => {
                             status_row_cb.set_title("Connection failed");
                             status_row_cb.set_subtitle(&err_msg);
-                            status_badge_cb.set_text("FAILED");
+                            set_connection_badge(&status_badge_cb, "FAILED", "pg-pill-error");
                         }
                         Err(join_err) => {
                             status_row_cb.set_title("Connection test error");
                             status_row_cb.set_subtitle(&format!("{join_err:?}"));
-                            status_badge_cb.set_text("ERROR");
+                            set_connection_badge(&status_badge_cb, "ERROR", "pg-pill-error");
                         }
                     }
 
+                    status_spinner_cb.stop();
+                    status_spinner_cb.set_visible(false);
                     test_btn_cb.set_sensitive(true);
                     connect_btn_cb.set_sensitive(true);
                 });
@@ -2640,6 +3202,7 @@ impl PgwatchWindow {
             let dlg_connect = dialog.clone();
             let status_row = status_row.clone();
             let status_badge = status_badge.clone();
+            let status_spinner = status_spinner.clone();
             let test_btn_w = test_btn.clone();
             let connect_btn_w = connect_btn.clone();
             let remember_pw_row_w = remember_pw_row.clone();
@@ -2651,7 +3214,7 @@ impl PgwatchWindow {
                     Err(msg) => {
                         status_row.set_title("Invalid configuration");
                         status_row.set_subtitle(msg);
-                        status_badge.set_text("INVALID");
+                        set_connection_badge(&status_badge, "INVALID", "pg-pill-error");
                         obj.imp().toast_overlay.add_toast(adw::Toast::new(msg));
                         return;
                     }
@@ -2659,16 +3222,39 @@ impl PgwatchWindow {
 
                 test_btn_w.set_sensitive(false);
                 connect_btn_w.set_sensitive(false);
-                status_row.set_title("Connecting...");
+                let reconnecting = obj.imp().last_conn_error.borrow().is_some()
+                    && obj
+                        .imp()
+                        .active_config
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|active| active == &cfg);
+                status_row.set_title(if reconnecting {
+                    "Reconnecting..."
+                } else {
+                    "Connecting..."
+                });
                 status_row.set_subtitle(&cfg.display_target());
-                status_badge.set_text("CONNECTING");
+                set_connection_badge(
+                    &status_badge,
+                    if reconnecting {
+                        "RECONNECTING"
+                    } else {
+                        "CONNECTING"
+                    },
+                    "pg-pill-accent",
+                );
+                status_spinner.set_visible(true);
+                status_spinner.start();
                 obj.imp().is_connecting.set(true);
+                obj.imp().is_reconnecting.set(reconnecting);
                 obj.render_connection_status();
 
                 let obj_cb = obj.clone();
                 let dlg_cb = dlg_connect.clone();
                 let status_row_cb = status_row.clone();
                 let status_badge_cb = status_badge.clone();
+                let status_spinner_cb = status_spinner.clone();
                 let test_btn_cb = test_btn_w.clone();
                 let connect_btn_cb = connect_btn_w.clone();
                 let remember_pw = remember_pw_row_w.is_active();
@@ -2727,7 +3313,10 @@ impl PgwatchWindow {
                             *obj_cb.imp().active_session.borrow_mut() = Some(session);
                             *obj_cb.imp().last_conn_error.borrow_mut() = None;
                             obj_cb.imp().is_connecting.set(false);
+                            obj_cb.imp().is_reconnecting.set(false);
                             obj_cb.imp().is_connected.set(true);
+                            status_spinner_cb.stop();
+                            status_spinner_cb.set_visible(false);
                             if obj_cb.imp().split_view.is_collapsed() {
                                 obj_cb.imp().split_view.set_show_content(true);
                             }
@@ -2745,6 +3334,8 @@ impl PgwatchWindow {
                                 )));
                         }
                         Ok(Err(ConnectError::Database(err_msg, resolved_password))) => {
+                            let message =
+                                format_connection_error(&err_msg, resolved_password.as_deref());
                             if let Err(settings_err) = persist_connection(&cfg, remember_pw) {
                                 obj_cb
                                     .imp()
@@ -2755,27 +3346,30 @@ impl PgwatchWindow {
                             }
                             *obj_cb.imp().active_config.borrow_mut() = Some(cfg);
                             *obj_cb.imp().active_password.borrow_mut() = resolved_password;
-                            obj_cb.mark_disconnected_with_error(Some(err_msg.clone()));
+                            obj_cb.mark_disconnected_with_error(Some(message.clone()));
 
                             status_row_cb.set_title("Connection failed");
-                            status_row_cb.set_subtitle(&err_msg);
-                            status_badge_cb.set_text("FAILED");
+                            status_row_cb.set_subtitle(&message);
+                            set_connection_badge(&status_badge_cb, "FAILED", "pg-pill-error");
+                            status_spinner_cb.stop();
+                            status_spinner_cb.set_visible(false);
                             test_btn_cb.set_sensitive(true);
                             connect_btn_cb.set_sensitive(true);
 
                             obj_cb
                                 .imp()
                                 .toast_overlay
-                                .add_toast(adw::Toast::new(&format!(
-                                    "Connection failed: {err_msg}"
-                                )));
+                                .add_toast(adw::Toast::new(&message));
                         }
                         Ok(Err(ConnectError::SecureStorage(err_msg))) => {
                             obj_cb.imp().is_connecting.set(false);
+                            obj_cb.imp().is_reconnecting.set(false);
                             obj_cb.render_connection_status();
                             status_row_cb.set_title("Secure password storage failed");
                             status_row_cb.set_subtitle(&err_msg);
-                            status_badge_cb.set_text("ERROR");
+                            set_connection_badge(&status_badge_cb, "ERROR", "pg-pill-error");
+                            status_spinner_cb.stop();
+                            status_spinner_cb.set_visible(false);
                             test_btn_cb.set_sensitive(true);
                             connect_btn_cb.set_sensitive(true);
                             obj_cb
@@ -2790,7 +3384,9 @@ impl PgwatchWindow {
                             obj_cb.mark_disconnected_with_error(Some(msg.clone()));
                             status_row_cb.set_title("Worker error");
                             status_row_cb.set_subtitle(&msg);
-                            status_badge_cb.set_text("ERROR");
+                            set_connection_badge(&status_badge_cb, "ERROR", "pg-pill-error");
+                            status_spinner_cb.stop();
+                            status_spinner_cb.set_visible(false);
                             test_btn_cb.set_sensitive(true);
                             connect_btn_cb.set_sensitive(true);
                             obj_cb.imp().toast_overlay.add_toast(adw::Toast::new(&msg));
@@ -2885,27 +3481,42 @@ impl PgwatchWindow {
         let target = cfg.display_target();
         if observe_connection {
             self.imp().is_connecting.set(true);
+            self.imp().is_reconnecting.set(true);
             self.render_connection_status();
         }
 
         let obj = self.clone();
         glib::spawn_future_local(async move {
             let handle = gio::spawn_blocking(move || {
-                let session = match existing_session {
-                    Some(s) => s,
+                let result: Result<(PgSession, Vec<String>), String> = match existing_session {
+                    Some(session) => {
+                        let schemas = session
+                            .fetch_schemas_blocking()
+                            .map_err(|err| format_connection_error(&err, password.as_deref()))?;
+                        Ok((session, schemas))
+                    }
                     None => {
-                        let password = match password {
+                        let resolved_password = match password {
                             Some(password) => Some(password),
                             None if load_settings().saved_connection.remember_password => {
-                                secrets::load_password(&cfg)?
+                                secrets::load_password(&cfg).map_err(|err| {
+                                    format!("Secure password storage failed: {err}")
+                                })?
                             }
                             None => None,
                         };
-                        PgSession::connect_blocking(&cfg, password.as_deref())?
+                        let session =
+                            PgSession::connect_blocking(&cfg, resolved_password.as_deref())
+                                .map_err(|err| {
+                                    format_connection_error(&err, resolved_password.as_deref())
+                                })?;
+                        let schemas = session.fetch_schemas_blocking().map_err(|err| {
+                            format_connection_error(&err, resolved_password.as_deref())
+                        })?;
+                        Ok((session, schemas))
                     }
                 };
-                let schemas = session.fetch_schemas_blocking()?;
-                Ok::<(PgSession, Vec<String>), String>((session, schemas))
+                result
             });
 
             match handle.await {
@@ -2916,6 +3527,7 @@ impl PgwatchWindow {
                     }
                     *obj.imp().active_session.borrow_mut() = Some(session);
                     obj.imp().is_connecting.set(false);
+                    obj.imp().is_reconnecting.set(false);
                     obj.imp().is_connected.set(true);
                     if obj.imp().split_view.is_collapsed() {
                         obj.imp().split_view.set_show_content(true);
@@ -3496,6 +4108,9 @@ impl PgwatchWindow {
 
         imp.indexes_group
             .set_title(&format!("Indexes ({})", idxs.len()));
+        imp.indexes_group.set_description(
+            Some("Usage counters and sizes are PostgreSQL observations. Counters may reset; zero scans alone does not mean an index is unused."),
+        );
         if idxs.is_empty() {
             let empty = adw::ActionRow::builder()
                 .title("No indexes")
@@ -3512,7 +4127,15 @@ impl PgwatchWindow {
                 (false, true) => "UNIQUE",
                 _ => "INDEX",
             };
-            let subtitle = format!("{} · {}", idx.access_method, idx.columns);
+            let subtitle = format!(
+                "{} · {} · {} · {} scans · {} tuples read · {} heap fetches",
+                idx.access_method,
+                idx.columns,
+                format_bytes(idx.size_bytes),
+                idx.scans,
+                idx.tuples_read,
+                idx.tuples_fetched
+            );
             let row = adw::ActionRow::builder()
                 .title(&idx.name)
                 .title_lines(1)
@@ -3521,7 +4144,10 @@ impl PgwatchWindow {
                 .use_markup(false)
                 .subtitle_selectable(true)
                 .build();
-            row.set_tooltip_text(Some(&idx.definition));
+            row.set_tooltip_text(Some(&format!(
+                "{}\nUsage counters may reset; zero scans alone is not evidence that an index should be removed.",
+                idx.definition
+            )));
 
             let badge = gtk::Label::new(Some(flags));
             badge.add_css_class("pg-pill");
@@ -3852,6 +4478,7 @@ impl PgwatchWindow {
 
         let connected = imp.is_connected.get();
         let connecting = imp.is_connecting.get();
+        let reconnecting = imp.is_reconnecting.get();
         let active_cfg = imp.active_config.borrow().clone();
         let last_err = imp.last_conn_error.borrow().clone();
 
@@ -3864,9 +4491,17 @@ impl PgwatchWindow {
         imp.connection_status_button.set_sensitive(!connecting);
 
         if connecting {
-            imp.connection_status_label.set_text("Connecting…");
+            imp.connection_status_label.set_text(if reconnecting {
+                "Reconnecting…"
+            } else {
+                "Connecting…"
+            });
             imp.connection_status_button
-                .set_tooltip_text(Some("Connecting to PostgreSQL"));
+                .set_tooltip_text(Some(if reconnecting {
+                    "Reconnecting to PostgreSQL"
+                } else {
+                    "Connecting to PostgreSQL"
+                }));
         } else if connected {
             imp.connection_status_label.set_text("Connected");
             imp.connection_status_button.set_tooltip_text(Some(
@@ -3945,9 +4580,16 @@ impl PgwatchWindow {
                 imp.workspace_title_stack.set_visible(false);
 
                 if connecting {
-                    imp.status_page.set_title("Connecting to PostgreSQL");
-                    imp.status_page
-                        .set_description(Some("The connection attempt is in progress."));
+                    imp.status_page.set_title(if reconnecting {
+                        "Reconnecting to PostgreSQL"
+                    } else {
+                        "Connecting to PostgreSQL"
+                    });
+                    imp.status_page.set_description(Some(if reconnecting {
+                        "Restoring the saved PostgreSQL connection."
+                    } else {
+                        "The connection attempt is in progress."
+                    }));
                 } else if let Some(err) = last_err.as_ref() {
                     imp.status_page.set_title("Connection Failed");
                     imp.status_page.set_description(Some(err));
@@ -3961,7 +4603,11 @@ impl PgwatchWindow {
                 let (title, subtitle, icon_cls) = match cfg_opt {
                     Some(cfg) => {
                         let state = if connecting {
-                            "Connecting"
+                            if reconnecting {
+                                "Reconnecting"
+                            } else {
+                                "Connecting"
+                            }
                         } else if last_err.is_some() {
                             "Connection error"
                         } else {
@@ -4013,6 +4659,63 @@ impl PgwatchWindow {
 mod tests {
     use super::*;
 
+    #[test]
+    fn sql_history_preview_compacts_and_truncates_by_characters() {
+        assert_eq!(sql_preview("  SELECT\n  'café'  ", 40), "SELECT 'café'");
+        assert_eq!(sql_preview("SELECT 'café';", 10), "SELECT 'ca…");
+    }
+
+    #[test]
+    fn query_history_distinguishes_cancellation_from_failure() {
+        assert_eq!(
+            history_status_for_error(
+                "cancellation: PostgreSQL error: canceling statement due to user request"
+            ),
+            HistoryStatus::Cancelled
+        );
+        assert_eq!(
+            history_status_for_error("authentication: password authentication failed"),
+            HistoryStatus::Failed
+        );
+    }
+
+    #[test]
+    fn query_history_search_and_status_filters_are_combined() {
+        let entry = QueryHistoryEntry {
+            sql: "SELECT current_database()".into(),
+            timestamp: "2026-01-01 10:00".into(),
+            summary: "1 row, 1 column".into(),
+            duration: Some("12 ms".into()),
+            status: HistoryStatus::Success,
+        };
+        assert!(history_entry_matches(
+            &entry,
+            "current_database",
+            Some(HistoryStatus::Success)
+        ));
+        assert!(!history_entry_matches(
+            &entry,
+            "current_database",
+            Some(HistoryStatus::Failed)
+        ));
+        assert!(!history_entry_matches(
+            &entry,
+            "not found",
+            Some(HistoryStatus::Success)
+        ));
+    }
+
+    #[test]
+    fn connection_error_guidance_redacts_the_entered_password() {
+        let message = format_connection_error(
+            "authentication: invalid password secret-value",
+            Some("secret-value"),
+        );
+        assert!(message.contains("Authentication failed"));
+        assert!(message.contains("[redacted]"));
+        assert!(!message.contains("secret-value"));
+    }
+
     fn session(
         pid: i32,
         state: Option<&str>,
@@ -4028,6 +4731,7 @@ mod tests {
             wait_event: None,
             query: None,
             duration_ms: None,
+            transaction_duration_ms: None,
             blocked_by_pids,
         }
     }

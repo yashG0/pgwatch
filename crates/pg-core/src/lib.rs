@@ -220,6 +220,48 @@ pub struct IndexInfo {
     pub is_primary: bool,
     pub columns: String,
     pub access_method: String,
+    pub scans: i64,
+    pub tuples_read: i64,
+    pub tuples_fetched: i64,
+    pub size_bytes: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExplainPlan {
+    pub root: ExplainPlanNode,
+    pub planning_time_ms: Option<f64>,
+    pub execution_time_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExplainPlanNode {
+    pub node_type: String,
+    pub relation_name: Option<String>,
+    pub alias: Option<String>,
+    pub join_type: Option<String>,
+    pub estimated_rows: Option<f64>,
+    pub actual_rows: Option<f64>,
+    pub total_cost: Option<f64>,
+    pub actual_total_time_ms: Option<f64>,
+    pub actual_loops: Option<f64>,
+    pub shared_hit_blocks: Option<i64>,
+    pub shared_read_blocks: Option<i64>,
+    pub children: Vec<ExplainPlanNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabasePerformanceOverview {
+    pub database_size_bytes: i64,
+    pub connections: i64,
+    pub active_queries: i64,
+    pub long_running_transactions: i64,
+    pub user_tables: i64,
+    pub estimated_table_rows: i64,
+    pub sequential_table_scans: i64,
+    pub index_table_scans: i64,
+    pub user_indexes: i64,
+    pub zero_scan_indexes: i64,
+    pub stats_reset_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,6 +274,7 @@ pub struct ActiveSessionInfo {
     pub wait_event: Option<String>,
     pub query: Option<String>,
     pub duration_ms: Option<i64>,
+    pub transaction_duration_ms: Option<i64>,
     pub blocked_by_pids: Vec<i32>,
 }
 
@@ -454,19 +497,124 @@ impl PgSession {
         })
     }
 
+    pub fn database_performance_overview_blocking(
+        &self,
+    ) -> Result<DatabasePerformanceOverview, String> {
+        let guard = self
+            .try_begin_monitor_refresh()
+            .ok_or_else(|| "A monitoring refresh is already in progress.".to_string())?;
+        if !Arc::ptr_eq(&self.monitor_refresh_gate, &guard.gate) {
+            return Err("The monitoring refresh guard belongs to a different session.".into());
+        }
+        let monitor_connection = Arc::clone(&self.monitor_connection);
+        let mut cfg = self.connection_config.clone();
+        cfg.read_only = true;
+        let password = self.password.clone();
+        runtime()?.block_on(async move {
+            let mut monitor = monitor_connection.lock().await;
+            let connection_failed = monitor
+                .events
+                .as_ref()
+                .is_some_and(|events| events.has_changed().unwrap_or(true));
+            if monitor.client.is_none() || connection_failed {
+                monitor.client.take();
+                monitor.events.take();
+                let (client, events) =
+                    connect_postgres_with_events(&cfg, password.as_deref(), "monitoring")
+                        .await
+                        .map_err(|error| {
+                            format!(
+                                "{}: monitoring-only: connection unavailable: {error}",
+                                error.category()
+                            )
+                        })?;
+                monitor.client = Some(client);
+                monitor.events = Some(events);
+            }
+
+            let client = monitor
+                .client
+                .as_ref()
+                .expect("monitor client is connected");
+            let row = client
+                .query_one(
+                    "SELECT
+                        pg_database_size(current_database())::bigint,
+                        (SELECT count(*)::bigint
+                         FROM pg_stat_activity
+                         WHERE datname = current_database()),
+                        (SELECT count(*)::bigint
+                         FROM pg_stat_activity
+                         WHERE datname = current_database() AND state = 'active'),
+                        (SELECT count(*)::bigint
+                         FROM pg_stat_activity
+                         WHERE datname = current_database()
+                           AND xact_start < statement_timestamp() - interval '5 minutes'),
+                        (SELECT count(*)::bigint FROM pg_stat_user_tables),
+                        (SELECT COALESCE(sum(GREATEST(c.reltuples, 0)::numeric), 0)::bigint
+                         FROM pg_class c
+                         JOIN pg_namespace n ON n.oid = c.relnamespace
+                         WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+                           AND n.nspname NOT LIKE 'pg_toast%'
+                           AND c.relkind IN ('r', 'm', 'p')),
+                        (SELECT COALESCE(sum(seq_scan), 0)::bigint
+                         FROM pg_stat_user_tables),
+                        (SELECT COALESCE(sum(idx_scan), 0)::bigint
+                         FROM pg_stat_user_tables),
+                        (SELECT count(*)::bigint FROM pg_stat_user_indexes),
+                        (SELECT count(*)::bigint
+                         FROM pg_stat_user_indexes WHERE idx_scan = 0),
+                        (SELECT stats_reset::text
+                         FROM pg_stat_database
+                         WHERE datname = current_database())",
+                    &[],
+                )
+                .await
+                .map_err(|error| {
+                    let error = PgCoreError::Postgres(error);
+                    format!(
+                        "{}: monitoring-only: performance query failed: {error}",
+                        error.category()
+                    )
+                })?;
+            Ok(DatabasePerformanceOverview {
+                database_size_bytes: row.get(0),
+                connections: row.get(1),
+                active_queries: row.get(2),
+                long_running_transactions: row.get(3),
+                user_tables: row.get(4),
+                estimated_table_rows: row.get(5),
+                sequential_table_scans: row.get(6),
+                index_table_scans: row.get(7),
+                user_indexes: row.get(8),
+                zero_scan_indexes: row.get(9),
+                stats_reset_at: row.get(10),
+            })
+        })
+    }
+
     pub fn execute_text_query_blocking(&self, sql: &str) -> Result<TextResultSet, String> {
+        self.execute_text_query_with_limit_blocking(sql, GRID_MAX_ROWS)
+    }
+
+    pub fn execute_text_query_with_limit_blocking(
+        &self,
+        sql: &str,
+        max_rows: usize,
+    ) -> Result<TextResultSet, String> {
         let client = Arc::clone(&self.client);
         let sql = sql.to_string();
+        let max_rows = max_rows.clamp(1, GRID_MAX_ROWS);
         runtime()?.block_on(async move {
             let guard = client.lock().await;
-            execute_simple_text_query(&guard, &sql, GRID_MAX_ROWS)
+            execute_simple_text_query(&guard, &sql, max_rows)
                 .await
                 .map_err(|error| error.classified_message())
         })
     }
 
     /// Runs EXPLAIN on a separate connection so it cannot change the user's transaction.
-    pub fn run_explain_analyze_blocking(&self, sql: &str) -> Result<Vec<String>, String> {
+    pub fn run_explain_analyze_blocking(&self, sql: &str) -> Result<ExplainPlan, String> {
         let cfg = self.connection_config.clone();
         let password = self.password.clone();
         let explain_lock = Arc::clone(&self.explain_lock);
@@ -744,30 +892,99 @@ pub async fn execute_simple_text_query(
     })
 }
 
-/// Runs `EXPLAIN (ANALYZE, BUFFERS)` inside a `BEGIN READ ONLY ... ROLLBACK`
-/// transaction so any mutating DML fails loudly and never commits.
-pub async fn run_explain_analyze(client: &Client, sql: &str) -> Result<Vec<String>, PgCoreError> {
+fn parse_explain_node(value: &serde_json::Value) -> Result<ExplainPlanNode, PgCoreError> {
+    let node_type = value
+        .get("Node Type")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| PgCoreError::SqlParse("EXPLAIN plan is missing Node Type".into()))?
+        .to_string();
+    let children = value
+        .get("Plans")
+        .and_then(serde_json::Value::as_array)
+        .map(|plans| plans.iter().map(parse_explain_node).collect())
+        .transpose()?
+        .unwrap_or_default();
+
+    Ok(ExplainPlanNode {
+        node_type,
+        relation_name: value
+            .get("Relation Name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        alias: value
+            .get("Alias")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        join_type: value
+            .get("Join Type")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        estimated_rows: value.get("Plan Rows").and_then(serde_json::Value::as_f64),
+        actual_rows: value.get("Actual Rows").and_then(serde_json::Value::as_f64),
+        total_cost: value.get("Total Cost").and_then(serde_json::Value::as_f64),
+        actual_total_time_ms: value
+            .get("Actual Total Time")
+            .and_then(serde_json::Value::as_f64),
+        actual_loops: value
+            .get("Actual Loops")
+            .and_then(serde_json::Value::as_f64),
+        shared_hit_blocks: value
+            .get("Shared Hit Blocks")
+            .and_then(serde_json::Value::as_i64),
+        shared_read_blocks: value
+            .get("Shared Read Blocks")
+            .and_then(serde_json::Value::as_i64),
+        children,
+    })
+}
+
+pub fn parse_explain_plan(json: &str) -> Result<ExplainPlan, PgCoreError> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|error| PgCoreError::SqlParse(error.to_string()))?;
+    let root = value
+        .as_array()
+        .and_then(|plans| plans.first())
+        .ok_or_else(|| PgCoreError::SqlParse("EXPLAIN plan JSON is empty".into()))?;
+    let plan = root
+        .get("Plan")
+        .ok_or_else(|| PgCoreError::SqlParse("EXPLAIN plan JSON is missing Plan".into()))?;
+
+    Ok(ExplainPlan {
+        root: parse_explain_node(plan)?,
+        planning_time_ms: root
+            .get("Planning Time")
+            .and_then(serde_json::Value::as_f64),
+        execution_time_ms: root
+            .get("Execution Time")
+            .and_then(serde_json::Value::as_f64),
+    })
+}
+
+/// Runs `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` in a read-only transaction.
+pub async fn run_explain_analyze(client: &Client, sql: &str) -> Result<ExplainPlan, PgCoreError> {
     let trimmed = sql.trim().trim_end_matches(';').trim();
     if trimmed.is_empty() {
         return Err(PgCoreError::EmptyQuery);
     }
 
     client.batch_execute("BEGIN READ ONLY").await?;
-    let explain_sql = format!("EXPLAIN (ANALYZE, BUFFERS) {trimmed}");
+    let explain_sql = format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {trimmed}");
     let res = client.simple_query(&explain_sql).await;
     let _ = client.batch_execute("ROLLBACK").await;
 
     let messages = res?;
-    let mut lines = Vec::new();
+    let mut json = None;
     for msg in messages {
         if let SimpleQueryMessage::Row(row) = msg {
             if let Some(line) = row.get(0) {
-                lines.push(line.to_string());
+                json = Some(line.to_string());
             }
         }
     }
 
-    Ok(lines)
+    parse_explain_plan(
+        &json.ok_or_else(|| PgCoreError::SqlParse("EXPLAIN returned no plan data".into()))?,
+    )
 }
 
 fn qualified_relation_identifier(schema: &str, relation: &str) -> String {
@@ -953,12 +1170,17 @@ pub async fn list_indexes(
                     ),
                     ', '
                 ) AS indexed_columns,
-                am.amname
+                am.amname,
+                COALESCE(s.idx_scan, 0)::bigint,
+                COALESCE(s.idx_tup_read, 0)::bigint,
+                COALESCE(s.idx_tup_fetch, 0)::bigint,
+                pg_relation_size(i.indexrelid)::bigint
              FROM pg_index i
              JOIN pg_class tc ON tc.oid = i.indrelid
              JOIN pg_namespace n ON n.oid = tc.relnamespace
              JOIN pg_class ic ON ic.oid = i.indexrelid
              JOIN pg_am am ON am.oid = ic.relam
+             LEFT JOIN pg_stat_user_indexes s ON s.indexrelid = i.indexrelid
              WHERE n.nspname = $1
                AND tc.relname = $2
              ORDER BY ic.relname",
@@ -975,6 +1197,10 @@ pub async fn list_indexes(
             is_primary: r.get(3),
             columns: r.get(4),
             access_method: r.get(5),
+            scans: r.get(6),
+            tuples_read: r.get(7),
+            tuples_fetched: r.get(8),
+            size_bytes: r.get(9),
         })
         .collect())
 }
@@ -993,6 +1219,11 @@ pub async fn list_active_sessions(client: &Client) -> Result<Vec<ActiveSessionIn
                 CASE
                     WHEN state = 'active' AND query_start IS NOT NULL
                     THEN (EXTRACT(EPOCH FROM (statement_timestamp() - query_start)) * 1000)::bigint
+                    ELSE NULL
+                END,
+                CASE
+                    WHEN xact_start IS NOT NULL
+                    THEN (EXTRACT(EPOCH FROM (statement_timestamp() - xact_start)) * 1000)::bigint
                     ELSE NULL
                 END,
                 COALESCE(pg_blocking_pids(pid), '{}'::int[])
@@ -1015,7 +1246,8 @@ pub async fn list_active_sessions(client: &Client) -> Result<Vec<ActiveSessionIn
             wait_event: r.get(5),
             query: r.get(6),
             duration_ms: r.get(7),
-            blocked_by_pids: r.get(8),
+            transaction_duration_ms: r.get(8),
+            blocked_by_pids: r.get(9),
         })
         .collect())
 }
@@ -1180,6 +1412,55 @@ mod tests {
             qualified_relation_identifier("odd\"schema", "table.name"),
             "\"odd\"\"schema\".\"table.name\""
         );
+    }
+
+    #[test]
+    fn parses_nested_explain_json_with_estimated_and_actual_metrics() {
+        let json = r#"[{
+            "Planning Time": 0.41,
+            "Execution Time": 2.73,
+            "Plan": {
+                "Node Type": "Hash Join",
+                "Join Type": "Inner",
+                "Plan Rows": 12,
+                "Actual Rows": 10,
+                "Total Cost": 25.0,
+                "Actual Total Time": 2.1,
+                "Actual Loops": 1,
+                "Plans": [{
+                    "Node Type": "Seq Scan",
+                    "Relation Name": "orders",
+                    "Alias": "o",
+                    "Plan Rows": 40,
+                    "Actual Rows": 32,
+                    "Total Cost": 8.0,
+                    "Actual Total Time": 0.7,
+                    "Actual Loops": 1,
+                    "Shared Hit Blocks": 4,
+                    "Shared Read Blocks": 1
+                }]
+            }
+        }]"#;
+
+        let plan = parse_explain_plan(json).unwrap();
+        assert_eq!(plan.planning_time_ms, Some(0.41));
+        assert_eq!(plan.execution_time_ms, Some(2.73));
+        assert_eq!(plan.root.node_type, "Hash Join");
+        assert_eq!(plan.root.join_type.as_deref(), Some("Inner"));
+        assert_eq!(plan.root.estimated_rows, Some(12.0));
+        assert_eq!(plan.root.actual_rows, Some(10.0));
+        assert_eq!(
+            plan.root.children[0].relation_name.as_deref(),
+            Some("orders")
+        );
+        assert_eq!(plan.root.children[0].shared_read_blocks, Some(1));
+    }
+
+    #[test]
+    fn rejects_invalid_explain_json_shapes() {
+        assert!(parse_explain_plan("not json").is_err());
+        assert!(parse_explain_plan("[]").is_err());
+        assert!(parse_explain_plan(r#"[{"Plan":{"Plan Rows":1}}]"#).is_err());
     }
 
     #[test]

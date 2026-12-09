@@ -26,7 +26,11 @@ use gettextrs::gettext;
 use gtk::{gio, glib};
 
 use crate::config::VERSION;
-use crate::settings::{self, AppSettings, AppTheme};
+use crate::settings::{
+    self, AppSettings, AppTheme, DEFAULT_EDITOR_FONT_SIZE, DEFAULT_RESULT_ROW_LIMIT,
+    MAX_MONITOR_REFRESH_SECONDS, MAX_RESULT_ROW_LIMIT, MIN_MONITOR_REFRESH_SECONDS,
+    MIN_RESULT_ROW_LIMIT,
+};
 use crate::PgwatchWindow;
 
 mod imp {
@@ -114,7 +118,7 @@ impl PgwatchApplication {
         let dialog = adw::PreferencesDialog::builder()
             .title("Preferences")
             .content_width(580)
-            .content_height(460)
+            .content_height(560)
             .build();
 
         let page = adw::PreferencesPage::builder()
@@ -122,16 +126,15 @@ impl PgwatchApplication {
             .icon_name("preferences-system-symbolic")
             .build();
 
-        // Appearance Group
         let appearance_group = adw::PreferencesGroup::builder()
             .title("Appearance")
-            .description("Switch between system, light, and dark modes immediately.")
+            .description("Choose how PgWatch follows your desktop theme.")
             .build();
 
         let theme_model = gtk::StringList::new(&["System", "Light", "Dark"]);
         let theme_row = adw::ComboRow::builder()
             .title("Theme")
-            .subtitle("Applies to window and SQL syntax colors")
+            .subtitle("System follows the desktop preference")
             .model(&theme_model)
             .selected(current.theme.to_index())
             .build();
@@ -150,15 +153,14 @@ impl PgwatchApplication {
         appearance_group.add(&theme_row);
         page.add(&appearance_group);
 
-        // SQL Editor Group
         let editor_group = adw::PreferencesGroup::builder()
             .title("SQL Editor")
-            .description("Configure JetBrains Mono font size in the query editor.")
+            .description("Adjust the SQL editor text size.")
             .build();
 
         let font_row = adw::SpinRow::with_range(10.0, 26.0, 1.0);
-        font_row.set_title("Font Size (px)");
-        font_row.set_subtitle("Default is 14 px");
+        font_row.set_title("Font size");
+        font_row.set_subtitle("Pixels");
         font_row.set_value(current.editor_font_size as f64);
 
         let app_for_font = self.clone();
@@ -175,11 +177,65 @@ impl PgwatchApplication {
         editor_group.add(&font_row);
         page.add(&editor_group);
 
-        // Reset Group
+        let results_group = adw::PreferencesGroup::builder()
+            .title("Results")
+            .description("Limit the number of rows retained and displayed for each query.")
+            .build();
+        let result_limit_row = adw::SpinRow::with_range(
+            MIN_RESULT_ROW_LIMIT as f64,
+            MAX_RESULT_ROW_LIMIT as f64,
+            100.0,
+        );
+        result_limit_row.set_title("Maximum result rows");
+        result_limit_row.set_value(current.result_row_limit as f64);
+
+        let app_for_limit = self.clone();
+        result_limit_row.connect_value_notify(move |row| {
+            let mut s = app_for_limit.imp().settings.borrow().clone();
+            s.result_row_limit = row.value().round() as u32;
+            if let Err(err) = settings::save_settings(&s) {
+                eprintln!("PgWatch settings could not be saved: {err}");
+            }
+            *app_for_limit.imp().settings.borrow_mut() = s;
+        });
+        results_group.add(&result_limit_row);
+        page.add(&results_group);
+
+        let monitoring_group = adw::PreferencesGroup::builder()
+            .title("Monitoring")
+            .description("Set the automatic refresh interval for Sessions & Locks.")
+            .build();
+        let refresh_row = adw::SpinRow::with_range(
+            MIN_MONITOR_REFRESH_SECONDS as f64,
+            MAX_MONITOR_REFRESH_SECONDS as f64,
+            1.0,
+        );
+        refresh_row.set_title("Refresh interval");
+        refresh_row.set_subtitle("Seconds");
+        refresh_row.set_value(current.monitor_refresh_seconds as f64);
+
+        let app_for_refresh = self.clone();
+        refresh_row.connect_value_notify(move |row| {
+            let mut s = app_for_refresh.imp().settings.borrow().clone();
+            s.monitor_refresh_seconds = row.value().round() as u32;
+            let refresh_seconds = s.monitor_refresh_seconds;
+            if let Err(err) = settings::save_settings(&s) {
+                eprintln!("PgWatch settings could not be saved: {err}");
+            }
+            *app_for_refresh.imp().settings.borrow_mut() = s;
+            if let Some(window) = app_for_refresh.active_window() {
+                if let Ok(window) = window.downcast::<PgwatchWindow>() {
+                    window.apply_monitor_refresh_setting(refresh_seconds);
+                }
+            }
+        });
+        monitoring_group.add(&refresh_row);
+        page.add(&monitoring_group);
+
         let reset_group = adw::PreferencesGroup::builder().build();
         let reset_row = adw::ActionRow::builder()
-            .title("Reset Editor & Theme Defaults")
-            .subtitle("Restore System theme and 14 px editor font size")
+            .title("Reset preferences")
+            .subtitle("Restore the default appearance, editor, results, and monitoring settings")
             .activatable(true)
             .build();
         let reset_icon = gtk::Image::from_icon_name("edit-undo-symbolic");
@@ -189,10 +245,14 @@ impl PgwatchApplication {
         let app_for_reset = self.clone();
         let theme_row_reset = theme_row.clone();
         let font_row_reset = font_row.clone();
+        let result_limit_reset = result_limit_row.clone();
+        let refresh_reset = refresh_row.clone();
         reset_row.connect_activated(move |_| {
             let mut s = app_for_reset.imp().settings.borrow().clone();
             s.theme = AppTheme::System;
-            s.editor_font_size = 14;
+            s.editor_font_size = DEFAULT_EDITOR_FONT_SIZE;
+            s.result_row_limit = DEFAULT_RESULT_ROW_LIMIT;
+            s.monitor_refresh_seconds = settings::DEFAULT_MONITOR_REFRESH_SECONDS;
             settings::apply_all(&s);
             if let Err(err) = settings::save_settings(&s) {
                 eprintln!("PgWatch settings could not be saved: {err}");
@@ -200,7 +260,14 @@ impl PgwatchApplication {
             *app_for_reset.imp().settings.borrow_mut() = s;
 
             theme_row_reset.set_selected(0);
-            font_row_reset.set_value(14.0);
+            font_row_reset.set_value(DEFAULT_EDITOR_FONT_SIZE as f64);
+            result_limit_reset.set_value(DEFAULT_RESULT_ROW_LIMIT as f64);
+            refresh_reset.set_value(settings::DEFAULT_MONITOR_REFRESH_SECONDS as f64);
+            if let Some(window) = app_for_reset.active_window() {
+                if let Ok(window) = window.downcast::<PgwatchWindow>() {
+                    window.apply_monitor_refresh_setting(settings::DEFAULT_MONITOR_REFRESH_SECONDS);
+                }
+            }
         });
 
         reset_group.add(&reset_row);
