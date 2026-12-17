@@ -1677,6 +1677,9 @@ mod imp {
                 &self.sql_line_numbers,
                 self.sql_catalog.clone(),
             );
+            let editor_settings = load_settings();
+            obj.apply_editor_line_numbers(editor_settings.editor_line_numbers);
+            obj.apply_editor_word_wrap(editor_settings.editor_word_wrap);
             let font_zoom_scroll =
                 gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
             font_zoom_scroll.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -2397,9 +2400,29 @@ impl PgwatchWindow {
         }
         settings.editor_font_size = next_size;
         crate::settings::apply_editor_font(settings.editor_font_family, next_size);
+        self.imp().sql_line_numbers.queue_draw();
         if let Err(error) = crate::settings::save_settings(&settings) {
             eprintln!("PgWatch editor font preference could not be saved: {error}");
         }
+    }
+
+    pub fn apply_editor_line_numbers(&self, enabled: bool) {
+        let imp = self.imp();
+        imp.sql_line_numbers.set_visible(enabled);
+        imp.sql_text_view
+            .set_left_margin(if enabled { 58 } else { 14 });
+    }
+
+    pub fn apply_editor_word_wrap(&self, enabled: bool) {
+        self.imp().sql_text_view.set_wrap_mode(if enabled {
+            gtk::WrapMode::WordChar
+        } else {
+            gtk::WrapMode::None
+        });
+    }
+
+    pub fn refresh_editor_gutter(&self) {
+        self.imp().sql_line_numbers.queue_draw();
     }
 
     fn setup_sessions_table(&self) {

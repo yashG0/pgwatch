@@ -711,14 +711,15 @@ fn draw_line_numbers(
     height: i32,
 ) {
     let visible = text_view.visible_rect();
-    let mut iter = text_view
+    let buffer = text_view.buffer();
+    let visible_iter = text_view
         .iter_at_location(visible.x(), visible.y())
-        .unwrap_or_else(|| text_view.buffer().start_iter());
-    iter.set_line_offset(0);
+        .unwrap_or_else(|| buffer.start_iter());
+    let first_line = visible_iter.line().saturating_sub(1);
 
     let active_line = text_view
         .buffer()
-        .iter_at_mark(&text_view.buffer().get_insert())
+        .iter_at_mark(&buffer.get_insert())
         .line();
     let style_manager = adw::StyleManager::default();
     let foreground = if style_manager.is_dark() {
@@ -746,8 +747,10 @@ fn draw_line_numbers(
     let line_number_font_size = font_size * 0.86;
     context.set_font_size(line_number_font_size);
 
-    loop {
-        let line = iter.line();
+    for line in first_line..buffer.line_count() {
+        let Some(iter) = buffer.iter_at_line(line) else {
+            continue;
+        };
         let rect = text_view.iter_location(&iter);
         let (_, y) = text_view.buffer_to_window_coords(gtk::TextWindowType::Widget, 0, rect.y());
         if y + rect.height() >= 0 && y <= height {
@@ -770,7 +773,7 @@ fn draw_line_numbers(
             );
             let _ = context.show_text(&label);
         }
-        if y > height || !iter.forward_line() {
+        if y > height {
             break;
         }
     }

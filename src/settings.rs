@@ -147,6 +147,8 @@ pub struct AppSettings {
     pub theme: AppTheme,
     pub editor_font_family: EditorFontFamily,
     pub editor_font_size: u32,
+    pub editor_line_numbers: bool,
+    pub editor_word_wrap: bool,
     pub result_row_limit: u32,
     pub monitor_refresh_seconds: u32,
     pub saved_connection: SavedConnection,
@@ -158,6 +160,8 @@ impl Default for AppSettings {
             theme: AppTheme::System,
             editor_font_family: EditorFontFamily::SystemMonospace,
             editor_font_size: DEFAULT_EDITOR_FONT_SIZE,
+            editor_line_numbers: true,
+            editor_word_wrap: false,
             result_row_limit: DEFAULT_RESULT_ROW_LIMIT,
             monitor_refresh_seconds: DEFAULT_MONITOR_REFRESH_SECONDS,
             saved_connection: SavedConnection::default(),
@@ -235,6 +239,12 @@ fn parse_settings(content: &str) -> AppSettings {
                     settings.editor_font_size = sz.clamp(10, 26);
                 }
             }
+            "editor_line_numbers" => {
+                settings.editor_line_numbers = val.trim() == "true" || val.trim() == "1";
+            }
+            "editor_word_wrap" => {
+                settings.editor_word_wrap = val.trim() == "true" || val.trim() == "1";
+            }
             "result_row_limit" => {
                 if let Ok(limit) = val.trim().parse::<u32>() {
                     settings.result_row_limit =
@@ -294,10 +304,12 @@ fn settings_body(settings: &AppSettings, legacy_password: Option<&str>) -> Strin
     let pw_str = legacy_password.unwrap_or("");
 
     format!(
-        "theme={}\neditor_font_family={}\neditor_font_size={}\nresult_row_limit={}\nmonitor_refresh_seconds={}\nconn_name={}\nconn_host={}\nconn_port={}\nconn_db={}\nconn_user={}\nconn_ssl={}\nconn_read_only={}\nremember_password={}\nconn_password={}\n",
+        "theme={}\neditor_font_family={}\neditor_font_size={}\neditor_line_numbers={}\neditor_word_wrap={}\nresult_row_limit={}\nmonitor_refresh_seconds={}\nconn_name={}\nconn_host={}\nconn_port={}\nconn_db={}\nconn_user={}\nconn_ssl={}\nconn_read_only={}\nremember_password={}\nconn_password={}\n",
         settings.theme.as_str(),
         settings.editor_font_family.as_str(),
         settings.editor_font_size.clamp(10, 26),
+        settings.editor_line_numbers,
+        settings.editor_word_wrap,
         settings
             .result_row_limit
             .clamp(MIN_RESULT_ROW_LIMIT, MAX_RESULT_ROW_LIMIT),

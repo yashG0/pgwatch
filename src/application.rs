@@ -126,6 +126,18 @@ impl PgwatchApplication {
             .title("General")
             .icon_name("preferences-system-symbolic")
             .build();
+        let editor_page = adw::PreferencesPage::builder()
+            .title("SQL Editor")
+            .icon_name("accessories-text-editor-symbolic")
+            .build();
+        let results_page = adw::PreferencesPage::builder()
+            .title("Results")
+            .icon_name("view-list-symbolic")
+            .build();
+        let monitoring_page = adw::PreferencesPage::builder()
+            .title("Monitoring")
+            .icon_name("utilities-system-monitor-symbolic")
+            .build();
 
         let appearance_group = adw::PreferencesGroup::builder()
             .title("Appearance")
@@ -156,9 +168,7 @@ impl PgwatchApplication {
 
         let editor_group = adw::PreferencesGroup::builder()
             .title("SQL Editor")
-            .description(
-                "Choose the editor font and size. Use Ctrl+Plus/Minus or Ctrl+scroll wheel in the editor.",
-            )
+            .description("Choose the editor font, layout, and text size.")
             .build();
 
         let font_family_model = gtk::StringList::new(&[
@@ -182,6 +192,11 @@ impl PgwatchApplication {
                 eprintln!("PgWatch settings could not be saved: {err}");
             }
             *app_for_font_family.imp().settings.borrow_mut() = s;
+            if let Some(window) = app_for_font_family.active_window() {
+                if let Ok(window) = window.downcast::<PgwatchWindow>() {
+                    window.refresh_editor_gutter();
+                }
+            }
         });
 
         let font_row = adw::SpinRow::with_range(10.0, 26.0, 1.0);
@@ -198,11 +213,58 @@ impl PgwatchApplication {
                 eprintln!("PgWatch settings could not be saved: {err}");
             }
             *app_for_font.imp().settings.borrow_mut() = s;
+            if let Some(window) = app_for_font.active_window() {
+                if let Ok(window) = window.downcast::<PgwatchWindow>() {
+                    window.refresh_editor_gutter();
+                }
+            }
         });
 
         editor_group.add(&font_family_row);
         editor_group.add(&font_row);
-        page.add(&editor_group);
+
+        let line_numbers_row = adw::SwitchRow::builder()
+            .title("Show line numbers")
+            .subtitle("Keep line numbers visible beside the SQL text.")
+            .active(current.editor_line_numbers)
+            .build();
+        let app_for_line_numbers = self.clone();
+        line_numbers_row.connect_active_notify(move |row| {
+            let mut s = app_for_line_numbers.imp().settings.borrow().clone();
+            s.editor_line_numbers = row.is_active();
+            if let Err(err) = settings::save_settings(&s) {
+                eprintln!("PgWatch settings could not be saved: {err}");
+            }
+            *app_for_line_numbers.imp().settings.borrow_mut() = s;
+            if let Some(window) = app_for_line_numbers.active_window() {
+                if let Ok(window) = window.downcast::<PgwatchWindow>() {
+                    window.apply_editor_line_numbers(row.is_active());
+                }
+            }
+        });
+
+        let word_wrap_row = adw::SwitchRow::builder()
+            .title("Wrap long lines")
+            .subtitle("Wrap long SQL lines instead of scrolling horizontally.")
+            .active(current.editor_word_wrap)
+            .build();
+        let app_for_word_wrap = self.clone();
+        word_wrap_row.connect_active_notify(move |row| {
+            let mut s = app_for_word_wrap.imp().settings.borrow().clone();
+            s.editor_word_wrap = row.is_active();
+            if let Err(err) = settings::save_settings(&s) {
+                eprintln!("PgWatch settings could not be saved: {err}");
+            }
+            *app_for_word_wrap.imp().settings.borrow_mut() = s;
+            if let Some(window) = app_for_word_wrap.active_window() {
+                if let Ok(window) = window.downcast::<PgwatchWindow>() {
+                    window.apply_editor_word_wrap(row.is_active());
+                }
+            }
+        });
+        editor_group.add(&line_numbers_row);
+        editor_group.add(&word_wrap_row);
+        editor_page.add(&editor_group);
 
         let results_group = adw::PreferencesGroup::builder()
             .title("Results")
@@ -226,7 +288,7 @@ impl PgwatchApplication {
             *app_for_limit.imp().settings.borrow_mut() = s;
         });
         results_group.add(&result_limit_row);
-        page.add(&results_group);
+        results_page.add(&results_group);
 
         let monitoring_group = adw::PreferencesGroup::builder()
             .title("Monitoring")
@@ -257,7 +319,7 @@ impl PgwatchApplication {
             }
         });
         monitoring_group.add(&refresh_row);
-        page.add(&monitoring_group);
+        monitoring_page.add(&monitoring_group);
 
         let reset_group = adw::PreferencesGroup::builder().build();
         let reset_row = adw::ActionRow::builder()
@@ -273,6 +335,8 @@ impl PgwatchApplication {
         let theme_row_reset = theme_row.clone();
         let font_row_reset = font_row.clone();
         let font_family_row_reset = font_family_row.clone();
+        let line_numbers_row_reset = line_numbers_row.clone();
+        let word_wrap_row_reset = word_wrap_row.clone();
         let result_limit_reset = result_limit_row.clone();
         let refresh_reset = refresh_row.clone();
         reset_row.connect_activated(move |_| {
@@ -280,6 +344,8 @@ impl PgwatchApplication {
             s.theme = AppTheme::System;
             s.editor_font_family = EditorFontFamily::SystemMonospace;
             s.editor_font_size = DEFAULT_EDITOR_FONT_SIZE;
+            s.editor_line_numbers = true;
+            s.editor_word_wrap = false;
             s.result_row_limit = DEFAULT_RESULT_ROW_LIMIT;
             s.monitor_refresh_seconds = settings::DEFAULT_MONITOR_REFRESH_SECONDS;
             settings::apply_all(&s);
@@ -291,11 +357,15 @@ impl PgwatchApplication {
             theme_row_reset.set_selected(0);
             font_family_row_reset.set_selected(EditorFontFamily::SystemMonospace.to_index());
             font_row_reset.set_value(DEFAULT_EDITOR_FONT_SIZE as f64);
+            line_numbers_row_reset.set_active(true);
+            word_wrap_row_reset.set_active(false);
             result_limit_reset.set_value(DEFAULT_RESULT_ROW_LIMIT as f64);
             refresh_reset.set_value(settings::DEFAULT_MONITOR_REFRESH_SECONDS as f64);
             if let Some(window) = app_for_reset.active_window() {
                 if let Ok(window) = window.downcast::<PgwatchWindow>() {
                     window.apply_monitor_refresh_setting(settings::DEFAULT_MONITOR_REFRESH_SECONDS);
+                    window.apply_editor_line_numbers(true);
+                    window.apply_editor_word_wrap(false);
                 }
             }
         });
@@ -304,6 +374,9 @@ impl PgwatchApplication {
         page.add(&reset_group);
 
         dialog.add(&page);
+        dialog.add(&editor_page);
+        dialog.add(&results_page);
+        dialog.add(&monitoring_page);
         dialog.present(Some(&window));
     }
 
