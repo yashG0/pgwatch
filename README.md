@@ -8,7 +8,7 @@
   <p>Explore databases, write SQL, inspect query plans, monitor sessions and locks, and understand PostgreSQL performance.</p>
 
   <p>
-    <img src="https://img.shields.io/badge/Version-1.2.0-blue" alt="Version 1.2.0" />
+    <img src="https://img.shields.io/badge/Version-1.3.0-blue" alt="Version 1.3.0" />
     <img src="https://img.shields.io/badge/Rust-Edition%202024-orange?logo=rust" alt="Rust" />
     <img src="https://img.shields.io/badge/PostgreSQL-tokio--postgres-336791?logo=postgresql&logoColor=white" alt="PostgreSQL" />
     <img src="https://img.shields.io/badge/GTK-4-4A86CF?logo=gtk" alt="GTK 4" />

@@ -39,6 +39,18 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.3.0" date="2026-12-17">
+      <description>
+        <p>
+          Improves SQL result handling with bounded row retention, correct
+          metadata for empty results, affected-row reporting, and clearer
+          PostgreSQL errors. Expands destructive-query safeguards and refines
+          the SQL editor, preferences, results, performance, and session views.
+          Adds configurable editor fonts and zoom controls with improved theme
+          support.
+        </p>
+      </description>
+    </release>
     <release version="1.2.0" date="2026-12-09">
       <description>
         <p>
