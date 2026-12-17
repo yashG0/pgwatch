@@ -427,7 +427,7 @@ pub fn apply_theme(theme: AppTheme) {
 pub fn apply_editor_font(family: EditorFontFamily, size_px: u32) {
     let size = size_px.clamp(10, 26);
     let css = format!(
-        "textview.pg-editor-view, textview.pg-editor-view text {{ font-family: {}; font-size: {size}px; }}",
+        "textview.pg-editor-view, textview.pg-editor-view text, list.pg-comp-list > row, .pg-comp-badge {{ font-family: {}; }} textview.pg-editor-view, textview.pg-editor-view text {{ font-size: {size}px; }}",
         family.css_family()
     );
 

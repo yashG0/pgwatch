@@ -28,7 +28,7 @@ list.pg-comp-list > row {
     padding: 3px 8px;
     margin: 1px 0;
     border-radius: 5px;
-    font-family: "JetBrains Mono", monospace;
+    font-family: monospace;
     font-size: 13px;
 }
 list.pg-comp-list > row:hover {
@@ -49,25 +49,25 @@ list.pg-comp-list > row:selected {
     min-height: 18px;
     padding: 0 4px;
     border-radius: 4px;
-    font-family: "JetBrains Mono", monospace;
+    font-family: monospace;
     font-size: 11px;
     font-weight: 700;
 }
 .pg-comp-badge-keyword {
-    background-color: color-mix(in srgb, #3584e4 24%, transparent);
-    color: #78aeed;
+    background-color: color-mix(in srgb, @accent_bg_color 18%, transparent);
+    color: @accent_color;
 }
 .pg-comp-badge-table {
-    background-color: color-mix(in srgb, #2ec27e 24%, transparent);
-    color: #57e389;
+    background-color: color-mix(in srgb, @success_bg_color 18%, transparent);
+    color: @success_color;
 }
 .pg-comp-badge-schema {
-    background-color: color-mix(in srgb, #e5a50a 24%, transparent);
-    color: #f8e45c;
+    background-color: color-mix(in srgb, @warning_bg_color 20%, transparent);
+    color: @warning_color;
 }
 .pg-comp-badge-func {
-    background-color: color-mix(in srgb, #9141ac 24%, transparent);
-    color: #dc8add;
+    background-color: alpha(@view_fg_color, 0.08);
+    color: @view_fg_color;
 }
 .pg-comp-kind {
     font-size: 11px;
@@ -301,9 +301,17 @@ pub fn attach_sql_editor(
     // Update syntax palette automatically when switching between Light and Dark themes.
     let buf_for_theme = buffer.clone();
     let line_numbers_for_theme = line_numbers.clone();
-    adw::StyleManager::default().connect_dark_notify(move |sm| {
+    let style_manager = adw::StyleManager::default();
+    style_manager.connect_dark_notify(move |sm| {
         apply_tag_palette(&buf_for_theme, sm.is_dark());
         line_numbers_for_theme.queue_draw();
+    });
+
+    let buf_for_accent = buffer.clone();
+    let line_numbers_for_accent = line_numbers.clone();
+    style_manager.connect_accent_color_rgba_notify(move |sm| {
+        apply_tag_palette(&buf_for_accent, sm.is_dark());
+        line_numbers_for_accent.queue_draw();
     });
 
     // Compact, left-aligned completion popover anchored under the current word.
@@ -712,24 +720,31 @@ fn draw_line_numbers(
         .buffer()
         .iter_at_mark(&text_view.buffer().get_insert())
         .line();
-    let (foreground, accent) = if adw::StyleManager::default().is_dark() {
-        (
-            gdk::RGBA::new(0.60, 0.60, 0.59, 1.0),
-            gdk::RGBA::new(0.47, 0.68, 0.93, 1.0),
-        )
+    let style_manager = adw::StyleManager::default();
+    let foreground = if style_manager.is_dark() {
+        gdk::RGBA::new(0.60, 0.60, 0.59, 1.0)
     } else {
-        (
-            gdk::RGBA::new(0.47, 0.46, 0.48, 1.0),
-            gdk::RGBA::new(0.11, 0.44, 0.85, 1.0),
-        )
+        gdk::RGBA::new(0.47, 0.46, 0.48, 1.0)
     };
+    let accent = style_manager.accent_color_rgba();
+
+    let font_description = text_view.pango_context().font_description();
+    let font_family = font_description
+        .as_ref()
+        .and_then(|description| description.family())
+        .unwrap_or_else(|| "monospace".into());
+    let font_size = font_description
+        .as_ref()
+        .map(|description| description.size() as f64 / pango::SCALE as f64)
+        .unwrap_or(14.0);
 
     context.select_font_face(
-        "monospace",
+        font_family.as_str(),
         gtk::cairo::FontSlant::Normal,
         gtk::cairo::FontWeight::Normal,
     );
-    context.set_font_size(12.0);
+    let line_number_font_size = font_size * 0.86;
+    context.set_font_size(line_number_font_size);
 
     loop {
         let line = iter.line();
@@ -748,7 +763,7 @@ fn draw_line_numbers(
                 alpha,
             );
             let label = (line + 1).to_string();
-            let text_width = label.chars().count() as f64 * 7.2;
+            let text_width = label.chars().count() as f64 * line_number_font_size * 0.6;
             context.move_to(
                 (f64::from(width) - text_width - 8.0).max(4.0),
                 f64::from(y + rect.height() - 4),
@@ -765,7 +780,6 @@ fn apply_tag_palette(buffer: &gtk::TextBuffer, is_dark: bool) {
     let table = buffer.tag_table();
     let palette: &[(&str, &str)] = if is_dark {
         &[
-            ("sql-keyword", "#78aeed"),
             ("sql-function", "#5bc8af"),
             ("sql-string", "#8ff0a4"),
             ("sql-number", "#ffa348"),
@@ -774,7 +788,6 @@ fn apply_tag_palette(buffer: &gtk::TextBuffer, is_dark: bool) {
         ]
     } else {
         &[
-            ("sql-keyword", "#1c71d8"),
             ("sql-function", "#007a7a"),
             ("sql-string", "#26a269"),
             ("sql-number", "#c64600"),
@@ -787,6 +800,11 @@ fn apply_tag_palette(buffer: &gtk::TextBuffer, is_dark: bool) {
         if let Some(tag) = table.lookup(name) {
             tag.set_foreground(Some(color));
         }
+    }
+
+    if let Some(tag) = table.lookup("sql-keyword") {
+        let accent = adw::StyleManager::default().accent_color_rgba();
+        tag.set_foreground_rgba(Some(&accent));
     }
 
     if let Some(tag) = table.lookup("sql-current-line") {

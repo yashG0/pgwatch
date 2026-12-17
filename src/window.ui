@@ -319,7 +319,7 @@
                                                           <object class="GtkTextView" id="sql_text_view">
                                                             <property name="monospace">True</property>
                                                             <property name="wrap-mode">none</property>
-                                                            <property name="tooltip-text" translatable="yes">SQL editor. Ctrl+Enter runs the query; Ctrl+Space opens completions; Ctrl++/Ctrl+- or Ctrl+mouse wheel changes font size.</property>
+                                                            <property name="tooltip-text" translatable="yes">SQL editor. Ctrl+Enter runs the query; Ctrl+Space opens completions; Ctrl+Plus/Minus or Ctrl+scroll wheel changes font size.</property>
                                                             <property name="top-margin">14</property>
                                                             <property name="bottom-margin">14</property>
                                                             <property name="left-margin">58</property>

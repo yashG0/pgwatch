@@ -119,7 +119,7 @@ impl PgwatchApplication {
         let dialog = adw::PreferencesDialog::builder()
             .title("Preferences")
             .content_width(580)
-            .content_height(560)
+            .content_height(window.height().saturating_sub(100).clamp(360, 760))
             .build();
 
         let page = adw::PreferencesPage::builder()
@@ -157,7 +157,7 @@ impl PgwatchApplication {
         let editor_group = adw::PreferencesGroup::builder()
             .title("SQL Editor")
             .description(
-                "Choose the editor font and size. Use Ctrl + +/− or Ctrl + mouse wheel to zoom.",
+                "Choose the editor font and size. Use Ctrl+Plus/Minus or Ctrl+scroll wheel in the editor.",
             )
             .build();
 
@@ -186,7 +186,7 @@ impl PgwatchApplication {
 
         let font_row = adw::SpinRow::with_range(10.0, 26.0, 1.0);
         font_row.set_title("Font size");
-        font_row.set_subtitle("Pixels · Ctrl + +/− or Ctrl + mouse wheel in the editor");
+        font_row.set_subtitle("Pixels · Ctrl+Plus/Minus or Ctrl+scroll wheel in editor");
         font_row.set_value(current.editor_font_size as f64);
 
         let app_for_font = self.clone();
