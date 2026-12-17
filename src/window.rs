@@ -286,10 +286,10 @@ fn session_activity_label(row: &SessionTableRow) -> String {
 fn session_activity_css_class(activity: SessionActivity) -> &'static str {
     match activity {
         SessionActivity::Active => "pg-pill-success",
-        SessionActivity::Idle => "pg-pill-accent",
+        SessionActivity::Idle => "pg-pill-neutral",
         SessionActivity::Waiting => "pg-pill-warning",
         SessionActivity::Blocked => "pg-pill-error",
-        SessionActivity::Other => "pg-pill-accent",
+        SessionActivity::Other => "pg-pill-neutral",
     }
 }
 
@@ -395,6 +395,7 @@ fn session_column_factory(column: SessionColumn) -> gtk::SignalListItemFactory {
             for class in [
                 "pg-pill-success",
                 "pg-pill-accent",
+                "pg-pill-neutral",
                 "pg-pill-warning",
                 "pg-pill-error",
             ] {
@@ -417,6 +418,10 @@ const PGWATCH_CSS: &str = r#"
 .pg-pill-accent {
     background-color: color-mix(in srgb, @accent_bg_color 18%, transparent);
     color: @accent_color;
+}
+.pg-pill-neutral {
+    background-color: alpha(@view_fg_color, 0.08);
+    color: alpha(@view_fg_color, 0.72);
 }
 .pg-pill-success {
     background-color: color-mix(in srgb, @success_bg_color 18%, transparent);
@@ -490,11 +495,15 @@ drawingarea.pg-editor-gutter {
 }
 .pg-session-cell {
     padding: 8px 10px;
-    border-bottom: 1px solid alpha(@view_fg_color, 0.07);
 }
 columnview row:hover .pg-session-cell,
 columnview row:hover .pg-result-cell {
     background-color: color-mix(in srgb, @accent_bg_color 7%, transparent);
+}
+.pg-plan-node {
+    background-color: alpha(@view_fg_color, 0.035);
+    border: 1px solid @borders;
+    border-radius: 10px;
 }
 columnview row:selected .pg-session-cell {
     background-color: color-mix(in srgb, @accent_bg_color 24%, transparent);
@@ -1296,7 +1305,7 @@ fn build_plan_node_widget(node: &ExplainPlanNode, depth: usize) -> gtk::Expander
     let expander = gtk::Expander::new(Some(&title));
     expander.set_expanded(depth == 0);
     expander.set_hexpand(true);
-    expander.add_css_class("card");
+    expander.add_css_class("pg-plan-node");
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
     content.set_margin_start(12);
@@ -1308,6 +1317,7 @@ fn build_plan_node_widget(node: &ExplainPlanNode, depth: usize) -> gtk::Expander
         details_label.set_xalign(0.0);
         details_label.set_wrap(true);
         details_label.set_selectable(true);
+        details_label.set_max_width_chars(120);
         details_label.add_css_class("dim-label");
         content.append(&details_label);
     }
@@ -1321,6 +1331,7 @@ fn build_plan_node_widget(node: &ExplainPlanNode, depth: usize) -> gtk::Expander
     if estimate_differs {
         let badge = gtk::Label::new(Some("Actual rows differ from estimate by 10x or more"));
         badge.set_xalign(0.0);
+        badge.set_halign(gtk::Align::Start);
         badge.add_css_class("pg-pill");
         badge.add_css_class("pg-pill-warning");
         content.append(&badge);
@@ -1336,6 +1347,7 @@ fn build_plan_node_widget(node: &ExplainPlanNode, depth: usize) -> gtk::Expander
     if node.actual_total_time_ms.is_some_and(|time| time >= 100.0) {
         let badge = gtk::Label::new(Some("Node took at least 100 ms per loop"));
         badge.set_xalign(0.0);
+        badge.set_halign(gtk::Align::Start);
         badge.add_css_class("pg-pill");
         badge.add_css_class("pg-pill-warning");
         content.append(&badge);
@@ -1351,7 +1363,8 @@ fn build_plan_node_widget(node: &ExplainPlanNode, depth: usize) -> gtk::Expander
 
 fn build_plan_table(plan: &ExplainPlan) -> gtk::Box {
     let container = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    container.set_hexpand(true);
+    container.set_hexpand(false);
+    container.set_halign(gtk::Align::Center);
     container.set_margin_top(10);
     container.set_margin_bottom(10);
     container.set_margin_start(10);
@@ -1372,6 +1385,7 @@ fn build_plan_table(plan: &ExplainPlan) -> gtk::Box {
     ));
     note.set_xalign(0.0);
     note.set_wrap(true);
+    note.set_max_width_chars(112);
     note.add_css_class("dim-label");
     container.append(&note);
     container.append(&build_plan_node_widget(&plan.root, 0));
@@ -1525,6 +1539,7 @@ mod imp {
         pub session_store: RefCell<Option<gio::ListStore>>,
         pub session_last_refreshed: RefCell<Option<String>>,
         pub session_refresh_in_flight: Cell<bool>,
+        pub editor_zoom_scroll: Cell<f64>,
         pub performance_rows: RefCell<Vec<(gtk::FlowBox, gtk::FlowBoxChild)>>,
         pub history_rows: RefCell<Vec<adw::PreferencesRow>>,
         pub session_timer: RefCell<Option<glib::SourceId>>,
@@ -1624,6 +1639,7 @@ mod imp {
                 session_store: RefCell::new(None),
                 session_last_refreshed: RefCell::new(None),
                 session_refresh_in_flight: Cell::new(false),
+                editor_zoom_scroll: Cell::new(0.0),
                 performance_rows: RefCell::new(Vec::new()),
                 history_rows: RefCell::new(Vec::new()),
                 session_timer: RefCell::new(None),
@@ -1661,6 +1677,35 @@ mod imp {
                 &self.sql_line_numbers,
                 self.sql_catalog.clone(),
             );
+            let font_zoom_scroll =
+                gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+            font_zoom_scroll.set_propagation_phase(gtk::PropagationPhase::Capture);
+            font_zoom_scroll.connect_scroll(glib::clone!(
+                #[weak]
+                obj,
+                #[upgrade_or]
+                glib::Propagation::Proceed,
+                move |controller, _, dy| {
+                    if !controller
+                        .current_event_state()
+                        .contains(gdk::ModifierType::CONTROL_MASK)
+                    {
+                        obj.imp().editor_zoom_scroll.set(0.0);
+                        return glib::Propagation::Proceed;
+                    }
+
+                    let imp = obj.imp();
+                    let mut accumulated = imp.editor_zoom_scroll.get() + dy;
+                    while accumulated.abs() >= 1.0 {
+                        let delta = if accumulated < 0.0 { 1 } else { -1 };
+                        obj.adjust_editor_font_size(delta);
+                        accumulated += if accumulated < 0.0 { 1.0 } else { -1.0 };
+                    }
+                    imp.editor_zoom_scroll.set(accumulated);
+                    glib::Propagation::Stop
+                }
+            ));
+            self.sql_text_view.add_controller(font_zoom_scroll);
             obj.show_empty_result_state();
             obj.setup_sessions_table();
             self.refresh_sessions_button.set_sensitive(false);
@@ -1794,6 +1839,21 @@ mod imp {
                 #[upgrade_or]
                 glib::Propagation::Proceed,
                 move |_, key, _, state| {
+                    if state.contains(gdk::ModifierType::CONTROL_MASK)
+                        && (key == gdk::Key::plus
+                            || key == gdk::Key::KP_Add
+                            || (key == gdk::Key::equal
+                                && state.contains(gdk::ModifierType::SHIFT_MASK)))
+                    {
+                        obj.adjust_editor_font_size(1);
+                        return glib::Propagation::Stop;
+                    }
+                    if state.contains(gdk::ModifierType::CONTROL_MASK)
+                        && (key == gdk::Key::minus || key == gdk::Key::KP_Subtract)
+                    {
+                        obj.adjust_editor_font_size(-1);
+                        return glib::Propagation::Stop;
+                    }
                     if state.contains(gdk::ModifierType::CONTROL_MASK)
                         && (key == gdk::Key::Return || key == gdk::Key::KP_Enter)
                     {
@@ -2329,14 +2389,29 @@ impl PgwatchWindow {
         pill.add_css_class(class);
     }
 
+    fn adjust_editor_font_size(&self, delta: i32) {
+        let mut settings = load_settings();
+        let next_size = (settings.editor_font_size as i32 + delta).clamp(10, 26) as u32;
+        if next_size == settings.editor_font_size {
+            return;
+        }
+        settings.editor_font_size = next_size;
+        crate::settings::apply_editor_font(settings.editor_font_family, next_size);
+        if let Err(error) = crate::settings::save_settings(&settings) {
+            eprintln!("PgWatch editor font preference could not be saved: {error}");
+        }
+    }
+
     fn setup_sessions_table(&self) {
         let store = gio::ListStore::new::<glib::BoxedAnyObject>();
-        let selection = gtk::NoSelection::new(Some(store.clone()));
+        let selection = gtk::SingleSelection::new(Some(store.clone()));
+        selection.set_autoselect(false);
+        selection.set_can_unselect(true);
         let view = gtk::ColumnView::new(Some(selection));
         view.set_hexpand(true);
         view.set_vexpand(true);
         view.set_show_column_separators(false);
-        view.set_show_row_separators(false);
+        view.set_show_row_separators(true);
 
         for column_kind in [
             SessionColumn::Pid,
@@ -2470,12 +2545,17 @@ impl PgwatchWindow {
         card.add_css_class("pg-metric-card");
         card.set_hexpand(true);
         card.set_size_request(168, -1);
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        content.set_margin_top(14);
+        content.set_margin_bottom(14);
+        content.set_margin_start(14);
+        content.set_margin_end(14);
 
         let title_label = gtk::Label::new(Some(title));
         title_label.set_xalign(0.0);
         title_label.set_wrap(true);
         title_label.add_css_class("dim-label");
-        card.append(&title_label);
+        content.append(&title_label);
 
         if let Some(value) = value {
             let value_label = gtk::Label::new(Some(&value));
@@ -2483,20 +2563,16 @@ impl PgwatchWindow {
             value_label.set_wrap(true);
             value_label.set_selectable(true);
             value_label.add_css_class("title-2");
-            card.append(&value_label);
+            content.append(&value_label);
         }
         if let Some(subtitle) = subtitle {
             let subtitle_label = gtk::Label::new(Some(&subtitle));
             subtitle_label.set_xalign(0.0);
             subtitle_label.set_wrap(true);
             subtitle_label.add_css_class("dim-label");
-            card.append(&subtitle_label);
+            content.append(&subtitle_label);
         }
-
-        card.set_margin_top(14);
-        card.set_margin_bottom(14);
-        card.set_margin_start(14);
-        card.set_margin_end(14);
+        card.append(&content);
         let child = gtk::FlowBoxChild::new();
         child.set_child(Some(&card));
         grid.insert(&child, -1);
@@ -2602,13 +2678,13 @@ impl PgwatchWindow {
             None,
         );
         self.add_performance_row(
-            &metrics_grid,
+            &indexes_grid,
             "Table scans since statistics reset",
             Some(format!(
                 "{} sequential · {} index",
                 overview.sequential_table_scans, overview.index_table_scans
             )),
-            None,
+            Some("Counts are cumulative since the statistics reset.".into()),
         );
         self.add_performance_row(
             &indexes_grid,
@@ -2668,6 +2744,7 @@ impl PgwatchWindow {
         if let Some((start, end)) = buf.selection_bounds() {
             let selected = buf.text(&start, &end, false).to_string();
             if !selected.trim().is_empty() {
+                buf.place_cursor(&end);
                 return selected;
             }
         }

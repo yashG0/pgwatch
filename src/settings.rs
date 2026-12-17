@@ -24,6 +24,61 @@ pub const MIN_MONITOR_REFRESH_SECONDS: u32 = 3;
 pub const MAX_MONITOR_REFRESH_SECONDS: u32 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorFontFamily {
+    SystemMonospace,
+    JetBrainsMono,
+    DejaVuSansMono,
+    LiberationMono,
+}
+
+impl EditorFontFamily {
+    pub fn from_index(index: u32) -> Self {
+        match index {
+            1 => Self::JetBrainsMono,
+            2 => Self::DejaVuSansMono,
+            3 => Self::LiberationMono,
+            _ => Self::SystemMonospace,
+        }
+    }
+
+    pub fn to_index(self) -> u32 {
+        match self {
+            Self::SystemMonospace => 0,
+            Self::JetBrainsMono => 1,
+            Self::DejaVuSansMono => 2,
+            Self::LiberationMono => 3,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::SystemMonospace => "system",
+            Self::JetBrainsMono => "jetbrains-mono",
+            Self::DejaVuSansMono => "dejavu-sans-mono",
+            Self::LiberationMono => "liberation-mono",
+        }
+    }
+
+    fn from_str(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "jetbrains-mono" => Self::JetBrainsMono,
+            "dejavu-sans-mono" => Self::DejaVuSansMono,
+            "liberation-mono" => Self::LiberationMono,
+            _ => Self::SystemMonospace,
+        }
+    }
+
+    fn css_family(self) -> &'static str {
+        match self {
+            Self::SystemMonospace => "monospace",
+            Self::JetBrainsMono => "\"JetBrains Mono\", monospace",
+            Self::DejaVuSansMono => "\"DejaVu Sans Mono\", monospace",
+            Self::LiberationMono => "\"Liberation Mono\", monospace",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppTheme {
     System,
     Light,
@@ -90,6 +145,7 @@ impl Default for SavedConnection {
 #[derive(Debug, Clone)]
 pub struct AppSettings {
     pub theme: AppTheme,
+    pub editor_font_family: EditorFontFamily,
     pub editor_font_size: u32,
     pub result_row_limit: u32,
     pub monitor_refresh_seconds: u32,
@@ -100,6 +156,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: AppTheme::System,
+            editor_font_family: EditorFontFamily::SystemMonospace,
             editor_font_size: DEFAULT_EDITOR_FONT_SIZE,
             result_row_limit: DEFAULT_RESULT_ROW_LIMIT,
             monitor_refresh_seconds: DEFAULT_MONITOR_REFRESH_SECONDS,
@@ -170,6 +227,9 @@ fn parse_settings(content: &str) -> AppSettings {
         let val = unescape_val(v);
         match k.trim() {
             "theme" => settings.theme = AppTheme::from_str(&val),
+            "editor_font_family" => {
+                settings.editor_font_family = EditorFontFamily::from_str(&val)
+            }
             "editor_font_size" => {
                 if let Ok(sz) = val.trim().parse::<u32>() {
                     settings.editor_font_size = sz.clamp(10, 26);
@@ -234,8 +294,9 @@ fn settings_body(settings: &AppSettings, legacy_password: Option<&str>) -> Strin
     let pw_str = legacy_password.unwrap_or("");
 
     format!(
-        "theme={}\neditor_font_size={}\nresult_row_limit={}\nmonitor_refresh_seconds={}\nconn_name={}\nconn_host={}\nconn_port={}\nconn_db={}\nconn_user={}\nconn_ssl={}\nconn_read_only={}\nremember_password={}\nconn_password={}\n",
+        "theme={}\neditor_font_family={}\neditor_font_size={}\nresult_row_limit={}\nmonitor_refresh_seconds={}\nconn_name={}\nconn_host={}\nconn_port={}\nconn_db={}\nconn_user={}\nconn_ssl={}\nconn_read_only={}\nremember_password={}\nconn_password={}\n",
         settings.theme.as_str(),
+        settings.editor_font_family.as_str(),
         settings.editor_font_size.clamp(10, 26),
         settings
             .result_row_limit
@@ -363,10 +424,12 @@ pub fn apply_theme(theme: AppTheme) {
     adw::StyleManager::default().set_color_scheme(scheme);
 }
 
-pub fn apply_editor_font_size(size_px: u32) {
+pub fn apply_editor_font(family: EditorFontFamily, size_px: u32) {
     let size = size_px.clamp(10, 26);
-    let css =
-        format!("textview.pg-editor-view, textview.pg-editor-view text {{ font-size: {size}px; }}");
+    let css = format!(
+        "textview.pg-editor-view, textview.pg-editor-view text {{ font-family: {}; font-size: {size}px; }}",
+        family.css_family()
+    );
 
     FONT_CSS_PROVIDER.with(|slot| {
         let mut guard = slot.borrow_mut();
@@ -387,7 +450,7 @@ pub fn apply_editor_font_size(size_px: u32) {
 
 pub fn apply_all(settings: &AppSettings) {
     apply_theme(settings.theme);
-    apply_editor_font_size(settings.editor_font_size);
+    apply_editor_font(settings.editor_font_family, settings.editor_font_size);
 }
 
 #[cfg(test)]

@@ -27,7 +27,8 @@ use gtk::{gio, glib};
 
 use crate::config::VERSION;
 use crate::settings::{
-    self, AppSettings, AppTheme, DEFAULT_EDITOR_FONT_SIZE, DEFAULT_RESULT_ROW_LIMIT,
+    self, AppSettings, AppTheme, EditorFontFamily, DEFAULT_EDITOR_FONT_SIZE,
+    DEFAULT_RESULT_ROW_LIMIT,
     MAX_MONITOR_REFRESH_SECONDS, MAX_RESULT_ROW_LIMIT, MIN_MONITOR_REFRESH_SECONDS,
     MIN_RESULT_ROW_LIMIT,
 };
@@ -155,25 +156,51 @@ impl PgwatchApplication {
 
         let editor_group = adw::PreferencesGroup::builder()
             .title("SQL Editor")
-            .description("Adjust the SQL editor text size.")
+            .description(
+                "Choose the editor font and size. Use Ctrl + +/− or Ctrl + mouse wheel to zoom.",
+            )
             .build();
+
+        let font_family_model = gtk::StringList::new(&[
+            "System Monospace",
+            "JetBrains Mono",
+            "DejaVu Sans Mono",
+            "Liberation Mono",
+        ]);
+        let font_family_row = adw::ComboRow::builder()
+            .title("Font family")
+            .model(&font_family_model)
+            .selected(current.editor_font_family.to_index())
+            .build();
+
+        let app_for_font_family = self.clone();
+        font_family_row.connect_selected_notify(move |row| {
+            let mut s = app_for_font_family.imp().settings.borrow().clone();
+            s.editor_font_family = EditorFontFamily::from_index(row.selected());
+            settings::apply_editor_font(s.editor_font_family, s.editor_font_size);
+            if let Err(err) = settings::save_settings(&s) {
+                eprintln!("PgWatch settings could not be saved: {err}");
+            }
+            *app_for_font_family.imp().settings.borrow_mut() = s;
+        });
 
         let font_row = adw::SpinRow::with_range(10.0, 26.0, 1.0);
         font_row.set_title("Font size");
-        font_row.set_subtitle("Pixels");
+        font_row.set_subtitle("Pixels · Ctrl + +/− or Ctrl + mouse wheel in the editor");
         font_row.set_value(current.editor_font_size as f64);
 
         let app_for_font = self.clone();
         font_row.connect_value_notify(move |row| {
             let mut s = app_for_font.imp().settings.borrow().clone();
             s.editor_font_size = row.value().round() as u32;
-            settings::apply_editor_font_size(s.editor_font_size);
+            settings::apply_editor_font(s.editor_font_family, s.editor_font_size);
             if let Err(err) = settings::save_settings(&s) {
                 eprintln!("PgWatch settings could not be saved: {err}");
             }
             *app_for_font.imp().settings.borrow_mut() = s;
         });
 
+        editor_group.add(&font_family_row);
         editor_group.add(&font_row);
         page.add(&editor_group);
 
@@ -245,11 +272,13 @@ impl PgwatchApplication {
         let app_for_reset = self.clone();
         let theme_row_reset = theme_row.clone();
         let font_row_reset = font_row.clone();
+        let font_family_row_reset = font_family_row.clone();
         let result_limit_reset = result_limit_row.clone();
         let refresh_reset = refresh_row.clone();
         reset_row.connect_activated(move |_| {
             let mut s = app_for_reset.imp().settings.borrow().clone();
             s.theme = AppTheme::System;
+            s.editor_font_family = EditorFontFamily::SystemMonospace;
             s.editor_font_size = DEFAULT_EDITOR_FONT_SIZE;
             s.result_row_limit = DEFAULT_RESULT_ROW_LIMIT;
             s.monitor_refresh_seconds = settings::DEFAULT_MONITOR_REFRESH_SECONDS;
@@ -260,6 +289,7 @@ impl PgwatchApplication {
             *app_for_reset.imp().settings.borrow_mut() = s;
 
             theme_row_reset.set_selected(0);
+            font_family_row_reset.set_selected(EditorFontFamily::SystemMonospace.to_index());
             font_row_reset.set_value(DEFAULT_EDITOR_FONT_SIZE as f64);
             result_limit_reset.set_value(DEFAULT_RESULT_ROW_LIMIT as f64);
             refresh_reset.set_value(settings::DEFAULT_MONITOR_REFRESH_SECONDS as f64);
