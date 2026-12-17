@@ -391,10 +391,6 @@ fn session_column_factory(column: SessionColumn) -> gtk::SignalListItemFactory {
         let tooltip = tooltip.or_else(|| (text.len() > 80).then(|| text.clone()));
         label.set_text(&text);
         label.set_tooltip_text(tooltip.as_deref());
-        label.remove_css_class("pg-session-cell-alt");
-        if list_item.position() % 2 == 1 {
-            label.add_css_class("pg-session-cell-alt");
-        }
         if matches!(column, SessionColumn::State) {
             for class in [
                 "pg-pill-success",
@@ -435,8 +431,9 @@ const PGWATCH_CSS: &str = r#"
     color: @error_color;
 }
 .pg-sidebar-active {
-    background-color: color-mix(in srgb, @accent_bg_color 14%, transparent);
-    box-shadow: inset 3px 0 0 @accent_color;
+    background-color: color-mix(in srgb, @accent_bg_color 10%, transparent);
+    box-shadow: inset 2px 0 0 @accent_color;
+    border-radius: 6px;
 }
 .pg-sidebar-dim-pill {
     padding: 2px 8px;
@@ -451,9 +448,14 @@ const PGWATCH_CSS: &str = r#"
     box-shadow: none;
     background: none;
 }
+.pg-metric-card {
+    background-color: alpha(@view_fg_color, 0.035);
+    border: 1px solid @borders;
+    border-radius: 12px;
+}
 textview.pg-editor-view,
 textview.pg-editor-view text {
-    font-family: "JetBrains Mono", monospace;
+    font-family: monospace;
     font-size: 14px;
     line-height: 1.5;
     background-color: @view_bg_color;
@@ -474,34 +476,31 @@ drawingarea.pg-editor-gutter {
 .pg-grid-header {
     padding: 9px 14px;
     font-weight: 700;
-    font-family: "JetBrains Mono", monospace;
+    font-family: monospace;
     background-color: alpha(@view_fg_color, 0.055);
     border-bottom: 1px solid @borders;
 }
 .pg-grid-cell {
     padding: 7px 14px;
-    font-family: "JetBrains Mono", monospace;
+    font-family: monospace;
     border-bottom: 1px solid alpha(@view_fg_color, 0.07);
-}
-.pg-grid-cell-alt {
-    background-color: alpha(@view_fg_color, 0.025);
 }
 .pg-result-cell {
     padding: 7px 14px;
-    font-family: "JetBrains Mono", monospace;
 }
 .pg-session-cell {
     padding: 8px 10px;
     border-bottom: 1px solid alpha(@view_fg_color, 0.07);
 }
-.pg-session-cell-alt {
-    background-color: alpha(@view_fg_color, 0.025);
+columnview row:hover .pg-session-cell,
+columnview row:hover .pg-result-cell {
+    background-color: color-mix(in srgb, @accent_bg_color 7%, transparent);
 }
 columnview row:selected .pg-session-cell {
-    background-color: color-mix(in srgb, @accent_bg_color 34%, transparent);
+    background-color: color-mix(in srgb, @accent_bg_color 24%, transparent);
 }
 columnview row:selected .pg-result-cell {
-    background-color: color-mix(in srgb, @accent_bg_color 34%, transparent);
+    background-color: color-mix(in srgb, @accent_bg_color 24%, transparent);
 }
 .pg-grid-rownum {
     color: alpha(currentColor, 0.45);
@@ -1032,10 +1031,6 @@ fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResultSet>) -> g
             return;
         };
         label.set_text(&(list_item.position() + 1).to_string());
-        label.remove_css_class("pg-result-cell-alt");
-        if list_item.position() % 2 == 1 {
-            label.add_css_class("pg-result-cell-alt");
-        }
     });
     let row_number_column = gtk::ColumnViewColumn::new(Some("#"), Some(row_number_factory));
     row_number_column.set_fixed_width(64);
@@ -1090,12 +1085,8 @@ fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResultSet>) -> g
             label.set_text(&text);
             label.remove_css_class("pg-null-badge");
             label.remove_css_class("pg-bool-badge");
-            label.remove_css_class("pg-result-cell-alt");
             if !badge_class.is_empty() {
                 label.add_css_class(badge_class);
-            }
-            if list_item.position() % 2 == 1 {
-                label.add_css_class("pg-result-cell-alt");
             }
             label.set_tooltip_text(if text.chars().count() > 18 || text.contains('\n') {
                 Some(&text)
@@ -1223,7 +1214,6 @@ fn build_result_table(
     }
 
     for (row_idx, row) in grid_data.rows.iter().take(render_limit).enumerate() {
-        let is_alt = row_idx % 2 == 1;
         for (col_idx, cell) in row.iter().enumerate() {
             let (text, badge_class, is_null) = format_cell_display(cell);
             let lbl = gtk::Label::new(Some(&text));
@@ -1236,9 +1226,6 @@ fn build_result_table(
                 lbl.set_tooltip_text(Some(&text));
             }
             lbl.add_css_class("pg-grid-cell");
-            if is_alt {
-                lbl.add_css_class("pg-grid-cell-alt");
-            }
             if !badge_class.is_empty() {
                 lbl.add_css_class(badge_class);
             }
@@ -1482,11 +1469,9 @@ mod imp {
         #[template_child]
         pub performance_refresh_button: TemplateChild<gtk::Button>,
         #[template_child]
-        pub performance_database_group: TemplateChild<adw::PreferencesGroup>,
+        pub performance_metrics_grid: TemplateChild<gtk::FlowBox>,
         #[template_child]
-        pub performance_activity_group: TemplateChild<adw::PreferencesGroup>,
-        #[template_child]
-        pub performance_indexes_group: TemplateChild<adw::PreferencesGroup>,
+        pub performance_indexes_grid: TemplateChild<gtk::FlowBox>,
         #[template_child]
         pub auto_refresh_sessions_toggle: TemplateChild<gtk::ToggleButton>,
         #[template_child]
@@ -1540,7 +1525,7 @@ mod imp {
         pub session_store: RefCell<Option<gio::ListStore>>,
         pub session_last_refreshed: RefCell<Option<String>>,
         pub session_refresh_in_flight: Cell<bool>,
-        pub performance_rows: RefCell<Vec<(adw::PreferencesGroup, adw::ActionRow)>>,
+        pub performance_rows: RefCell<Vec<(gtk::FlowBox, gtk::FlowBoxChild)>>,
         pub history_rows: RefCell<Vec<adw::PreferencesRow>>,
         pub session_timer: RefCell<Option<glib::SourceId>>,
         pub search_debounce_timer: RefCell<Option<glib::SourceId>>,
@@ -1592,9 +1577,8 @@ mod imp {
                 refresh_sessions_button: TemplateChild::default(),
                 performance_status_label: TemplateChild::default(),
                 performance_refresh_button: TemplateChild::default(),
-                performance_database_group: TemplateChild::default(),
-                performance_activity_group: TemplateChild::default(),
-                performance_indexes_group: TemplateChild::default(),
+                performance_metrics_grid: TemplateChild::default(),
+                performance_indexes_grid: TemplateChild::default(),
                 auto_refresh_sessions_toggle: TemplateChild::default(),
                 sessions_status_label: TemplateChild::default(),
                 sessions_table_scroller: TemplateChild::default(),
@@ -2351,8 +2335,8 @@ impl PgwatchWindow {
         let view = gtk::ColumnView::new(Some(selection));
         view.set_hexpand(true);
         view.set_vexpand(true);
-        view.set_show_column_separators(true);
-        view.set_show_row_separators(true);
+        view.set_show_column_separators(false);
+        view.set_show_row_separators(false);
 
         for column_kind in [
             SessionColumn::Pid,
@@ -2470,34 +2454,56 @@ impl PgwatchWindow {
     }
 
     fn clear_performance_rows(&self) {
-        for (group, row) in self.imp().performance_rows.borrow_mut().drain(..) {
-            group.remove(&row);
+        for (grid, child) in self.imp().performance_rows.borrow_mut().drain(..) {
+            grid.remove(&child);
         }
     }
 
     fn add_performance_row(
         &self,
-        group: &adw::PreferencesGroup,
+        grid: &gtk::FlowBox,
         title: &str,
         value: Option<String>,
         subtitle: Option<String>,
     ) {
-        let row = adw::ActionRow::builder().title(title).build();
-        if let Some(subtitle) = subtitle {
-            row.set_subtitle(&subtitle);
-        }
+        let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        card.add_css_class("pg-metric-card");
+        card.set_hexpand(true);
+        card.set_size_request(168, -1);
+
+        let title_label = gtk::Label::new(Some(title));
+        title_label.set_xalign(0.0);
+        title_label.set_wrap(true);
+        title_label.add_css_class("dim-label");
+        card.append(&title_label);
+
         if let Some(value) = value {
             let value_label = gtk::Label::new(Some(&value));
-            value_label.add_css_class("title-4");
-            value_label.set_valign(gtk::Align::Center);
+            value_label.set_xalign(0.0);
+            value_label.set_wrap(true);
             value_label.set_selectable(true);
-            row.add_suffix(&value_label);
+            value_label.add_css_class("title-2");
+            card.append(&value_label);
         }
-        group.add(&row);
+        if let Some(subtitle) = subtitle {
+            let subtitle_label = gtk::Label::new(Some(&subtitle));
+            subtitle_label.set_xalign(0.0);
+            subtitle_label.set_wrap(true);
+            subtitle_label.add_css_class("dim-label");
+            card.append(&subtitle_label);
+        }
+
+        card.set_margin_top(14);
+        card.set_margin_bottom(14);
+        card.set_margin_start(14);
+        card.set_margin_end(14);
+        let child = gtk::FlowBoxChild::new();
+        child.set_child(Some(&card));
+        grid.insert(&child, -1);
         self.imp()
             .performance_rows
             .borrow_mut()
-            .push((group.clone(), row));
+            .push((grid.clone(), child));
     }
 
     fn refresh_performance_async(&self) {
@@ -2556,48 +2562,47 @@ impl PgwatchWindow {
         self.clear_performance_rows();
         let reset_time = overview.stats_reset_at.as_deref().unwrap_or("not reported");
         let imp = self.imp();
-        let database_group = imp.performance_database_group.get();
-        let activity_group = imp.performance_activity_group.get();
-        let indexes_group = imp.performance_indexes_group.get();
+        let metrics_grid = imp.performance_metrics_grid.get();
+        let indexes_grid = imp.performance_indexes_grid.get();
 
         self.add_performance_row(
-            &database_group,
+            &metrics_grid,
             "Database size",
             Some(format_bytes(overview.database_size_bytes)),
             None,
         );
         self.add_performance_row(
-            &database_group,
+            &metrics_grid,
             "User tables",
             Some(overview.user_tables.to_string()),
             None,
         );
         self.add_performance_row(
-            &database_group,
+            &metrics_grid,
             "Estimated user-table rows",
             Some(format!("~{}", overview.estimated_table_rows)),
             Some("Catalog estimate; not an exact count.".into()),
         );
         self.add_performance_row(
-            &activity_group,
+            &metrics_grid,
             "Visible connections",
             Some(overview.connections.to_string()),
             None,
         );
         self.add_performance_row(
-            &activity_group,
+            &metrics_grid,
             "Active queries",
             Some(overview.active_queries.to_string()),
             None,
         );
         self.add_performance_row(
-            &activity_group,
+            &metrics_grid,
             "Transactions older than 5 minutes",
             Some(overview.long_running_transactions.to_string()),
             None,
         );
         self.add_performance_row(
-            &activity_group,
+            &metrics_grid,
             "Table scans since statistics reset",
             Some(format!(
                 "{} sequential · {} index",
@@ -2606,19 +2611,19 @@ impl PgwatchWindow {
             None,
         );
         self.add_performance_row(
-            &indexes_group,
+            &indexes_grid,
             "User indexes",
             Some(overview.user_indexes.to_string()),
             None,
         );
         self.add_performance_row(
-            &indexes_group,
+            &indexes_grid,
             "Indexes with zero recorded scans",
             Some(overview.zero_scan_indexes.to_string()),
             Some(format!("Statistics reset: {reset_time}")),
         );
         self.add_performance_row(
-            &indexes_group,
+            &indexes_grid,
             "How to read this",
             None,
             Some("Zero scans alone do not prove that an index is unused.".into()),
