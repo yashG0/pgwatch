@@ -1229,6 +1229,7 @@ dependencies = [
 name = "pgwatch-core"
 version = "1.2.0"
 dependencies = [
+ "futures-util",
  "native-tls",
  "postgres-native-tls",
  "serde_json",

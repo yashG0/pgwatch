@@ -2,9 +2,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
+use futures_util::TryStreamExt;
 use native_tls::TlsConnector;
 use postgres_native_tls::MakeTlsConnector;
-use sqlparser::ast::{Delete, Statement};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer};
@@ -86,6 +86,59 @@ impl PgCoreError {
 
     pub fn classified_message(&self) -> String {
         format!("{}: {self}", self.category())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgExecutionError {
+    pub message: String,
+    pub sqlstate: Option<String>,
+    pub detail: Option<String>,
+    pub hint: Option<String>,
+    pub position: Option<u32>,
+}
+
+impl PgExecutionError {
+    fn from_message(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            sqlstate: None,
+            detail: None,
+            hint: None,
+            position: None,
+        }
+    }
+}
+
+impl From<PgCoreError> for PgExecutionError {
+    fn from(error: PgCoreError) -> Self {
+        if let PgCoreError::Postgres(postgres_error) = &error {
+            if let Some(db_error) = postgres_error.as_db_error() {
+                return Self {
+                    message: db_error.message().to_string(),
+                    sqlstate: Some(db_error.code().code().to_string()),
+                    detail: db_error.detail().map(str::to_string),
+                    hint: db_error.hint().map(str::to_string),
+                    position: db_error.position().map(|position| match position {
+                        tokio_postgres::error::ErrorPosition::Original(position)
+                        | tokio_postgres::error::ErrorPosition::Internal { position, .. } => {
+                            *position
+                        }
+                    }),
+                };
+            }
+        }
+
+        Self::from_message(error.classified_message())
+    }
+}
+
+impl std::fmt::Display for PgExecutionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.sqlstate.as_deref() {
+            Some(sqlstate) => write!(formatter, "{} (SQLSTATE {sqlstate})", self.message),
+            None => formatter.write_str(&self.message),
+        }
     }
 }
 
@@ -283,11 +336,13 @@ pub struct TextResultSet {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
     pub truncated: bool,
+    pub command_rows: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StatementRisk {
     Safe,
+    InvalidSql(String),
     NeedsConfirmation(String),
 }
 
@@ -634,34 +689,51 @@ impl PgSession {
         sql: &str,
         max_rows: usize,
     ) -> Result<TextResultSet, String> {
+        self.execute_text_query_with_limit_detailed_blocking(sql, max_rows)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn execute_text_query_with_limit_detailed_blocking(
+        &self,
+        sql: &str,
+        max_rows: usize,
+    ) -> Result<TextResultSet, PgExecutionError> {
         let client = Arc::clone(&self.client);
         let sql = sql.to_string();
         let max_rows = max_rows.clamp(1, GRID_MAX_ROWS);
-        runtime()?.block_on(async move {
+        runtime().map_err(PgExecutionError::from_message)?.block_on(async move {
             let guard = client.lock().await;
             execute_simple_text_query(&guard, &sql, max_rows)
                 .await
-                .map_err(|error| error.classified_message())
+                .map_err(PgExecutionError::from)
         })
     }
 
     /// Runs EXPLAIN on a separate connection so it cannot change the user's transaction.
     pub fn run_explain_analyze_blocking(&self, sql: &str) -> Result<ExplainPlan, String> {
+        self.run_explain_analyze_detailed_blocking(sql)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn run_explain_analyze_detailed_blocking(
+        &self,
+        sql: &str,
+    ) -> Result<ExplainPlan, PgExecutionError> {
         let cfg = self.connection_config.clone();
         let password = self.password.clone();
         let explain_lock = Arc::clone(&self.explain_lock);
         let explain_cancel_token = Arc::clone(&self.explain_cancel_token);
         let sql = sql.to_string();
-        runtime()?.block_on(async move {
+        runtime().map_err(PgExecutionError::from_message)?.block_on(async move {
             let _guard = explain_lock.lock().await;
             let client = connect_postgres(&cfg, password.as_deref())
                 .await
-                .map_err(|error| error.classified_message())?;
+                .map_err(PgExecutionError::from)?;
             *explain_cancel_token.lock().await = Some(client.cancel_token());
 
             let result = run_explain_analyze(&client, &sql)
                 .await
-                .map_err(|error| error.classified_message());
+                .map_err(PgExecutionError::from);
             *explain_cancel_token.lock().await = None;
             result
         })
@@ -906,25 +978,33 @@ pub async fn execute_simple_text_query(
         return Err(PgCoreError::EmptyQuery);
     }
 
-    let messages = client.simple_query(sql).await?;
     let mut columns: Vec<String> = Vec::new();
     let mut rows: Vec<Vec<Option<String>>> = Vec::new();
     let mut truncated = false;
+    let mut command_rows = None;
 
-    for msg in messages {
-        if let SimpleQueryMessage::Row(row) = msg {
-            if columns.is_empty() {
-                columns = row.columns().iter().map(|c| c.name().to_string()).collect();
+    let stream = client.simple_query_raw(sql).await?;
+    tokio::pin!(stream);
+    while let Some(message) = stream.try_next().await? {
+        match message {
+            SimpleQueryMessage::RowDescription(description) => {
+                columns = description
+                    .iter()
+                    .map(|column| column.name().to_string())
+                    .collect();
             }
-            if rows.len() >= max_rows {
-                truncated = true;
-                continue;
+            SimpleQueryMessage::Row(row) => {
+                if rows.len() >= max_rows {
+                    truncated = true;
+                    continue;
+                }
+                let values = (0..row.len())
+                    .map(|idx| row.get(idx).map(str::to_string))
+                    .collect();
+                rows.push(values);
             }
-            let mut values = Vec::with_capacity(row.len());
-            for idx in 0..row.len() {
-                values.push(row.get(idx).map(str::to_string));
-            }
-            rows.push(values);
+            SimpleQueryMessage::CommandComplete(count) => command_rows = Some(count),
+            _ => {}
         }
     }
 
@@ -932,6 +1012,7 @@ pub async fn execute_simple_text_query(
         columns,
         rows,
         truncated,
+        command_rows,
     })
 }
 
@@ -1335,43 +1416,80 @@ pub fn split_sql_statements(sql: &str) -> Result<Vec<String>, PgCoreError> {
 }
 
 /// Classifies a single SQL statement to flag destructive operations before execution.
-/// Fails CLOSED on parse errors so unparseable or comment-prefixed risky statements
-/// always require explicit user confirmation.
+/// Rejects parse errors, except data-modifying CTEs unsupported by sqlparser,
+/// which are conservatively treated as destructive and require confirmation.
 pub fn classify_statement_risk(sql: &str) -> StatementRisk {
     let dialect = PostgreSqlDialect {};
-    let stmts = match Parser::parse_sql(&dialect, sql) {
-        Ok(stmts) => stmts,
+    match Parser::parse_sql(&dialect, sql) {
+        Ok(_) => {}
         Err(err) => {
-            return StatementRisk::NeedsConfirmation(format!(
-                "SQL could not be parsed cleanly ({err}); confirm before executing"
-            ));
+            // sqlparser does not accept PostgreSQL's data-modifying CTE syntax.
+            // Keep those statements executable only behind the same explicit
+            // confirmation used for ordinary UPDATE and DELETE statements.
+            if let Ok(tokens) = Tokenizer::new(&dialect, sql).tokenize() {
+                let has_word = |target: &str| {
+                    tokens.iter().any(|token| match token {
+                        Token::Word(word) => {
+                            word.quote_style.is_none()
+                                && word.value.eq_ignore_ascii_case(target)
+                        }
+                        _ => false,
+                    })
+                };
+                if has_word("WITH") && has_word("DELETE") {
+                    return StatementRisk::NeedsConfirmation(
+                        "DELETE in a data-modifying CTE changes rows; review the full statement"
+                            .into(),
+                    );
+                }
+                if has_word("WITH") && has_word("UPDATE") {
+                    return StatementRisk::NeedsConfirmation(
+                        "UPDATE in a data-modifying CTE changes rows; review the full statement"
+                            .into(),
+                    );
+                }
+            }
+            return StatementRisk::InvalidSql(format!("SQL could not be parsed: {err}"));
+        }
+    }
+
+    // Inspect unquoted SQL words as well as the parsed statement. The parser's
+    // top-level AST does not expose data-changing CTEs and ALTER TABLE subforms
+    // through the same variants as direct DELETE/DROP statements.
+    let tokens = match Tokenizer::new(&dialect, sql).tokenize() {
+        Ok(tokens) => tokens,
+        Err(err) => {
+            return StatementRisk::InvalidSql(format!("SQL could not be tokenized: {err}"));
         }
     };
+    let has_word = |target: &str| {
+        tokens.iter().any(|token| match token {
+            Token::Word(word) => {
+                word.quote_style.is_none() && word.value.eq_ignore_ascii_case(target)
+            }
+            _ => false,
+        })
+    };
 
-    for stmt in stmts {
-        match stmt {
-            Statement::Drop { .. } => {
-                return StatementRisk::NeedsConfirmation(
-                    "DROP statement will permanently remove database objects".into(),
-                );
-            }
-            Statement::Truncate { .. } => {
-                return StatementRisk::NeedsConfirmation(
-                    "TRUNCATE will remove all rows from the target table".into(),
-                );
-            }
-            Statement::Delete(Delete { selection, .. }) if selection.is_none() => {
-                return StatementRisk::NeedsConfirmation(
-                    "DELETE without a WHERE clause affects all rows".into(),
-                );
-            }
-            Statement::Update { selection, .. } if selection.is_none() => {
-                return StatementRisk::NeedsConfirmation(
-                    "UPDATE without a WHERE clause affects all rows".into(),
-                );
-            }
-            _ => {}
-        }
+    if has_word("DROP") {
+        return StatementRisk::NeedsConfirmation(
+            "DROP can permanently remove a database object or column".into(),
+        );
+    }
+    if has_word("TRUNCATE") {
+        return StatementRisk::NeedsConfirmation(
+            "TRUNCATE will remove all rows from the target table".into(),
+        );
+    }
+    if has_word("DELETE") {
+        return StatementRisk::NeedsConfirmation(
+            "DELETE modifies existing rows; review the target and conditions".into(),
+        );
+    }
+    if has_word("UPDATE") {
+        return StatementRisk::NeedsConfirmation(
+            "UPDATE modifies existing rows; review the target and conditions".into(),
+        );
     }
 
     StatementRisk::Safe
@@ -1587,12 +1705,26 @@ mod tests {
         ));
         assert!(matches!(
             classify_statement_risk("-- sneaky comment\nNOT VALID SQL DELETE FROM users"),
+            StatementRisk::InvalidSql(_)
+        ));
+        assert!(matches!(
+            classify_statement_risk("UPDATE users SET active = false WHERE id = 1;"),
             StatementRisk::NeedsConfirmation(_)
         ));
-        assert_eq!(
-            classify_statement_risk("UPDATE users SET active = false WHERE id = 1;"),
-            StatementRisk::Safe
-        );
+        assert!(matches!(
+            classify_statement_risk(
+                "WITH removed AS (DELETE FROM users WHERE id = 1 RETURNING id) SELECT * FROM removed;"
+            ),
+            StatementRisk::NeedsConfirmation(_)
+        ));
+        assert!(matches!(
+            classify_statement_risk("ALTER TABLE users DROP COLUMN secret;"),
+            StatementRisk::NeedsConfirmation(_)
+        ));
+        assert!(matches!(
+            classify_statement_risk("EXPLAIN ANALYZE DELETE FROM users WHERE id = 1;"),
+            StatementRisk::NeedsConfirmation(_)
+        ));
     }
 
     #[test]

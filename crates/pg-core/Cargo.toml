@@ -7,6 +7,7 @@ edition = "2021"
 native-tls = "0.2"
 sqlparser = "0.53" # keep your current workspace version if different
 thiserror = "2"
+futures-util = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tokio-postgres = "0.7"
 postgres-native-tls = "0.5"

@@ -83,7 +83,7 @@
                   <object class="AdwToolbarView">
                     <child type="top">
                       <object class="AdwHeaderBar">
-                        <property name="centering-policy">strict</property>
+                        <property name="centering-policy">loose</property>
                         <property name="title-widget">
                           <object class="GtkStack" id="workspace_title_stack">
                             <property name="transition-type">none</property>
@@ -146,6 +146,13 @@
                             <property name="menu-model">primary_menu</property>
                           </object>
                         </child>
+                      </object>
+                    </child>
+
+                    <child type="bottom">
+                      <object class="AdwViewSwitcherBar" id="workspace_switcher_bar">
+                        <property name="stack">workspace_stack</property>
+                        <property name="reveal">False</property>
                       </object>
                     </child>
 
@@ -229,6 +236,12 @@
                                               </object>
                                             </child>
                                             <child>
+                                              <object class="GtkButton" id="explain_sql_button">
+                                                <property name="label" translatable="yes">Explain</property>
+                                                <property name="tooltip-text" translatable="yes">Run EXPLAIN (ANALYZE, BUFFERS). ANALYZE executes the statement in a read-only transaction.</property>
+                                              </object>
+                                            </child>
+                                            <child>
                                               <object class="GtkMenuButton" id="sql_more_button">
                                                 <property name="icon-name">view-more-symbolic</property>
                                                 <property name="tooltip-text" translatable="yes">More SQL Actions</property>
@@ -242,15 +255,6 @@
                                                         <property name="margin-bottom">6</property>
                                                         <property name="margin-start">6</property>
                                                         <property name="margin-end">6</property>
-                                                        <child>
-                                                          <object class="GtkButton" id="explain_sql_button">
-                                                            <property name="label" translatable="yes">EXPLAIN (ANALYZE, BUFFERS)</property>
-                                                            <property name="halign">fill</property>
-                                                            <style>
-                                                              <class name="flat"/>
-                                                            </style>
-                                                          </object>
-                                                        </child>
                                                         <child>
                                                           <object class="GtkButton" id="sample_sql_button">
                                                             <property name="label" translatable="yes">Insert Sample SQL</property>
@@ -278,6 +282,7 @@
                                             <child>
                                               <object class="GtkLabel" id="query_status_pill">
                                                 <property name="label" translatable="yes">Ready • Ctrl+Enter</property>
+                                                <property name="visible">False</property>
                                                 <property name="hexpand">True</property>
                                                 <property name="halign">end</property>
                                                 <property name="valign">center</property>
@@ -286,7 +291,7 @@
                                           </object>
                                         </child>
 
-                                        <!-- Resizable 50/50 Split: SQL Editor + Query Output Grid -->
+                                        <!-- Resizable SQL editor and query results -->
                                         <child>
                                           <object class="GtkPaned" id="sql_output_paned">
                                             <property name="orientation">vertical</property>
@@ -301,6 +306,9 @@
                                               <object class="GtkFrame">
                                                 <property name="vexpand">True</property>
                                                 <property name="margin-bottom">4</property>
+                                                <style>
+                                                  <class name="pg-workspace-pane"/>
+                                                </style>
                                                 <child>
                                                   <object class="GtkOverlay">
                                                     <child>
@@ -344,6 +352,9 @@
                                               <object class="GtkFrame">
                                                 <property name="vexpand">True</property>
                                                 <property name="margin-top">4</property>
+                                                <style>
+                                                  <class name="pg-workspace-pane"/>
+                                                </style>
                                                 <child>
                                                   <object class="GtkScrolledWindow" id="query_result_scroller">
                                                     <property name="vexpand">True</property>
@@ -378,7 +389,17 @@
                                             <property name="margin-end">16</property>
 
                                             <child>
-                                              <object class="GtkBox">
+                                              <object class="AdwStatusPage" id="inspector_empty_state">
+                                                <property name="icon-name">view-grid-symbolic</property>
+                                                <property name="title" translatable="yes">Select a table or view</property>
+                                                <property name="description" translatable="yes">Choose a relation in the database sidebar to inspect its columns, indexes, constraints, and sample rows.</property>
+                                                <property name="vexpand">True</property>
+                                              </object>
+                                            </child>
+
+                                            <child>
+                                              <object class="GtkBox" id="inspector_header">
+                                                <property name="visible">False</property>
                                                 <property name="orientation">horizontal</property>
                                                 <property name="spacing">8</property>
                                                 <child>
@@ -405,30 +426,35 @@
 
                                             <child>
                                               <object class="AdwPreferencesGroup" id="overview_group">
+                                                <property name="visible">False</property>
                                                 <property name="title" translatable="yes">Overview</property>
                                               </object>
                                             </child>
 
                                             <child>
                                               <object class="AdwPreferencesGroup" id="columns_group">
+                                                <property name="visible">False</property>
                                                 <property name="title" translatable="yes">Columns</property>
                                               </object>
                                             </child>
 
                                             <child>
                                               <object class="AdwPreferencesGroup" id="constraints_group">
+                                                <property name="visible">False</property>
                                                 <property name="title" translatable="yes">Constraints</property>
                                               </object>
                                             </child>
 
                                             <child>
                                               <object class="AdwPreferencesGroup" id="indexes_group">
+                                                <property name="visible">False</property>
                                                 <property name="title" translatable="yes">Indexes</property>
                                               </object>
                                             </child>
 
                                             <child>
-                                              <object class="GtkBox">
+                                              <object class="GtkBox" id="inspector_preview_section">
+                                                <property name="visible">False</property>
                                                 <property name="orientation">vertical</property>
                                                 <property name="spacing">6</property>
                                                 <child>

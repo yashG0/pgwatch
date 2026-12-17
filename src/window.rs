@@ -30,8 +30,8 @@ use gtk::{gdk, gio, glib};
 use pgwatch_core::{
     classify_statement_risk, redact_sensitive_sql, split_sql_statements, ActiveSessionInfo,
     ColumnInfo, ConstraintInfo, DatabasePerformanceOverview, ExplainPlan, ExplainPlanNode,
-    IndexInfo, PgConnectionConfig, PgSession, RelationInfo, SslMode, StatementRisk, TextResultSet,
-    INSPECTOR_PREVIEW_LIMIT,
+    IndexInfo, PgConnectionConfig, PgExecutionError, PgSession, RelationInfo, SslMode,
+    StatementRisk, TextResultSet, INSPECTOR_PREVIEW_LIMIT,
 };
 
 use crate::secrets;
@@ -446,62 +446,56 @@ const PGWATCH_CSS: &str = r#"
     background-color: alpha(currentColor, 0.08);
     color: alpha(currentColor, 0.65);
 }
+.pg-workspace-pane {
+    border: none;
+    box-shadow: none;
+    background: none;
+}
 textview.pg-editor-view,
 textview.pg-editor-view text {
     font-family: "JetBrains Mono", monospace;
     font-size: 14px;
     line-height: 1.5;
-    background-color: alpha(currentColor, 0.02);
+    background-color: @view_bg_color;
+    color: @view_fg_color;
 }
 drawingarea.pg-editor-gutter {
-    background-color: alpha(currentColor, 0.035);
-    border-right: 1px solid alpha(currentColor, 0.1);
+    background-color: alpha(@view_fg_color, 0.035);
+    border-right: 1px solid @borders;
 }
 .pg-result-surface {
-    background-color: alpha(currentColor, 0.015);
+    background-color: @view_bg_color;
 }
 .pg-result-toolbar {
     padding: 8px 14px;
-    background-color: alpha(currentColor, 0.04);
-    border-bottom: 1px solid alpha(currentColor, 0.12);
+    background-color: alpha(@view_fg_color, 0.035);
+    border-bottom: 1px solid @borders;
 }
 .pg-grid-header {
     padding: 9px 14px;
     font-weight: 700;
     font-family: "JetBrains Mono", monospace;
-    background-color: alpha(currentColor, 0.07);
-    border-bottom: 1px solid alpha(currentColor, 0.16);
-    border-right: 1px solid alpha(currentColor, 0.08);
+    background-color: alpha(@view_fg_color, 0.055);
+    border-bottom: 1px solid @borders;
 }
 .pg-grid-cell {
     padding: 7px 14px;
     font-family: "JetBrains Mono", monospace;
-    border-bottom: 1px solid alpha(currentColor, 0.07);
-    border-right: 1px solid alpha(currentColor, 0.06);
-    transition: background-color 120ms ease;
-}
-.pg-grid-cell:hover {
-    background-color: color-mix(in srgb, @accent_bg_color 10%, transparent);
+    border-bottom: 1px solid alpha(@view_fg_color, 0.07);
 }
 .pg-grid-cell-alt {
-    background-color: alpha(currentColor, 0.025);
+    background-color: alpha(@view_fg_color, 0.025);
 }
 .pg-result-cell {
     padding: 7px 14px;
     font-family: "JetBrains Mono", monospace;
 }
-.pg-result-cell-alt {
-    background-color: alpha(currentColor, 0.025);
-}
-.pg-result-cell:hover {
-    background-color: color-mix(in srgb, @accent_bg_color 10%, transparent);
-}
 .pg-session-cell {
     padding: 8px 10px;
-    border-bottom: 1px solid alpha(currentColor, 0.07);
+    border-bottom: 1px solid alpha(@view_fg_color, 0.07);
 }
 .pg-session-cell-alt {
-    background-color: alpha(currentColor, 0.025);
+    background-color: alpha(@view_fg_color, 0.025);
 }
 columnview row:selected .pg-session-cell {
     background-color: color-mix(in srgb, @accent_bg_color 34%, transparent);
@@ -612,6 +606,23 @@ fn redact_known_secret(message: &str, password: Option<&str>) -> String {
         details = details.replace(password, "[redacted]");
     }
     redact_sensitive_sql(&details)
+}
+
+fn execution_error_details(error: &PgExecutionError, password: Option<&str>) -> String {
+    let mut details = vec![redact_known_secret(&error.message, password)];
+    if let Some(sqlstate) = &error.sqlstate {
+        details.push(format!("SQLSTATE: {sqlstate}"));
+    }
+    if let Some(detail) = &error.detail {
+        details.push(format!("Detail: {}", redact_known_secret(detail, password)));
+    }
+    if let Some(hint) = &error.hint {
+        details.push(format!("Hint: {}", redact_known_secret(hint, password)));
+    }
+    if let Some(position) = error.position {
+        details.push(format!("Position: character {position}"));
+    }
+    details.join("\n")
 }
 
 fn set_connection_badge(badge: &gtk::Label, text: &str, status_class: &str) {
@@ -786,12 +797,26 @@ fn selected_rows_to_tsv(
 }
 
 fn result_summary_text(grid_data: &TextResultSet) -> String {
+    if grid_data.columns.is_empty() {
+        return match grid_data.command_rows {
+            Some(0) => "Statement completed • 0 rows reported".to_string(),
+            Some(rows) => format!("Statement completed • {rows} rows affected"),
+            None => "Statement completed".to_string(),
+        };
+    }
     if grid_data.truncated {
-        format!(
-            "{} rows fetched • {} columns • Fetch limit reached; more rows may exist",
-            grid_data.rows.len(),
-            grid_data.columns.len()
-        )
+        match grid_data.command_rows {
+            Some(total) => format!(
+                "{} rows fetched of {total} • {} columns • Fetch limit reached",
+                grid_data.rows.len(),
+                grid_data.columns.len()
+            ),
+            None => format!(
+                "{} rows fetched • {} columns • Fetch limit reached; more rows may exist",
+                grid_data.rows.len(),
+                grid_data.columns.len()
+            ),
+        }
     } else {
         format!(
             "{} rows • {} columns",
@@ -984,7 +1009,7 @@ fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResultSet>) -> g
     let column_view = gtk::ColumnView::new(Some(selection_model.clone()));
     column_view.set_hexpand(true);
     column_view.set_vexpand(true);
-    column_view.set_show_column_separators(true);
+    column_view.set_show_column_separators(false);
     column_view.set_show_row_separators(true);
 
     let row_number_factory = gtk::SignalListItemFactory::new();
@@ -1072,7 +1097,7 @@ fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResultSet>) -> g
             if list_item.position() % 2 == 1 {
                 label.add_css_class("pg-result-cell-alt");
             }
-            label.set_tooltip_text(if text.len() > 48 || text.contains('\n') {
+            label.set_tooltip_text(if text.chars().count() > 18 || text.contains('\n') {
                 Some(&text)
             } else {
                 None
@@ -1397,6 +1422,8 @@ mod imp {
         #[template_child]
         pub workspace_switcher: TemplateChild<adw::ViewSwitcher>,
         #[template_child]
+        pub workspace_switcher_bar: TemplateChild<adw::ViewSwitcherBar>,
+        #[template_child]
         pub workspace_title: TemplateChild<adw::WindowTitle>,
         #[template_child]
         pub root_stack: TemplateChild<gtk::Stack>,
@@ -1427,6 +1454,10 @@ mod imp {
         #[template_child]
         pub query_result_scroller: TemplateChild<gtk::ScrolledWindow>,
         #[template_child]
+        pub inspector_empty_state: TemplateChild<adw::StatusPage>,
+        #[template_child]
+        pub inspector_header: TemplateChild<gtk::Box>,
+        #[template_child]
         pub inspector_title_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub open_in_sql_button: TemplateChild<gtk::Button>,
@@ -1440,6 +1471,8 @@ mod imp {
         pub indexes_group: TemplateChild<adw::PreferencesGroup>,
         #[template_child]
         pub preview_header_label: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub inspector_preview_section: TemplateChild<gtk::Box>,
         #[template_child]
         pub preview_grid_scroller: TemplateChild<gtk::ScrolledWindow>,
         #[template_child]
@@ -1529,11 +1562,14 @@ mod imp {
                 schema_group: TemplateChild::default(),
                 workspace_title_stack: TemplateChild::default(),
                 workspace_switcher: TemplateChild::default(),
+                workspace_switcher_bar: TemplateChild::default(),
                 workspace_title: TemplateChild::default(),
                 root_stack: TemplateChild::default(),
                 status_page: TemplateChild::default(),
                 empty_connect_button: TemplateChild::default(),
                 workspace_stack: TemplateChild::default(),
+                inspector_empty_state: TemplateChild::default(),
+                inspector_header: TemplateChild::default(),
                 run_sql_button: TemplateChild::default(),
                 sql_more_button: TemplateChild::default(),
                 explain_sql_button: TemplateChild::default(),
@@ -1551,6 +1587,7 @@ mod imp {
                 constraints_group: TemplateChild::default(),
                 indexes_group: TemplateChild::default(),
                 preview_header_label: TemplateChild::default(),
+                inspector_preview_section: TemplateChild::default(),
                 preview_grid_scroller: TemplateChild::default(),
                 refresh_sessions_button: TemplateChild::default(),
                 performance_status_label: TemplateChild::default(),
@@ -1634,6 +1671,7 @@ mod imp {
             let obj = self.obj();
 
             self.sql_text_view.add_css_class("pg-editor-view");
+            self.sql_text_view.buffer().set_enable_undo(true);
             attach_sql_editor(
                 &self.sql_text_view,
                 &self.sql_line_numbers,
@@ -1806,7 +1844,7 @@ mod imp {
                     } else {
                         "SELECT\n  current_database() AS db,\n  current_user AS role,\n  version() AS server_version;".to_string()
                     };
-                    obj.imp().sql_text_view.buffer().set_text(&sample);
+                    obj.replace_editor_text(&sample);
                 }
             ));
 
@@ -1815,7 +1853,7 @@ mod imp {
                 obj,
                 move |_| {
                     obj.imp().sql_more_button.popdown();
-                    obj.imp().sql_text_view.buffer().set_text("");
+                    obj.replace_editor_text("");
                     obj.show_empty_result_state();
                     obj.set_status_pill("Cleared", "pg-pill-accent");
                 }
@@ -1833,7 +1871,7 @@ mod imp {
                         rel.schema.replace('"', "\"\""),
                         rel.name.replace('"', "\"\"")
                     );
-                    obj.imp().sql_text_view.buffer().set_text(&sql);
+                    obj.replace_editor_text(&sql);
                     obj.imp().workspace_stack.set_visible_child_name("sql");
                     obj.run_sql_statements();
                 }
@@ -1966,34 +2004,57 @@ glib::wrapper! {
 
 impl PgwatchWindow {
     fn configure_responsive_layout(&self) {
-        let compact = adw::Breakpoint::new(
-            adw::BreakpointCondition::parse("max-width: 800px")
-                .expect("valid compact window breakpoint"),
-        );
-        let collapsed = true.to_value();
-        let show_content = true.to_value();
-        let compact_title = "compact".to_value();
-        compact.add_setter(&*self.imp().split_view, "collapsed", Some(&collapsed));
-        compact.add_setter(&*self.imp().split_view, "show-content", Some(&show_content));
-        compact.add_setter(
-            &*self.imp().workspace_title_stack,
-            "visible-child-name",
-            Some(&compact_title),
-        );
-        self.add_breakpoint(compact);
+        // Keep workspace navigation usable before the header switcher runs out
+        // of room; collapse the database sidebar only on genuinely narrow windows.
+        for (condition, collapse_sidebar) in
+            [("max-width: 1050px", false), ("max-width: 800px", true)]
+        {
+            let breakpoint = adw::Breakpoint::new(
+                adw::BreakpointCondition::parse(condition).expect("valid window breakpoint"),
+            );
+            let compact_title = "compact".to_value();
+            let reveal_switcher = true.to_value();
+            breakpoint.add_setter(
+                &*self.imp().workspace_title_stack,
+                "visible-child-name",
+                Some(&compact_title),
+            );
+            breakpoint.add_setter(
+                &*self.imp().workspace_switcher_bar,
+                "reveal",
+                Some(&reveal_switcher),
+            );
+            if collapse_sidebar {
+                let collapsed = true.to_value();
+                let show_content = true.to_value();
+                breakpoint.add_setter(&*self.imp().split_view, "collapsed", Some(&collapsed));
+                breakpoint.add_setter(
+                    &*self.imp().split_view,
+                    "show-content",
+                    Some(&show_content),
+                );
+            }
+            self.add_breakpoint(breakpoint);
+        }
 
         let wide = adw::Breakpoint::new(
-            adw::BreakpointCondition::parse("min-width: 801px")
+            adw::BreakpointCondition::parse("min-width: 1051px")
                 .expect("valid wide window breakpoint"),
         );
-        let expanded = false.to_value();
         let wide_title = "switcher".to_value();
-        wide.add_setter(&*self.imp().split_view, "collapsed", Some(&expanded));
+        let hide_switcher_bar = false.to_value();
+        let expanded = false.to_value();
         wide.add_setter(
             &*self.imp().workspace_title_stack,
             "visible-child-name",
             Some(&wide_title),
         );
+        wide.add_setter(
+            &*self.imp().workspace_switcher_bar,
+            "reveal",
+            Some(&hide_switcher_bar),
+        );
+        wide.add_setter(&*self.imp().split_view, "collapsed", Some(&expanded));
         self.add_breakpoint(wide);
     }
 
@@ -2061,11 +2122,24 @@ impl PgwatchWindow {
         let status = adw::StatusPage::builder()
             .icon_name("dialog-error-symbolic")
             .title("Query failed")
-            .description(message)
+            .description("PostgreSQL returned an error for this statement.")
             .vexpand(true)
             .hexpand(true)
             .build();
         status.add_css_class("compact");
+        let detail = gtk::Label::new(Some(message));
+        detail.set_xalign(0.0);
+        detail.set_wrap(true);
+        detail.set_selectable(true);
+        detail.set_max_width_chars(88);
+        detail.add_css_class("dim-label");
+        let details = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        details.set_halign(gtk::Align::Center);
+        details.set_margin_start(24);
+        details.set_margin_end(24);
+        details.set_margin_bottom(16);
+        details.append(&detail);
+        status.set_child(Some(&details));
         self.imp().query_result_scroller.set_child(Some(&status));
     }
 
@@ -2204,7 +2278,7 @@ impl PgwatchWindow {
             ));
             let obj = self.clone();
             run_button.connect_clicked(move |_| {
-                obj.imp().sql_text_view.buffer().set_text(&sql_to_run);
+                obj.replace_editor_text(&sql_to_run);
                 obj.imp().workspace_stack.set_visible_child_name("sql");
                 obj.run_sql_statements();
             });
@@ -2250,7 +2324,7 @@ impl PgwatchWindow {
             let h = paned_clone.height();
             if h > 100 {
                 obj.imp().initial_split_applied.set(true);
-                let editor_px = ((h as f64) * 0.50).round() as i32;
+                let editor_px = ((h as f64) * 0.48).round() as i32;
                 paned_clone.set_position(editor_px);
             }
         });
@@ -2259,6 +2333,7 @@ impl PgwatchWindow {
     fn set_status_pill(&self, text: &str, class: &str) {
         let pill = &self.imp().query_status_pill;
         pill.set_text(text);
+        pill.set_visible(true);
         for c in [
             "pg-pill-accent",
             "pg-pill-success",
@@ -2574,6 +2649,15 @@ impl PgwatchWindow {
         buf.text(&start, &end, false).to_string()
     }
 
+    fn replace_editor_text(&self, text: &str) {
+        let buffer = self.imp().sql_text_view.buffer();
+        buffer.begin_user_action();
+        let (mut start, mut end) = buffer.bounds();
+        buffer.delete(&mut start, &mut end);
+        buffer.insert(&mut start, text);
+        buffer.end_user_action();
+    }
+
     fn sql_selected_or_all_text(&self) -> String {
         let buf = self.imp().sql_text_view.buffer();
         if let Some((start, end)) = buf.selection_bounds() {
@@ -2732,32 +2816,59 @@ impl PgwatchWindow {
             }
         };
 
-        for stmt in &statements {
-            if let StatementRisk::NeedsConfirmation(reason) = classify_statement_risk(stmt) {
-                let dialog = adw::AlertDialog::builder()
-                    .heading("Confirm Destructive SQL")
-                    .body(&format!("{reason}\n\nStatement:\n{stmt}"))
-                    .build();
-                dialog.add_response("cancel", "Cancel");
-                dialog.add_response("run", "Execute Anyway");
-                dialog.set_response_appearance("run", adw::ResponseAppearance::Destructive);
-                dialog.set_default_response(Some("cancel"));
-                dialog.set_close_response("cancel");
-
-                let obj = self.clone();
-                let stmts_clone = statements.clone();
-                let session_clone = session.clone();
-                dialog.connect_response(None, move |_, resp| {
-                    if resp == "run" {
-                        obj.execute_statement_list_async(
-                            session_clone.clone(),
-                            stmts_clone.clone(),
-                        );
-                    }
-                });
-                dialog.present(Some(self));
-                return;
+        let mut risks = Vec::new();
+        for (index, stmt) in statements.iter().enumerate() {
+            match classify_statement_risk(stmt) {
+                StatementRisk::InvalidSql(reason) => {
+                    let safe_stmt = redact_sensitive_sql(stmt);
+                    let message = format!(
+                        "Statement {} could not be parsed.\n{reason}\n\n{safe_stmt}",
+                        index + 1
+                    );
+                    self.set_status_pill("SQL Parse Error", "pg-pill-error");
+                    self.show_query_error_state(&message);
+                    self.record_history(
+                        raw_sql.clone(),
+                        format!("Parse error: {message}"),
+                        None,
+                        HistoryStatus::Failed,
+                    );
+                    return;
+                }
+                StatementRisk::NeedsConfirmation(reason) => {
+                    risks.push((index + 1, stmt.as_str(), reason));
+                }
+                StatementRisk::Safe => {}
             }
+        }
+        if !risks.is_empty() {
+            let details = risks
+                .iter()
+                .map(|(index, stmt, reason)| {
+                    format!("Statement {index}: {reason}\n{}", redact_sensitive_sql(stmt))
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let dialog = adw::AlertDialog::builder()
+                .heading("Confirm Destructive SQL")
+                .body(&details)
+                .build();
+            dialog.add_response("cancel", "Cancel");
+            dialog.add_response("run", "Execute Anyway");
+            dialog.set_response_appearance("run", adw::ResponseAppearance::Destructive);
+            dialog.set_default_response(Some("cancel"));
+            dialog.set_close_response("cancel");
+
+            let obj = self.clone();
+            let stmts_clone = statements.clone();
+            let session_clone = session.clone();
+            dialog.connect_response(None, move |_, resp| {
+                if resp == "run" {
+                    obj.execute_statement_list_async(session_clone.clone(), stmts_clone.clone());
+                }
+            });
+            dialog.present(Some(self));
+            return;
         }
 
         self.execute_statement_list_async(session, statements);
@@ -2771,32 +2882,30 @@ impl PgwatchWindow {
         let obj = self.clone();
         glib::spawn_future_local(async move {
             let total = statements.len();
+            let mut remaining_rows = max_rows;
             for (idx, sql) in statements.into_iter().enumerate() {
                 let sess = session.clone();
                 let s = sql.clone();
-                let row_limit = max_rows;
+                let row_limit = remaining_rows;
                 let started = Instant::now();
                 let handle = gio::spawn_blocking(move || {
-                    sess.execute_text_query_with_limit_blocking(&s, row_limit)
+                    sess.execute_text_query_with_limit_detailed_blocking(&s, row_limit)
                 });
 
                 match handle.await {
                     Ok(Ok(grid)) => {
                         let elapsed = format_duration(started.elapsed());
+                        remaining_rows = remaining_rows.saturating_sub(grid.rows.len());
                         let grid = Rc::new(grid);
                         let panel = build_result_panel(&obj, Rc::clone(&grid));
                         obj.imp().query_result_scroller.set_child(Some(&panel));
-                        let cap = if grid.truncated {
-                            format!(" (capped at {max_rows})")
+                        let status_msg = if total > 1 {
+                            format!("Statement {}/{total} succeeded • {elapsed}", idx + 1)
+                        } else if grid.truncated {
+                            format!("Results capped • {elapsed}")
                         } else {
-                            String::new()
+                            format!("Succeeded • {elapsed}")
                         };
-                        let status_msg = format!(
-                            "Stmt {}/{total} • {} rows • {} cols • {elapsed}{cap}",
-                            idx + 1,
-                            grid.rows.len(),
-                            grid.columns.len()
-                        );
                         obj.set_status_pill(
                             &status_msg,
                             if grid.truncated {
@@ -2807,14 +2916,14 @@ impl PgwatchWindow {
                         );
                         obj.record_history(
                             sql,
-                            format!("{} rows, {} columns", grid.rows.len(), grid.columns.len()),
+                            result_summary_text(&grid),
                             Some(elapsed),
                             HistoryStatus::Success,
                         );
                     }
-                    Ok(Err(err_msg)) => {
+                    Ok(Err(error)) => {
                         let password = obj.imp().active_password.borrow().clone();
-                        let err_msg = redact_known_secret(&err_msg, password.as_deref());
+                        let err_msg = execution_error_details(&error, password.as_deref());
                         let elapsed = format_duration(started.elapsed());
                         let status = history_status_for_error(&err_msg);
                         if status == HistoryStatus::Cancelled {
@@ -2844,9 +2953,6 @@ impl PgwatchWindow {
                                 Some(elapsed),
                                 status,
                             );
-                            obj.imp()
-                                .toast_overlay
-                                .add_toast(adw::Toast::new(&format!("Query error: {err_msg}")));
                         }
                         break;
                     }
@@ -2897,7 +3003,9 @@ impl PgwatchWindow {
         glib::spawn_future_local(async move {
             let sql_for_history = sql.clone();
             let started = Instant::now();
-            let handle = gio::spawn_blocking(move || session.run_explain_analyze_blocking(&sql));
+            let handle = gio::spawn_blocking(move || {
+                session.run_explain_analyze_detailed_blocking(&sql)
+            });
 
             match handle.await {
                 Ok(Ok(plan)) => {
@@ -2914,9 +3022,9 @@ impl PgwatchWindow {
                         HistoryStatus::Success,
                     );
                 }
-                Ok(Err(err_msg)) => {
+                Ok(Err(error)) => {
                     let password = obj.imp().active_password.borrow().clone();
-                    let err_msg = redact_known_secret(&err_msg, password.as_deref());
+                    let err_msg = execution_error_details(&error, password.as_deref());
                     let elapsed = format_duration(started.elapsed());
                     let status = history_status_for_error(&err_msg);
                     if status == HistoryStatus::Cancelled {
@@ -2946,9 +3054,6 @@ impl PgwatchWindow {
                             Some(elapsed),
                             status,
                         );
-                        obj.imp()
-                            .toast_overlay
-                            .add_toast(adw::Toast::new(&format!("EXPLAIN failed: {err_msg}")));
                     }
                 }
                 Err(join_err) => {
@@ -4123,7 +4228,7 @@ impl PgwatchWindow {
                                 relation_for_sql.schema.replace('"', "\"\""),
                                 relation_for_sql.name.replace('"', "\"\"")
                             );
-                            obj_for_sql.imp().sql_text_view.buffer().set_text(&sql);
+                            obj_for_sql.replace_editor_text(&sql);
                             obj_for_sql
                                 .imp()
                                 .workspace_stack
@@ -4340,10 +4445,12 @@ impl PgwatchWindow {
         *imp.preview_result.borrow_mut() = None;
         imp.preview_sort.set(None);
         imp.open_in_sql_button.set_sensitive(false);
-        imp.inspector_title_label
-            .set_text(&format!("Loading {}.{}…", rel.schema, rel.name));
         imp.preview_grid_scroller.set_child(None::<&gtk::Widget>);
         self.clear_inspector_sections();
+        imp.inspector_empty_state
+            .set_title(&format!("Loading {}.{}…", rel.schema, rel.name));
+        imp.inspector_empty_state
+            .set_description(Some("Loading relation details and sample rows."));
         self.apply_sidebar_filter();
         imp.workspace_stack.set_visible_child_name("inspector");
         if imp.split_view.is_collapsed() {
@@ -4383,24 +4490,24 @@ impl PgwatchWindow {
                 }
                 Ok(Err(err_msg)) => {
                     if obj.imp().inspector_request_id.get() == request_id {
-                        obj.imp()
-                            .toast_overlay
-                            .add_toast(adw::Toast::new(&format!("Inspect failed: {err_msg}")));
-                        obj.imp().inspector_title_label.set_text(&format!(
+                        obj.clear_inspector_sections();
+                        obj.imp().inspector_empty_state.set_title(&format!(
                             "Could not load {}.{}",
                             rel_owned.schema, rel_owned.name
                         ));
+                        obj.imp().inspector_empty_state.set_description(Some(&err_msg));
                     }
                 }
                 Err(join_err) => {
                     if obj.imp().inspector_request_id.get() == request_id {
-                        obj.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
-                            "worker/runtime: inspector task failed: {join_err:?}"
-                        )));
-                        obj.imp().inspector_title_label.set_text(&format!(
+                        obj.clear_inspector_sections();
+                        obj.imp().inspector_empty_state.set_title(&format!(
                             "Could not load {}.{}",
                             rel_owned.schema, rel_owned.name
                         ));
+                        obj.imp().inspector_empty_state.set_description(Some(&format!(
+                            "The database worker failed: {join_err:?}"
+                        )));
                     }
                 }
             }
@@ -4417,6 +4524,13 @@ impl PgwatchWindow {
     ) {
         let imp = self.imp();
         *imp.inspected_relation.borrow_mut() = Some(rel.clone());
+        imp.inspector_empty_state.set_visible(false);
+        imp.inspector_header.set_visible(true);
+        imp.overview_group.set_visible(true);
+        imp.columns_group.set_visible(true);
+        imp.constraints_group.set_visible(true);
+        imp.indexes_group.set_visible(true);
+        imp.inspector_preview_section.set_visible(true);
         self.apply_sidebar_filter();
         imp.open_in_sql_button.set_sensitive(true);
         imp.inspector_title_label
@@ -4572,6 +4686,17 @@ impl PgwatchWindow {
 
     fn clear_inspector_sections(&self) {
         let imp = self.imp();
+        imp.inspector_empty_state.set_title("Select a table or view");
+        imp.inspector_empty_state.set_description(Some(
+            "Choose a relation in the database sidebar to inspect its columns, indexes, constraints, and sample rows.",
+        ));
+        imp.inspector_empty_state.set_visible(true);
+        imp.inspector_header.set_visible(false);
+        imp.overview_group.set_visible(false);
+        imp.columns_group.set_visible(false);
+        imp.constraints_group.set_visible(false);
+        imp.indexes_group.set_visible(false);
+        imp.inspector_preview_section.set_visible(false);
         for row in imp.overview_rows.borrow_mut().drain(..) {
             imp.overview_group.remove(&row);
         }
@@ -4881,6 +5006,7 @@ impl PgwatchWindow {
         imp.connection_status_spinner.set_spinning(connecting);
         imp.connection_status_spinner.set_visible(connecting);
         imp.connection_status_icon.set_visible(!connecting);
+        imp.connection_status_label.set_visible(connecting || !connected);
         imp.connection_status_button.set_sensitive(!connecting);
 
         if connecting {
@@ -4988,7 +5114,7 @@ impl PgwatchWindow {
                 *imp.conn_row.borrow_mut() = Some(row);
 
                 if self.sql_editor_text().trim().is_empty() {
-                    imp.sql_text_view.buffer().set_text(
+                    self.replace_editor_text(
                         "SELECT\n  current_database() AS db,\n  current_user AS role,\n  version() AS server_version;",
                     );
                 }
@@ -5297,6 +5423,7 @@ mod tests {
                 vec![Some(String::new())],
             ],
             truncated: true,
+            command_rows: None,
         };
 
         let ascending = sort_preview_rows(&result, 0, false);
@@ -5333,6 +5460,7 @@ mod tests {
                 vec![Some("third".to_string())],
             ],
             truncated: false,
+            command_rows: None,
         };
         assert_eq!(grid_to_tsv_rows(&grid, [1]), "name\nsecond\n");
     }
@@ -5343,8 +5471,31 @@ mod tests {
             columns: vec!["name".to_string()],
             rows: vec![vec![Some("row".to_string())]],
             truncated: true,
+            command_rows: None,
         };
         assert!(result_summary_text(&grid).contains("Fetch limit reached; more rows may exist"));
+    }
+
+    #[test]
+    fn result_summaries_keep_empty_columns_and_command_row_counts() {
+        let empty_select = TextResultSet {
+            columns: vec!["id".to_string(), "name".to_string()],
+            rows: Vec::new(),
+            truncated: false,
+            command_rows: Some(0),
+        };
+        assert_eq!(result_summary_text(&empty_select), "0 rows • 2 columns");
+
+        let update = TextResultSet {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            truncated: false,
+            command_rows: Some(12),
+        };
+        assert_eq!(
+            result_summary_text(&update),
+            "Statement completed • 12 rows affected"
+        );
     }
 
     #[test]
@@ -5357,6 +5508,7 @@ mod tests {
                 vec![Some("1.5".to_string())],
             ],
             truncated: false,
+            command_rows: None,
         };
         assert!(is_numeric_column(&numeric, 0));
 
@@ -5367,6 +5519,7 @@ mod tests {
                 vec![Some("unknown".to_string())],
             ],
             truncated: false,
+            command_rows: None,
         };
         assert!(!is_numeric_column(&mixed, 0));
     }
