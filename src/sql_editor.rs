@@ -746,6 +746,7 @@ fn draw_line_numbers(
     );
     let line_number_font_size = font_size * 0.86;
     context.set_font_size(line_number_font_size);
+    let font_extents = context.font_extents().ok();
 
     for line in first_line..buffer.line_count() {
         let Some(iter) = buffer.iter_at_line(line) else {
@@ -766,10 +767,22 @@ fn draw_line_numbers(
                 alpha,
             );
             let label = (line + 1).to_string();
-            let text_width = label.chars().count() as f64 * line_number_font_size * 0.6;
+            let text_extents = context.text_extents(&label).ok();
+            let text_width = text_extents
+                .as_ref()
+                .map(|extents| extents.x_advance())
+                .unwrap_or_else(|| label.chars().count() as f64 * line_number_font_size * 0.6);
+            let baseline = font_extents
+                .as_ref()
+                .map(|extents| {
+                    f64::from(y)
+                        + (f64::from(rect.height()) - extents.height()) / 2.0
+                        + extents.ascent()
+                })
+                .unwrap_or(f64::from(y + rect.height() - 4));
             context.move_to(
                 (f64::from(width) - text_width - 8.0).max(4.0),
-                f64::from(y + rect.height() - 4),
+                baseline,
             );
             let _ = context.show_text(&label);
         }
