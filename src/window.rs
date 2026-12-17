@@ -1841,9 +1841,9 @@ mod imp {
                 move |_, key, _, state| {
                     if state.contains(gdk::ModifierType::CONTROL_MASK)
                         && (key == gdk::Key::plus
+                            || key == gdk::Key::equal
                             || key == gdk::Key::KP_Add
-                            || (key == gdk::Key::equal
-                                && state.contains(gdk::ModifierType::SHIFT_MASK)))
+                            || key == gdk::Key::KP_Equal)
                     {
                         obj.adjust_editor_font_size(1);
                         return glib::Propagation::Stop;
