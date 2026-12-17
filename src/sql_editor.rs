@@ -721,6 +721,11 @@ fn draw_line_numbers(
         .buffer()
         .iter_at_mark(&buffer.get_insert())
         .line();
+    let active_row = buffer.iter_at_line(active_line).map(|iter| {
+        let rect = text_view.iter_location(&iter);
+        let (_, y) = text_view.buffer_to_window_coords(gtk::TextWindowType::Widget, 0, rect.y());
+        (y, rect.height())
+    });
     let style_manager = adw::StyleManager::default();
     let foreground = if style_manager.is_dark() {
         gdk::RGBA::new(0.60, 0.60, 0.59, 1.0)
@@ -754,9 +759,19 @@ fn draw_line_numbers(
         };
         let rect = text_view.iter_location(&iter);
         let (_, y) = text_view.buffer_to_window_coords(gtk::TextWindowType::Widget, 0, rect.y());
+        // If GTK reports two logical rows at the same vertical position (for
+        // example while the view is being resized), keep the active row's
+        // number and suppress the inactive one instead of compositing digits.
+        if line != active_line
+            && active_row.is_some_and(|(active_y, active_height)| {
+                y < active_y + active_height && y + rect.height() > active_y
+            })
+        {
+            continue;
+        }
         if y + rect.height() >= 0 && y <= height {
             let (color, alpha) = if line == active_line {
-                (&accent, 0.95)
+                (&accent, 1.0)
             } else {
                 (&foreground, 0.58)
             };
