@@ -2407,10 +2407,7 @@ impl PgwatchWindow {
     }
 
     pub fn apply_editor_line_numbers(&self, enabled: bool) {
-        let imp = self.imp();
-        imp.sql_line_numbers.set_visible(enabled);
-        imp.sql_text_view
-            .set_left_margin(if enabled { 58 } else { 14 });
+        self.imp().sql_line_numbers.set_visible(enabled);
     }
 
     pub fn apply_editor_word_wrap(&self, enabled: bool) {

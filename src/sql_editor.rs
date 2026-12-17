@@ -768,10 +768,15 @@ fn draw_line_numbers(
             );
             let label = (line + 1).to_string();
             let text_extents = context.text_extents(&label).ok();
-            let text_width = text_extents
+            let (text_width, x_bearing) = text_extents
                 .as_ref()
-                .map(|extents| extents.x_advance())
-                .unwrap_or_else(|| label.chars().count() as f64 * line_number_font_size * 0.6);
+                .map(|extents| (extents.x_advance(), extents.x_bearing()))
+                .unwrap_or_else(|| {
+                    (
+                        label.chars().count() as f64 * line_number_font_size * 0.6,
+                        0.0,
+                    )
+                });
             let baseline = font_extents
                 .as_ref()
                 .map(|extents| {
@@ -780,10 +785,10 @@ fn draw_line_numbers(
                         + extents.ascent()
                 })
                 .unwrap_or(f64::from(y + rect.height() - 4));
-            context.move_to(
-                (f64::from(width) - text_width - 8.0).max(4.0),
-                baseline,
-            );
+            // Account for glyph bearings when right-aligning. Placing by advance
+            // alone can clip the active digit against the gutter edge.
+            let x = (f64::from(width) - text_width - 8.0 - x_bearing).max(4.0);
+            context.move_to(x, baseline);
             let _ = context.show_text(&label);
         }
         if y > height {
