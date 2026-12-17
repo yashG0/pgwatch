@@ -453,22 +453,6 @@ const PGWATCH_CSS: &str = r#"
     box-shadow: none;
     background: none;
 }
-.pg-connect-status-page image {
-    -gtk-icon-size: 72px;
-    color: @accent_color;
-}
-.pg-connect-profile-card {
-    padding: 14px 18px;
-    background-color: alpha(@view_fg_color, 0.035);
-    border: 1px solid @borders;
-    border-radius: 12px;
-}
-.pg-connect-profile-caption {
-    font-size: 0.75em;
-    font-weight: 700;
-    letter-spacing: 0.04em;
-    color: alpha(@view_fg_color, 0.64);
-}
 .pg-metric-card {
     background-color: alpha(@view_fg_color, 0.035);
     border: 1px solid @borders;
@@ -1449,12 +1433,6 @@ mod imp {
         #[template_child]
         pub empty_connect_button: TemplateChild<gtk::Button>,
         #[template_child]
-        pub connect_profile_card: TemplateChild<gtk::Box>,
-        #[template_child]
-        pub connect_profile_name: TemplateChild<gtk::Label>,
-        #[template_child]
-        pub connect_profile_target: TemplateChild<gtk::Label>,
-        #[template_child]
         pub workspace_stack: TemplateChild<adw::ViewStack>,
         #[template_child]
         pub run_sql_button: TemplateChild<gtk::Button>,
@@ -1589,9 +1567,6 @@ mod imp {
                 root_stack: TemplateChild::default(),
                 status_page: TemplateChild::default(),
                 empty_connect_button: TemplateChild::default(),
-                connect_profile_card: TemplateChild::default(),
-                connect_profile_name: TemplateChild::default(),
-                connect_profile_target: TemplateChild::default(),
                 workspace_stack: TemplateChild::default(),
                 inspector_empty_state: TemplateChild::default(),
                 inspector_header: TemplateChild::default(),
@@ -5256,14 +5231,6 @@ impl PgwatchWindow {
                 imp.root_stack.set_visible_child_name("disconnected");
                 imp.workspace_title_stack.set_visible(false);
 
-                if let Some(cfg) = cfg_opt.as_ref() {
-                    imp.connect_profile_name.set_text(&cfg.name);
-                    imp.connect_profile_target.set_text(&cfg.display_target());
-                    imp.connect_profile_card.set_visible(true);
-                } else {
-                    imp.connect_profile_card.set_visible(false);
-                }
-
                 if matches!(
                     connection_state,
                     ConnectionUiState::Connecting | ConnectionUiState::Switching
@@ -5281,12 +5248,25 @@ impl PgwatchWindow {
                 } else if connection_state == ConnectionUiState::Failed {
                     let err = last_err.as_deref().unwrap_or("The connection failed.");
                     imp.status_page.set_title("Connection Failed");
-                    imp.status_page.set_description(Some(err));
+                    let profile = cfg_opt
+                        .as_ref()
+                        .map(|cfg| {
+                            format!("\n\nSaved profile: {} · {}", cfg.name, cfg.display_target())
+                        })
+                        .unwrap_or_default();
+                    imp.status_page
+                        .set_description(Some(&format!("{err}{profile}")));
                 } else {
-                    imp.status_page.set_title("Welcome to PgWatch");
-                    imp.status_page.set_description(Some(
-                        "Connect to PostgreSQL to explore schemas, run SQL, and monitor database activity.",
-                    ));
+                    imp.status_page.set_title("Connect to PostgreSQL");
+                    let profile = cfg_opt
+                        .as_ref()
+                        .map(|cfg| {
+                            format!("Saved profile: {} · {}.", cfg.name, cfg.display_target())
+                        })
+                        .unwrap_or_else(|| "Choose a PostgreSQL connection profile.".to_string());
+                    imp.status_page.set_description(Some(&format!(
+                        "{profile} Select Connect to review or edit the profile. Preferences are available here or from the app menu."
+                    )));
                 }
 
                 let (title, subtitle, icon_cls) = match cfg_opt {

@@ -166,89 +166,30 @@
                             <property name="child">
                               <object class="AdwStatusPage" id="status_page">
                                 <property name="vexpand">True</property>
-                                <property name="icon-name">database-symbolic</property>
-                                <property name="title" translatable="yes">Welcome to PgWatch</property>
-                                <property name="description" translatable="yes">Connect to PostgreSQL to explore schemas, run SQL, and monitor database activity.</property>
-                                <style>
-                                  <class name="pg-connect-status-page"/>
-                                </style>
+                                <property name="icon-name">network-server-symbolic</property>
+                                <property name="title" translatable="yes">Connect to PostgreSQL</property>
+                                <property name="description" translatable="yes">Browse catalogs, inspect indexes, run guarded SQL, analyze EXPLAIN plans, and monitor locks.</property>
                                 <child>
                                   <object class="GtkBox">
-                                    <property name="orientation">vertical</property>
-                                    <property name="spacing">16</property>
+                                    <property name="orientation">horizontal</property>
+                                    <property name="spacing">8</property>
                                     <property name="halign">center</property>
                                     <child>
-                                      <object class="GtkBox" id="connect_profile_card">
-                                        <property name="orientation">horizontal</property>
-                                        <property name="spacing">12</property>
-                                        <property name="visible">False</property>
-                                        <property name="halign">fill</property>
-                                        <child>
-                                          <object class="GtkImage">
-                                            <property name="icon-name">network-server-symbolic</property>
-                                            <property name="pixel-size">24</property>
-                                            <property name="valign">center</property>
-                                            <style><class name="accent"/></style>
-                                          </object>
-                                        </child>
-                                        <child>
-                                          <object class="GtkBox">
-                                            <property name="orientation">vertical</property>
-                                            <property name="spacing">3</property>
-                                            <property name="hexpand">True</property>
-                                            <child>
-                                              <object class="GtkLabel">
-                                                <property name="label" translatable="yes">SAVED CONNECTION</property>
-                                                <property name="xalign">0</property>
-                                                <style><class name="pg-connect-profile-caption"/></style>
-                                              </object>
-                                            </child>
-                                            <child>
-                                              <object class="GtkLabel" id="connect_profile_name">
-                                                <property name="label" translatable="yes">Local PostgreSQL</property>
-                                                <property name="xalign">0</property>
-                                                <property name="ellipsize">end</property>
-                                                <property name="max-width-chars">38</property>
-                                                <style><class name="heading"/></style>
-                                              </object>
-                                            </child>
-                                            <child>
-                                              <object class="GtkLabel" id="connect_profile_target">
-                                                <property name="label">localhost:5432</property>
-                                                <property name="xalign">0</property>
-                                                <property name="ellipsize">end</property>
-                                                <property name="max-width-chars">48</property>
-                                                <style><class name="dim-label"/></style>
-                                              </object>
-                                            </child>
-                                          </object>
-                                        </child>
+                                      <object class="GtkButton" id="empty_connect_button">
+                                        <property name="label" translatable="yes">Connect</property>
                                         <style>
-                                          <class name="card"/>
-                                          <class name="pg-connect-profile-card"/>
+                                          <class name="suggested-action"/>
+                                          <class name="pill"/>
                                         </style>
                                       </object>
                                     </child>
                                     <child>
-                                      <object class="GtkBox">
-                                        <property name="orientation">horizontal</property>
-                                        <property name="spacing">8</property>
-                                        <property name="halign">center</property>
-                                        <child>
-                                          <object class="GtkButton" id="empty_connect_button">
-                                            <property name="label" translatable="yes">Connect</property>
-                                            <style>
-                                              <class name="suggested-action"/>
-                                            </style>
-                                          </object>
-                                        </child>
-                                        <child>
-                                          <object class="GtkButton">
-                                            <property name="label" translatable="yes">Preferences</property>
-                                            <property name="action-name">app.preferences</property>
-                                            <style><class name="flat"/></style>
-                                          </object>
-                                        </child>
+                                      <object class="GtkButton">
+                                        <property name="label" translatable="yes">Preferences</property>
+                                        <property name="action-name">app.preferences</property>
+                                        <style>
+                                          <class name="flat"/>
+                                        </style>
                                       </object>
                                     </child>
                                   </object>
