@@ -85,6 +85,29 @@ impl PgCoreError {
     }
 
     pub fn classified_message(&self) -> String {
+        if let Self::Postgres(error) = self {
+            if let Some(db_error) = error.as_db_error() {
+                let mut details = vec![format!("{}: {}", self.category(), db_error.message())];
+                details.push(format!("SQLSTATE: {}", db_error.code().code()));
+                if let Some(detail) = db_error.detail() {
+                    details.push(format!("Detail: {detail}"));
+                }
+                if let Some(hint) = db_error.hint() {
+                    details.push(format!("Hint: {hint}"));
+                }
+                if let Some(position) = db_error.position() {
+                    let position = match position {
+                        tokio_postgres::error::ErrorPosition::Original(position)
+                        | tokio_postgres::error::ErrorPosition::Internal { position, .. } => {
+                            position
+                        }
+                    };
+                    details.push(format!("Position: character {position}"));
+                }
+                return details.join("\n");
+            }
+        }
+
         format!("{}: {self}", self.category())
     }
 }
@@ -920,7 +943,7 @@ async fn connect_postgres_with_events(
                     log_pg_failure("connection_task_ended", scope, &error);
                     let _ = event_sender.send(Some(PgConnectionFailure {
                         category: error.category(),
-                        message: error.to_string(),
+                        message: error.classified_message(),
                     }));
                 }
             });
@@ -944,7 +967,7 @@ async fn connect_postgres_with_events(
                     log_pg_failure("connection_task_ended", scope, &error);
                     let _ = event_sender.send(Some(PgConnectionFailure {
                         category: error.category(),
-                        message: error.to_string(),
+                        message: error.classified_message(),
                     }));
                 }
             });
@@ -1376,38 +1399,154 @@ pub async fn list_active_sessions(client: &Client) -> Result<Vec<ActiveSessionIn
         .collect())
 }
 
-/// Splits a SQL script into individual statements using PostgreSQL dialect rules
-/// (preserving `$$...$$` dollar-quoted blocks).
+/// Splits a SQL script at semicolons outside PostgreSQL strings and comments.
+/// Returned statements are slices of the original input, so tokenization never
+/// rewrites quoted text or dollar-quoted function bodies.
 pub fn split_sql_statements(sql: &str) -> Result<Vec<String>, PgCoreError> {
     let dialect = PostgreSqlDialect {};
-    let mut tokenizer = Tokenizer::new(&dialect, sql);
-    let tokens = tokenizer
+    Tokenizer::new(&dialect, sql)
         .tokenize()
         .map_err(|e| PgCoreError::SqlParse(e.to_string()))?;
 
-    let mut statements = Vec::new();
-    let mut current = String::new();
+    #[derive(Clone)]
+    enum State {
+        Normal,
+        SingleQuoted { backslash_escapes: bool },
+        DoubleQuoted,
+        LineComment,
+        BlockComment(usize),
+        DollarQuoted(Vec<u8>),
+    }
 
-    for token in tokens {
-        match token {
-            Token::SemiColon => {
-                let trimmed = current.trim();
-                if !trimmed.is_empty() {
-                    statements.push(trimmed.to_string());
+    fn dollar_delimiter(sql: &str, start: usize) -> Option<usize> {
+        let previous_is_identifier = sql[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| ch == '_' || ch == '$' || ch.is_alphanumeric());
+        if previous_is_identifier {
+            return None;
+        }
+
+        let bytes = sql.as_bytes();
+        let end = bytes[start + 1..].iter().position(|byte| *byte == b'$')? + start + 1;
+        let tag = std::str::from_utf8(&bytes[start + 1..end]).ok()?;
+        if !tag.is_empty()
+            && (!tag
+                .chars()
+                .next()
+                .is_some_and(|ch| ch == '_' || ch.is_alphabetic())
+                || !tag.chars().all(|ch| ch == '_' || ch.is_alphanumeric()))
+        {
+            return None;
+        }
+        Some(end + 1)
+    }
+
+    let mut statements = Vec::new();
+    let mut state = State::Normal;
+    let mut start = 0;
+    let mut i = 0;
+    let bytes = sql.as_bytes();
+    while i < bytes.len() {
+        match &mut state {
+            State::Normal => match bytes[i] {
+                b';' => {
+                    let statement = sql[start..i].trim();
+                    if !statement.is_empty() {
+                        statements.push(statement.to_string());
+                    }
+                    start = i + 1;
+                    i += 1;
                 }
-                current.clear();
+                b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                    state = State::LineComment;
+                    i += 2;
+                }
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    state = State::BlockComment(1);
+                    i += 2;
+                }
+                b'\'' => {
+                    let escape_prefix = i > 0
+                        && matches!(bytes[i - 1], b'e' | b'E')
+                        && (i < 2
+                            || !sql[..i - 2]
+                                .chars()
+                                .next_back()
+                                .is_some_and(|ch| ch == '_' || ch == '$' || ch.is_alphanumeric()));
+                    state = State::SingleQuoted {
+                        backslash_escapes: escape_prefix,
+                    };
+                    i += 1;
+                }
+                b'"' => {
+                    state = State::DoubleQuoted;
+                    i += 1;
+                }
+                b'$' => {
+                    if let Some(end) = dollar_delimiter(sql, i) {
+                        state = State::DollarQuoted(bytes[i..end].to_vec());
+                        i = end;
+                    } else {
+                        i += 1;
+                    }
+                }
+                _ => i += 1,
+            },
+            State::SingleQuoted { backslash_escapes } => {
+                if *backslash_escapes && bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                } else if bytes[i] == b'\'' {
+                    state = State::Normal;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
             }
-            Token::DollarQuotedString(dq) => {
-                let tag = dq.tag.as_deref().unwrap_or("");
-                current.push_str(&format!("${tag}${}$${tag}$", dq.value));
+            State::DoubleQuoted => {
+                if bytes[i] == b'"' && bytes.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    state = State::Normal;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
             }
-            other => {
-                current.push_str(&other.to_string());
+            State::LineComment => {
+                if matches!(bytes[i], b'\n' | b'\r') {
+                    state = State::Normal;
+                }
+                i += 1;
+            }
+            State::BlockComment(depth) => {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    *depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    *depth -= 1;
+                    i += 2;
+                    if *depth == 0 {
+                        state = State::Normal;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            State::DollarQuoted(delimiter) => {
+                if bytes[i..].starts_with(delimiter) {
+                    i += delimiter.len();
+                    state = State::Normal;
+                } else {
+                    i += 1;
+                }
             }
         }
     }
 
-    let trailing = current.trim();
+    let trailing = sql[start..].trim();
     if !trailing.is_empty() {
         statements.push(trailing.to_string());
     }

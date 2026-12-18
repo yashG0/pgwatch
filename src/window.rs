@@ -2329,24 +2329,26 @@ impl PgwatchWindow {
             row.add_suffix(&copy_button);
 
             let sql_to_run = entry.sql.clone();
-            let run_button = gtk::Button::with_label("Run");
-            run_button.add_css_class("flat");
-            run_button.set_valign(gtk::Align::Center);
-            run_button.set_tooltip_text(Some(
-                "Load and execute this redacted query; normal safety confirmation still applies",
+            let load_button = gtk::Button::with_label("Load");
+            load_button.add_css_class("flat");
+            load_button.set_valign(gtk::Align::Center);
+            load_button.set_tooltip_text(Some(
+                "Load the redacted SQL into the editor for review; it will not run automatically",
             ));
             let obj = self.clone();
-            run_button.connect_clicked(move |_| {
+            load_button.connect_clicked(move |_| {
                 obj.replace_editor_text(&sql_to_run);
                 obj.imp().workspace_stack.set_visible_child_name("sql");
-                obj.run_sql_statements();
+                obj.imp().sql_text_view.grab_focus();
+                obj.imp().toast_overlay.add_toast(adw::Toast::new(
+                    "Loaded redacted SQL. Review it before running.",
+                ));
             });
-            row.add_suffix(&run_button);
+            row.add_suffix(&load_button);
 
-            let full_sql = glib::markup_escape_text(&entry.sql);
             let detail_row = adw::ActionRow::builder()
                 .title("Full SQL")
-                .subtitle(full_sql)
+                .subtitle(entry.sql.clone())
                 .subtitle_lines(0)
                 .subtitle_selectable(true)
                 .use_markup(false)
@@ -2357,7 +2359,7 @@ impl PgwatchWindow {
 
             let summary_row = adw::ActionRow::builder()
                 .title("Result")
-                .subtitle(glib::markup_escape_text(&entry.summary))
+                .subtitle(entry.summary.clone())
                 .subtitle_lines(0)
                 .subtitle_selectable(true)
                 .use_markup(false)
@@ -2887,6 +2889,12 @@ impl PgwatchWindow {
     }
 
     fn run_sql_statements(&self) {
+        if self.imp().sql_query_in_flight.get() {
+            self.imp().toast_overlay.add_toast(adw::Toast::new(
+                "A query is already running. Wait or cancel it first.",
+            ));
+            return;
+        }
         if self.imp().exact_count_in_flight.get() {
             self.imp().toast_overlay.add_toast(adw::Toast::new(
                 "Wait for the exact row count to finish or cancel it first.",
@@ -2989,6 +2997,12 @@ impl PgwatchWindow {
     }
 
     fn execute_statement_list_async(&self, session: PgSession, statements: Vec<String>) {
+        if self.imp().sql_query_in_flight.get() {
+            self.imp().toast_overlay.add_toast(adw::Toast::new(
+                "A query is already running. Wait or cancel it first.",
+            ));
+            return;
+        }
         self.set_query_running(true);
         self.set_status_pill("Running...", "pg-pill-accent");
         self.show_query_loading_state("Executing SQL query…");
@@ -3090,6 +3104,12 @@ impl PgwatchWindow {
     }
 
     fn run_explain_async(&self) {
+        if self.imp().sql_query_in_flight.get() {
+            self.imp().toast_overlay.add_toast(adw::Toast::new(
+                "A query is already running. Wait or cancel it first.",
+            ));
+            return;
+        }
         if self.imp().exact_count_in_flight.get() {
             self.imp().toast_overlay.add_toast(adw::Toast::new(
                 "Wait for the exact row count to finish or cancel it first.",
