@@ -12,6 +12,7 @@ gettext-rs = { version = "0.7", features = ["gettext-system"] }
 gtk = { version = "0.9", package = "gtk4", features = ["gnome_47"] }
 oo7 = "0.7.3"
 pgwatch-core = { path = "crates/pg-core" }
+sourceview5 = "0.9"
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 
 [dependencies.adw]

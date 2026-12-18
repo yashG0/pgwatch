@@ -27,16 +27,18 @@ use std::time::{Duration, Instant};
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use gtk::{gdk, gio, glib};
+use sourceview5::prelude::{BufferExt, ViewExt};
 use pgwatch_core::{
-    classify_statement_risk, redact_sensitive_sql, split_sql_statements, ActiveSessionInfo,
-    ColumnInfo, ConstraintInfo, DatabasePerformanceOverview, ExplainPlan, ExplainPlanNode,
-    IndexInfo, PgConnectionConfig, PgExecutionError, PgSession, RelationInfo, SslMode,
-    StatementRisk, TextResultSet, INSPECTOR_PREVIEW_LIMIT,
+    classify_statement_risk, grid_to_json, pretty_json_if_valid, redact_sensitive_sql,
+    row_to_json, split_sql_statements, ActiveSessionInfo, ColumnInfo, ConstraintInfo,
+    DatabasePerformanceOverview, ExplainPlan, ExplainPlanNode, IndexInfo, PgConnectionConfig,
+    PgExecutionError, PgSession, RelationInfo, SslMode, StatementRisk, TextResultSet,
+    INSPECTOR_PREVIEW_LIMIT,
 };
 
 use crate::secrets;
 use crate::settings::{forget_saved_password, load_settings, persist_connection};
-use crate::sql_editor::{attach_sql_editor, SqlCompletionCatalog};
+use crate::sql_editor::{attach_sql_editor, SqlCompletionCatalog, SqlEditorController};
 
 const MAX_SIDEBAR_RENDER_ROWS: usize = 150;
 const MAX_GRID_RENDER_ROWS: usize = 200;
@@ -463,18 +465,12 @@ textview.pg-editor-view text {
     font-family: monospace;
     font-size: 14px;
     line-height: 1.5;
-    background-color: @view_bg_color;
-    color: @view_fg_color;
-}
-drawingarea.pg-editor-gutter {
-    background-color: alpha(@view_fg_color, 0.035);
-    border-right: 1px solid @borders;
 }
 .pg-result-surface {
     background-color: @view_bg_color;
 }
 .pg-result-toolbar {
-    padding: 10px 16px;
+    padding: 8px 14px;
     background-color: alpha(@view_fg_color, 0.03);
     border-bottom: 1px solid @borders;
 }
@@ -491,11 +487,14 @@ drawingarea.pg-editor-gutter {
     border-bottom: 1px solid alpha(@view_fg_color, 0.06);
 }
 .pg-result-cell {
-    padding: 8px 16px;
+    padding: 5px 12px;
     font-family: monospace;
 }
 .pg-session-cell {
     padding: 8px 10px;
+}
+columnview.pg-result-view row:nth-child(even) .pg-result-cell {
+    background-color: alpha(@view_fg_color, 0.025);
 }
 columnview row:hover .pg-session-cell,
 columnview row:hover .pg-result-cell {
@@ -505,6 +504,14 @@ columnview row:hover .pg-result-cell {
     background-color: alpha(@view_fg_color, 0.035);
     border: 1px solid @borders;
     border-radius: 10px;
+}
+.pg-plan-progress trough {
+    min-height: 6px;
+    border-radius: 999px;
+}
+.pg-plan-progress progress {
+    min-height: 6px;
+    border-radius: 999px;
 }
 columnview row:selected .pg-session-cell {
     background-color: color-mix(in srgb, @accent_bg_color 24%, transparent);
@@ -835,13 +842,19 @@ fn result_summary_text(grid_data: &TextResultSet) -> String {
     }
 }
 
-fn export_grid_to_file(window: &PgwatchWindow, grid_data: &TextResultSet, as_csv: bool) {
-    let content = if as_csv {
-        grid_to_csv(grid_data)
-    } else {
-        grid_to_tsv(grid_data)
+#[derive(Clone, Copy)]
+enum ExportFormat {
+    Csv,
+    Tsv,
+    Json,
+}
+
+fn export_grid_to_file(window: &PgwatchWindow, grid_data: &TextResultSet, format: ExportFormat) {
+    let (content, ext) = match format {
+        ExportFormat::Csv => (grid_to_csv(grid_data), "csv"),
+        ExportFormat::Tsv => (grid_to_tsv(grid_data), "tsv"),
+        ExportFormat::Json => (grid_to_json(grid_data), "json"),
     };
-    let ext = if as_csv { "csv" } else { "tsv" };
     let row_count = grid_data.rows.len();
 
     let dialog = gtk::FileDialog::builder()
@@ -883,6 +896,231 @@ fn export_grid_to_file(window: &PgwatchWindow, grid_data: &TextResultSet, as_csv
     });
 }
 
+fn open_row_inspector_dialog(
+    window: &PgwatchWindow,
+    grid_data: Rc<TextResultSet>,
+    initial_row_index: usize,
+) {
+    if grid_data.rows.is_empty() {
+        return;
+    }
+
+    let total_rows = grid_data.rows.len();
+    let current_index = Rc::new(Cell::new(initial_row_index.min(total_rows - 1)));
+
+    let dialog = adw::Dialog::builder()
+        .title(format!("Row {} of {total_rows}", current_index.get() + 1))
+        .content_width(660)
+        .content_height(window.height().saturating_sub(120).clamp(380, 700))
+        .build();
+
+    let toolbar_view = adw::ToolbarView::new();
+    let header = adw::HeaderBar::new();
+
+    let nav_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    nav_box.add_css_class("linked");
+    let prev_row_btn = gtk::Button::builder()
+        .icon_name("go-previous-symbolic")
+        .tooltip_text("Previous Row")
+        .build();
+    let next_row_btn = gtk::Button::builder()
+        .icon_name("go-next-symbolic")
+        .tooltip_text("Next Row")
+        .build();
+    nav_box.append(&prev_row_btn);
+    nav_box.append(&next_row_btn);
+    header.pack_start(&nav_box);
+
+    let copy_row_json_btn = gtk::Button::with_label("Copy Row as JSON");
+    copy_row_json_btn.add_css_class("flat");
+    header.pack_end(&copy_row_json_btn);
+    toolbar_view.add_top_bar(&header);
+
+    let list_box = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    list_box.set_margin_top(16);
+    list_box.set_margin_bottom(16);
+    list_box.set_margin_start(16);
+    list_box.set_margin_end(16);
+
+    let render_row: Rc<dyn Fn()> = {
+        let dialog = dialog.clone();
+        let grid_data = Rc::clone(&grid_data);
+        let current_index = Rc::clone(&current_index);
+        let list_box = list_box.clone();
+        let prev_row_btn = prev_row_btn.clone();
+        let next_row_btn = next_row_btn.clone();
+        let copy_row_json_btn = copy_row_json_btn.clone();
+        Rc::new(move || {
+            let row_idx = current_index.get();
+            dialog.set_title(&format!("Row {} of {total_rows}", row_idx + 1));
+            prev_row_btn.set_sensitive(row_idx > 0);
+            next_row_btn.set_sensitive(row_idx + 1 < total_rows);
+            copy_row_json_btn.set_label("Copy Row as JSON");
+
+            while let Some(child) = list_box.first_child() {
+                list_box.remove(&child);
+            }
+
+            let Some(row) = grid_data.rows.get(row_idx) else {
+                return;
+            };
+
+            let is_dark = adw::StyleManager::default().is_dark();
+            let json_lang = sourceview5::LanguageManager::default().language("json");
+            let scheme_mgr = sourceview5::StyleSchemeManager::default();
+            let scheme = scheme_mgr
+                .scheme(if is_dark { "Adwaita-dark" } else { "Adwaita" })
+                .or_else(|| {
+                    scheme_mgr.scheme(if is_dark { "classic-dark" } else { "classic" })
+                });
+
+            for (col_idx, col_name) in grid_data.columns.iter().enumerate() {
+                let cell = row.get(col_idx).cloned().unwrap_or(None);
+                let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+                card.add_css_class("pg-plan-node");
+
+                let card_inner = gtk::Box::new(gtk::Orientation::Vertical, 6);
+                card_inner.set_margin_top(10);
+                card_inner.set_margin_bottom(10);
+                card_inner.set_margin_start(12);
+                card_inner.set_margin_end(12);
+
+                let top_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                let name_lbl = gtk::Label::new(Some(col_name));
+                name_lbl.set_xalign(0.0);
+                name_lbl.set_hexpand(true);
+                name_lbl.add_css_class("heading");
+                top_row.append(&name_lbl);
+
+                match &cell {
+                    None => {
+                        let badge = gtk::Label::new(Some("NULL"));
+                        badge.add_css_class("dim-label");
+                        badge.add_css_class("pg-null-badge");
+                        top_row.append(&badge);
+                        card_inner.append(&top_row);
+                    }
+                    Some(raw_val) => {
+                        let pretty_json = pretty_json_if_valid(raw_val);
+                        let is_json = pretty_json.is_some();
+                        if is_json {
+                            let json_badge = gtk::Label::new(Some("JSON"));
+                            json_badge.add_css_class("pg-pill");
+                            json_badge.add_css_class("pg-pill-accent");
+                            top_row.append(&json_badge);
+                        }
+
+                        let display_val = pretty_json.unwrap_or_else(|| raw_val.clone());
+                        let copy_val = display_val.clone();
+                        let copy_btn = gtk::Button::with_label("Copy");
+                        copy_btn.add_css_class("flat");
+                        copy_btn.connect_clicked(move |btn| {
+                            if let Some(display) = gdk::Display::default() {
+                                display.clipboard().set_text(&copy_val);
+                            }
+                            btn.set_label("Copied");
+                        });
+                        top_row.append(&copy_btn);
+                        card_inner.append(&top_row);
+
+                        if is_json || display_val.contains('\n') || display_val.chars().count() > 80 {
+                            let buf = sourceview5::Buffer::new(None);
+                            buf.set_highlight_syntax(is_json);
+                            if is_json {
+                                if let Some(ref lang) = json_lang {
+                                    buf.set_language(Some(lang));
+                                }
+                            }
+                            if let Some(ref s) = scheme {
+                                buf.set_style_scheme(Some(s));
+                            }
+                            let text_buf: &gtk::TextBuffer = buf.upcast_ref();
+                            text_buf.set_text(&display_val);
+
+                            let sv = sourceview5::View::with_buffer(&buf);
+                            sv.set_editable(false);
+                            sv.set_monospace(true);
+                            sv.set_wrap_mode(gtk::WrapMode::WordChar);
+                            sv.add_css_class("pg-editor-view");
+                            let scroller = gtk::ScrolledWindow::builder()
+                                .min_content_height(72)
+                                .max_content_height(240)
+                                .child(&sv)
+                                .build();
+                            card_inner.append(&scroller);
+                        } else {
+                            let val_lbl = gtk::Label::new(Some(&display_val));
+                            val_lbl.set_xalign(0.0);
+                            val_lbl.set_selectable(true);
+                            val_lbl.set_wrap(true);
+                            val_lbl.add_css_class("monospace");
+                            card_inner.append(&val_lbl);
+                        }
+                    }
+                }
+
+                card.append(&card_inner);
+                list_box.append(&card);
+            }
+        })
+    };
+
+    render_row();
+
+    {
+        let current_index = Rc::clone(&current_index);
+        let render = Rc::clone(&render_row);
+        prev_row_btn.connect_clicked(move |_| {
+            let idx = current_index.get();
+            if idx > 0 {
+                current_index.set(idx - 1);
+                render();
+            }
+        });
+    }
+
+    {
+        let current_index = Rc::clone(&current_index);
+        let render = Rc::clone(&render_row);
+        next_row_btn.connect_clicked(move |_| {
+            let idx = current_index.get();
+            if idx + 1 < total_rows {
+                current_index.set(idx + 1);
+                render();
+            }
+        });
+    }
+
+    {
+        let grid_data = Rc::clone(&grid_data);
+        let current_index = Rc::clone(&current_index);
+        let win_weak = window.downgrade();
+        copy_row_json_btn.connect_clicked(move |btn| {
+            if let Some(row) = grid_data.rows.get(current_index.get()) {
+                let row_json = row_to_json(&grid_data.columns, row);
+                if let Some(display) = gdk::Display::default() {
+                    display.clipboard().set_text(&row_json);
+                }
+                btn.set_label("Copied");
+                if let Some(win) = win_weak.upgrade() {
+                    win.imp()
+                        .toast_overlay
+                        .add_toast(adw::Toast::new("Copied row as JSON"));
+                }
+            }
+        });
+    }
+
+    let scroller = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .hexpand(true)
+        .child(&list_box)
+        .build();
+    toolbar_view.set_content(Some(&scroller));
+    dialog.set_child(Some(&toolbar_view));
+    dialog.present(Some(window));
+}
+
 fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResultSet>) -> gtk::Box {
     let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
     container.add_css_class("pg-result-surface");
@@ -892,15 +1130,27 @@ fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResultSet>) -> g
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     bar.add_css_class("pg-result-toolbar");
 
-    let summary_text = result_summary_text(&grid_data);
-    let summary = gtk::Label::new(Some(&summary_text));
+    let base_summary_text = result_summary_text(&grid_data);
+    let summary = gtk::Label::new(Some(&base_summary_text));
     summary.set_hexpand(true);
     summary.set_xalign(0.0);
-    summary.add_css_class("dim-label");
+    if grid_data.truncated {
+        summary.add_css_class("warning");
+    } else {
+        summary.add_css_class("dim-label");
+    }
+
+    let has_rows = !grid_data.rows.is_empty();
+    let filter_entry = gtk::SearchEntry::builder()
+        .placeholder_text("Filter rows…")
+        .width_chars(18)
+        .build();
+    filter_entry.set_visible(has_rows);
 
     let copy_btn = gtk::Button::with_label("Copy TSV");
     copy_btn.add_css_class("flat");
     copy_btn.set_tooltip_text(Some("Copy all returned rows as tab-separated values"));
+    copy_btn.set_visible(has_rows);
     let copy_all_data = Rc::clone(&grid_data);
     let win_weak_copy = window.downgrade();
     copy_btn.connect_clicked(move |btn| {
@@ -920,16 +1170,106 @@ fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResultSet>) -> g
     for row_index in 0..grid_data.rows.len() {
         store.append(&glib::BoxedAnyObject::new(row_index));
     }
-    let selection_model = gtk::MultiSelection::new(Some(store));
+
+    let filter_query: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
+    let filter = gtk::CustomFilter::new({
+        let filter_data = Rc::clone(&grid_data);
+        let filter_query = Rc::clone(&filter_query);
+        move |obj| {
+            let query = filter_query.borrow();
+            if query.is_empty() {
+                return true;
+            }
+            let Some(boxed) = obj.downcast_ref::<glib::BoxedAnyObject>() else {
+                return false;
+            };
+            let row_idx = *boxed.borrow::<usize>();
+            let Some(row) = filter_data.rows.get(row_idx) else {
+                return false;
+            };
+            row.iter().any(|cell| match cell {
+                None => "null".contains(query.as_str()),
+                Some(val) => val.to_ascii_lowercase().contains(query.as_str()),
+            })
+        }
+    });
+    let filter_model = gtk::FilterListModel::new(Some(store), Some(filter.clone()));
+
+    let column_view = gtk::ColumnView::new(None::<gtk::SelectionModel>);
+    column_view.set_hexpand(true);
+    column_view.set_vexpand(true);
+    column_view.set_show_column_separators(true);
+    column_view.set_show_row_separators(true);
+    column_view.add_css_class("data-table");
+    column_view.add_css_class("monospace");
+    column_view.add_css_class("pg-result-view");
+
+    let sort_model = gtk::SortListModel::new(Some(filter_model.clone()), column_view.sorter());
+    let selection_model = gtk::MultiSelection::new(Some(sort_model));
+    column_view.set_model(Some(&selection_model));
+
+    {
+        let filter = filter.clone();
+        let filter_query = Rc::clone(&filter_query);
+        let filter_model = filter_model.clone();
+        let summary = summary.clone();
+        let base_summary = base_summary_text.clone();
+        let total_rows = grid_data.rows.len();
+        filter_entry.connect_search_changed(move |entry| {
+            let q = entry.text().trim().to_ascii_lowercase();
+            *filter_query.borrow_mut() = q.clone();
+            filter.changed(gtk::FilterChange::Different);
+            if q.is_empty() {
+                summary.set_text(&base_summary);
+            } else {
+                summary.set_text(&format!(
+                    "Showing {} of {} rows",
+                    filter_model.n_items(),
+                    total_rows
+                ));
+            }
+        });
+    }
+
+    let inspect_row_btn = gtk::Button::with_label("Inspect");
+    inspect_row_btn.add_css_class("flat");
+    inspect_row_btn.set_tooltip_text(Some("Inspect selected row (or double-click any row)"));
+    inspect_row_btn.set_sensitive(false);
+    inspect_row_btn.set_visible(has_rows);
 
     let copy_selected_btn = gtk::Button::with_label("Copy Selected");
     copy_selected_btn.add_css_class("flat");
     copy_selected_btn.set_tooltip_text(Some("Copy selected rows as tab-separated values"));
     copy_selected_btn.set_sensitive(false);
+    copy_selected_btn.set_visible(has_rows);
     let copy_button = copy_selected_btn.clone();
+    let inspect_button = inspect_row_btn.clone();
     selection_model.connect_selection_changed(move |selection, _, _| {
-        copy_button.set_sensitive(selection.selection().size() > 0);
+        let count = selection.selection().size();
+        copy_button.set_sensitive(count > 0);
+        inspect_button.set_sensitive(count > 0);
     });
+    {
+        let inspect_data = Rc::clone(&grid_data);
+        let inspect_model = selection_model.clone();
+        let win_weak_inspect = window.downgrade();
+        inspect_row_btn.connect_clicked(move |_| {
+            let sel = inspect_model.selection();
+            if sel.is_empty() {
+                return;
+            }
+            let pos = sel.nth(0);
+            if let Some(item) = inspect_model
+                .item(pos)
+                .and_downcast::<glib::BoxedAnyObject>()
+            {
+                let row_index = *item.borrow::<usize>();
+                if let Some(win) = win_weak_inspect.upgrade() {
+                    open_row_inspector_dialog(&win, Rc::clone(&inspect_data), row_index);
+                }
+            }
+        });
+    }
     let selected_data = Rc::clone(&grid_data);
     let selected_model = selection_model.clone();
     let win_weak_selected = window.downgrade();
@@ -969,7 +1309,7 @@ fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResultSet>) -> g
     export_csv_btn.connect_clicked(move |_| {
         pop_csv.popdown();
         if let Some(win) = win_weak_csv.upgrade() {
-            export_grid_to_file(&win, &grid_csv, true);
+            export_grid_to_file(&win, &grid_csv, ExportFormat::Csv);
         }
     });
 
@@ -982,12 +1322,26 @@ fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResultSet>) -> g
     export_tsv_btn.connect_clicked(move |_| {
         pop_tsv.popdown();
         if let Some(win) = win_weak_tsv.upgrade() {
-            export_grid_to_file(&win, &grid_tsv, false);
+            export_grid_to_file(&win, &grid_tsv, ExportFormat::Tsv);
+        }
+    });
+
+    let export_json_btn = gtk::Button::with_label("Export as JSON (.json)");
+    export_json_btn.add_css_class("flat");
+    export_json_btn.set_halign(gtk::Align::Fill);
+    let grid_json = Rc::clone(&grid_data);
+    let win_weak_json = window.downgrade();
+    let pop_json = export_popover.clone();
+    export_json_btn.connect_clicked(move |_| {
+        pop_json.popdown();
+        if let Some(win) = win_weak_json.upgrade() {
+            export_grid_to_file(&win, &grid_json, ExportFormat::Json);
         }
     });
 
     export_menu_box.append(&export_csv_btn);
     export_menu_box.append(&export_tsv_btn);
+    export_menu_box.append(&export_json_btn);
 
     let export_content = adw::ButtonContent::builder()
         .icon_name("document-save-symbolic")
@@ -996,11 +1350,14 @@ fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResultSet>) -> g
     let export_menu_btn = gtk::MenuButton::builder()
         .child(&export_content)
         .popover(&export_popover)
-        .tooltip_text("Export query results to CSV or TSV")
+        .tooltip_text("Export query results to CSV, TSV, or JSON")
         .build();
     export_menu_btn.add_css_class("flat");
+    export_menu_btn.set_visible(has_rows);
 
     bar.append(&summary);
+    bar.append(&filter_entry);
+    bar.append(&inspect_row_btn);
     bar.append(&copy_btn);
     bar.append(&copy_selected_btn);
     bar.append(&export_menu_btn);
@@ -1014,14 +1371,6 @@ fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResultSet>) -> g
         container.append(&empty);
         return container;
     }
-
-    let column_view = gtk::ColumnView::new(Some(selection_model.clone()));
-    column_view.set_hexpand(true);
-    column_view.set_vexpand(true);
-    column_view.set_show_column_separators(true);
-    column_view.set_show_row_separators(true);
-    column_view.add_css_class("data-table");
-    column_view.add_css_class("monospace");
 
     let row_number_factory = gtk::SignalListItemFactory::new();
     row_number_factory.connect_setup(|_, object| {
@@ -1098,7 +1447,13 @@ fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResultSet>) -> g
                 .map(format_cell_display)
                 .unwrap_or_else(|| (String::new(), "", false));
 
-            label.set_text(&text);
+            let single_line = if text.contains('\n') || text.contains('\r') {
+                text.replace('\r', "").replace('\n', " ↵ ")
+            } else {
+                text.clone()
+            };
+
+            label.set_text(&single_line);
             label.remove_css_class("pg-null-badge");
             label.remove_css_class("pg-bool-badge");
             if !badge_class.is_empty() {
@@ -1117,7 +1472,65 @@ fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResultSet>) -> g
         if expanding_column == Some(column_index) {
             column.set_expand(true);
         }
+
+        let sort_data = Rc::clone(&grid_data);
+        let sorter = gtk::CustomSorter::new(move |a, b| {
+            let Some(a_box) = a.downcast_ref::<glib::BoxedAnyObject>() else {
+                return gtk::Ordering::Equal;
+            };
+            let Some(b_box) = b.downcast_ref::<glib::BoxedAnyObject>() else {
+                return gtk::Ordering::Equal;
+            };
+            let a_idx = *a_box.borrow::<usize>();
+            let b_idx = *b_box.borrow::<usize>();
+            let a_val = sort_data
+                .rows
+                .get(a_idx)
+                .and_then(|r| r.get(bind_column))
+                .and_then(Option::as_deref);
+            let b_val = sort_data
+                .rows
+                .get(b_idx)
+                .and_then(|r| r.get(bind_column))
+                .and_then(Option::as_deref);
+
+            let ord = match (a_val, b_val) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some(left), Some(right)) => {
+                    if numeric {
+                        match (left.trim().parse::<f64>(), right.trim().parse::<f64>()) {
+                            (Ok(l), Ok(r)) => l.total_cmp(&r),
+                            _ => left.to_lowercase().cmp(&right.to_lowercase()),
+                        }
+                    } else {
+                        left.to_lowercase().cmp(&right.to_lowercase())
+                    }
+                }
+            };
+            ord.into()
+        });
+        column.set_sorter(Some(&sorter));
         column_view.append_column(&column);
+    }
+
+    {
+        let inspect_data = Rc::clone(&grid_data);
+        let inspect_model = selection_model.clone();
+        let win_weak_inspect = window.downgrade();
+        column_view.connect_activate(move |_, pos| {
+            let Some(item) = inspect_model
+                .item(pos)
+                .and_downcast::<glib::BoxedAnyObject>()
+            else {
+                return;
+            };
+            let row_index = *item.borrow::<usize>();
+            if let Some(win) = win_weak_inspect.upgrade() {
+                open_row_inspector_dialog(&win, Rc::clone(&inspect_data), row_index);
+            }
+        });
     }
 
     let key_controller = gtk::EventControllerKey::new();
@@ -1262,7 +1675,20 @@ fn count_plan_nodes(node: &ExplainPlanNode) -> usize {
     1 + node.children.iter().map(count_plan_nodes).sum::<usize>()
 }
 
-fn build_plan_node_widget(node: &ExplainPlanNode, depth: usize) -> gtk::Expander {
+fn plan_node_runtime_fraction(node: &ExplainPlanNode, total_ms: f64) -> Option<f64> {
+    if total_ms <= 0.0 {
+        return None;
+    }
+    let node_ms = node.actual_total_time_ms?;
+    let loops = node.actual_loops.unwrap_or(1.0).max(1.0);
+    Some(((node_ms * loops) / total_ms).clamp(0.0, 1.0))
+}
+
+fn build_plan_node_widget(
+    node: &ExplainPlanNode,
+    depth: usize,
+    total_ms: f64,
+) -> gtk::Expander {
     let mut title = node.node_type.clone();
     if let Some(join_type) = &node.join_type {
         title = format!("{join_type} {title}");
@@ -1309,10 +1735,41 @@ fn build_plan_node_widget(node: &ExplainPlanNode, depth: usize) -> gtk::Expander
         ));
     }
 
-    let expander = gtk::Expander::new(Some(&title));
+    let expander = gtk::Expander::new(None);
     expander.set_expanded(depth == 0);
     expander.set_hexpand(true);
     expander.add_css_class("pg-plan-node");
+
+    let header_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    header_box.set_hexpand(true);
+    let title_lbl = gtk::Label::new(Some(&title));
+    title_lbl.set_xalign(0.0);
+    title_lbl.set_hexpand(true);
+    title_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    header_box.append(&title_lbl);
+
+    if let Some(frac) = plan_node_runtime_fraction(node, total_ms) {
+        let pct = frac * 100.0;
+        let bar = gtk::ProgressBar::new();
+        bar.set_fraction(frac);
+        bar.set_valign(gtk::Align::Center);
+        bar.set_size_request(96, -1);
+        bar.add_css_class("pg-plan-progress");
+        bar.set_tooltip_text(Some(&format!("{pct:.1}% of total execution time")));
+        header_box.append(&bar);
+
+        let pct_pill = gtk::Label::new(Some(&format!("{pct:.1}%")));
+        pct_pill.add_css_class("pg-pill");
+        if frac >= 0.5 {
+            pct_pill.add_css_class("pg-pill-error");
+        } else if frac >= 0.2 {
+            pct_pill.add_css_class("pg-pill-warning");
+        } else {
+            pct_pill.add_css_class("pg-pill-accent");
+        }
+        header_box.append(&pct_pill);
+    }
+    expander.set_label_widget(Some(&header_box));
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
     content.set_margin_start(12);
@@ -1361,11 +1818,26 @@ fn build_plan_node_widget(node: &ExplainPlanNode, depth: usize) -> gtk::Expander
     }
 
     for child in &node.children {
-        let child_widget = build_plan_node_widget(child, depth + 1);
+        let child_widget = build_plan_node_widget(child, depth + 1, total_ms);
         content.append(&child_widget);
     }
     expander.set_child(Some(&content));
     expander
+}
+
+fn build_plan_summary_chip(title: &str, value: &str) -> gtk::Box {
+    let chip = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    chip.set_hexpand(true);
+    let title_lbl = gtk::Label::new(Some(title));
+    title_lbl.set_xalign(0.0);
+    title_lbl.add_css_class("dim-label");
+    let val_lbl = gtk::Label::new(Some(value));
+    val_lbl.set_xalign(0.0);
+    val_lbl.add_css_class("heading");
+    val_lbl.add_css_class("monospace");
+    chip.append(&title_lbl);
+    chip.append(&val_lbl);
+    chip
 }
 
 fn build_plan_table(plan: &ExplainPlan) -> gtk::Box {
@@ -1377,15 +1849,42 @@ fn build_plan_table(plan: &ExplainPlan) -> gtk::Box {
     container.set_margin_start(10);
     container.set_margin_end(10);
 
-    let header = gtk::Label::new(Some(&format!(
-        "Planning: {} ms · Execution: {} ms",
-        format_plan_value(plan.planning_time_ms),
-        format_plan_value(plan.execution_time_ms)
-    )));
-    header.set_xalign(0.0);
-    header.set_wrap(true);
-    header.add_css_class("heading");
-    container.append(&header);
+    let total_ms = plan
+        .execution_time_ms
+        .or(plan.root.actual_total_time_ms)
+        .unwrap_or(0.0);
+    let node_count = count_plan_nodes(&plan.root);
+    let root_rows = plan
+        .root
+        .actual_rows
+        .or(plan.root.estimated_rows)
+        .map(|r| format!("{r:.0}"))
+        .unwrap_or_else(|| "n/a".to_string());
+
+    let summary_strip = gtk::Box::new(gtk::Orientation::Horizontal, 18);
+    summary_strip.add_css_class("pg-plan-node");
+    summary_strip.set_margin_bottom(2);
+    let summary_inner = gtk::Box::new(gtk::Orientation::Horizontal, 24);
+    summary_inner.set_margin_top(10);
+    summary_inner.set_margin_bottom(10);
+    summary_inner.set_margin_start(14);
+    summary_inner.set_margin_end(14);
+    summary_inner.set_hexpand(true);
+    summary_inner.append(&build_plan_summary_chip(
+        "Execution Time",
+        &format!("{} ms", format_plan_value(plan.execution_time_ms)),
+    ));
+    summary_inner.append(&build_plan_summary_chip(
+        "Planning Time",
+        &format!("{} ms", format_plan_value(plan.planning_time_ms)),
+    ));
+    summary_inner.append(&build_plan_summary_chip("Total Rows", &root_rows));
+    summary_inner.append(&build_plan_summary_chip(
+        "Plan Nodes",
+        &node_count.to_string(),
+    ));
+    summary_strip.append(&summary_inner);
+    container.append(&summary_strip);
 
     let note = gtk::Label::new(Some(
         "Estimated costs and rows come from the planner; actual rows and timings come from EXPLAIN ANALYZE. Row-mismatch and timing markers describe observations, not guaranteed improvements.",
@@ -1395,7 +1894,7 @@ fn build_plan_table(plan: &ExplainPlan) -> gtk::Box {
     note.set_max_width_chars(112);
     note.add_css_class("dim-label");
     container.append(&note);
-    container.append(&build_plan_node_widget(&plan.root, 0));
+    container.append(&build_plan_node_widget(&plan.root, 0, total_ms));
     container
 }
 
@@ -1450,6 +1949,8 @@ mod imp {
         #[template_child]
         pub explain_sql_button: TemplateChild<gtk::Button>,
         #[template_child]
+        pub format_sql_button: TemplateChild<gtk::Button>,
+        #[template_child]
         pub sample_sql_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub clear_sql_button: TemplateChild<gtk::Button>,
@@ -1458,9 +1959,9 @@ mod imp {
         #[template_child]
         pub sql_output_paned: TemplateChild<gtk::Paned>,
         #[template_child]
-        pub sql_text_view: TemplateChild<gtk::TextView>,
+        pub sql_editor_container: TemplateChild<gtk::Box>,
         #[template_child]
-        pub sql_line_numbers: TemplateChild<gtk::DrawingArea>,
+        pub sql_text_view: TemplateChild<sourceview5::View>,
         #[template_child]
         pub query_result_scroller: TemplateChild<gtk::ScrolledWindow>,
         #[template_child]
@@ -1511,6 +2012,7 @@ mod imp {
         pub history_group: TemplateChild<adw::PreferencesGroup>,
 
         pub sql_catalog: SqlCompletionCatalog,
+        pub editor_controller: RefCell<Option<SqlEditorController>>,
         pub cancel_sql_button: RefCell<Option<gtk::Button>>,
         pub active_config: RefCell<Option<PgConnectionConfig>>,
         pub active_password: RefCell<Option<String>>,
@@ -1583,12 +2085,13 @@ mod imp {
                 run_sql_button: TemplateChild::default(),
                 sql_more_button: TemplateChild::default(),
                 explain_sql_button: TemplateChild::default(),
+                format_sql_button: TemplateChild::default(),
                 sample_sql_button: TemplateChild::default(),
                 clear_sql_button: TemplateChild::default(),
                 query_status_pill: TemplateChild::default(),
                 sql_output_paned: TemplateChild::default(),
+                sql_editor_container: TemplateChild::default(),
                 sql_text_view: TemplateChild::default(),
-                sql_line_numbers: TemplateChild::default(),
                 query_result_scroller: TemplateChild::default(),
                 inspector_title_label: TemplateChild::default(),
                 open_in_sql_button: TemplateChild::default(),
@@ -1650,6 +2153,7 @@ mod imp {
                 session_last_refreshed: RefCell::new(None),
                 session_refresh_in_flight: Cell::new(false),
                 editor_zoom_scroll: Cell::new(0.0),
+                editor_controller: RefCell::new(None),
                 performance_rows: RefCell::new(Vec::new()),
                 history_rows: RefCell::new(Vec::new()),
                 session_timer: RefCell::new(None),
@@ -1666,6 +2170,7 @@ mod imp {
         type ParentType = adw::ApplicationWindow;
 
         fn class_init(klass: &mut Self::Class) {
+            sourceview5::View::ensure_type();
             klass.bind_template();
         }
 
@@ -1682,14 +2187,19 @@ mod imp {
 
             self.sql_text_view.add_css_class("pg-editor-view");
             self.sql_text_view.buffer().set_enable_undo(true);
-            attach_sql_editor(
+            let editor_ctrl = attach_sql_editor(
+                &self.sql_editor_container,
                 &self.sql_text_view,
-                &self.sql_line_numbers,
                 self.sql_catalog.clone(),
             );
+            *self.editor_controller.borrow_mut() = Some(editor_ctrl);
             let editor_settings = load_settings();
             obj.apply_editor_line_numbers(editor_settings.editor_line_numbers);
             obj.apply_editor_word_wrap(editor_settings.editor_word_wrap);
+            obj.apply_editor_line_spacing(
+                editor_settings.editor_font_size,
+                editor_settings.editor_line_height,
+            );
             let font_zoom_scroll =
                 gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
             font_zoom_scroll.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -1868,6 +2378,13 @@ mod imp {
                         return glib::Propagation::Stop;
                     }
                     if state.contains(gdk::ModifierType::CONTROL_MASK)
+                        && state.contains(gdk::ModifierType::SHIFT_MASK)
+                        && (key == gdk::Key::Return || key == gdk::Key::KP_Enter)
+                    {
+                        obj.run_statement_at_cursor();
+                        return glib::Propagation::Stop;
+                    }
+                    if state.contains(gdk::ModifierType::CONTROL_MASK)
                         && (key == gdk::Key::Return || key == gdk::Key::KP_Enter)
                     {
                         obj.run_sql_statements();
@@ -1884,6 +2401,18 @@ mod imp {
                 move |_| {
                     obj.imp().sql_more_button.popdown();
                     obj.run_explain_async();
+                }
+            ));
+
+            self.format_sql_button.connect_clicked(glib::clone!(
+                #[weak]
+                obj,
+                move |_| {
+                    obj.imp().sql_more_button.popdown();
+                    let ctrl = obj.imp().editor_controller.borrow().clone();
+                    if let Some(ctrl) = ctrl {
+                        ctrl.format_sql_buffer();
+                    }
                 }
             ));
 
@@ -2416,15 +2945,26 @@ impl PgwatchWindow {
             return;
         }
         settings.editor_font_size = next_size;
-        crate::settings::apply_editor_font(settings.editor_font_family, next_size);
-        self.imp().sql_line_numbers.queue_draw();
+        crate::settings::apply_editor_font(
+            settings.editor_font_family,
+            next_size,
+            settings.editor_line_height,
+        );
+        self.apply_editor_line_spacing(next_size, settings.editor_line_height);
+        self.refresh_editor_gutter();
         if let Err(error) = crate::settings::save_settings(&settings) {
             eprintln!("PgWatch editor font preference could not be saved: {error}");
         }
     }
 
+    pub fn apply_editor_line_spacing(&self, font_size_px: u32, line_height: f64) {
+        let (above, below) = crate::settings::editor_line_padding(font_size_px, line_height);
+        self.imp().sql_text_view.set_pixels_above_lines(above);
+        self.imp().sql_text_view.set_pixels_below_lines(below);
+    }
+
     pub fn apply_editor_line_numbers(&self, enabled: bool) {
-        self.imp().sql_line_numbers.set_visible(enabled);
+        self.imp().sql_text_view.set_show_line_numbers(enabled);
     }
 
     pub fn apply_editor_word_wrap(&self, enabled: bool) {
@@ -2436,7 +2976,7 @@ impl PgwatchWindow {
     }
 
     pub fn refresh_editor_gutter(&self) {
-        self.imp().sql_line_numbers.queue_draw();
+        self.imp().sql_text_view.queue_draw();
     }
 
     fn setup_sessions_table(&self) {
@@ -2840,6 +3380,7 @@ impl PgwatchWindow {
         }
         imp.sql_catalog.set_schemas(Vec::new());
         imp.sql_catalog.set_relations(Vec::new());
+        imp.sql_catalog.set_columns(Vec::new());
         imp.open_in_sql_button.set_sensitive(false);
         imp.query_result_scroller.set_child(None::<&gtk::Widget>);
         imp.preview_grid_scroller.set_child(None::<&gtk::Widget>);
@@ -2892,6 +3433,22 @@ impl PgwatchWindow {
     }
 
     fn run_sql_statements(&self) {
+        let raw_sql = self.sql_selected_or_all_text();
+        self.run_sql_text(raw_sql);
+    }
+
+    fn run_statement_at_cursor(&self) {
+        let stmt = self
+            .imp()
+            .editor_controller
+            .borrow()
+            .as_ref()
+            .and_then(|ctrl| ctrl.statement_at_cursor())
+            .unwrap_or_else(|| self.sql_selected_or_all_text());
+        self.run_sql_text(stmt);
+    }
+
+    fn run_sql_text(&self, raw_sql: String) {
         if self.imp().sql_query_in_flight.get() {
             self.imp().toast_overlay.add_toast(adw::Toast::new(
                 "A query is already running. Wait or cancel it first.",
@@ -2916,7 +3473,9 @@ impl PgwatchWindow {
             ));
             return;
         }
-        let raw_sql = self.sql_selected_or_all_text();
+        if let Some(ctrl) = self.imp().editor_controller.borrow().as_ref() {
+            ctrl.clear_error_marker();
+        }
 
         let statements = match split_sql_statements(&raw_sql) {
             Ok(stmts) if !stmts.is_empty() => stmts,
@@ -3090,6 +3649,11 @@ impl PgwatchWindow {
                                 .toast_overlay
                                 .add_toast(adw::Toast::new("Query cancelled"));
                         } else {
+                            if let Some(pos) = error.position {
+                                if let Some(ctrl) = obj.imp().editor_controller.borrow().as_ref() {
+                                    ctrl.set_error_position(&sql, pos, &error.message);
+                                }
+                            }
                             obj.set_status_pill(
                                 &format!("Query Failed • {elapsed}"),
                                 "pg-pill-error",
@@ -3149,6 +3713,9 @@ impl PgwatchWindow {
             return;
         }
         let sql = self.sql_selected_or_all_text();
+        if let Some(ctrl) = self.imp().editor_controller.borrow().as_ref() {
+            ctrl.clear_error_marker();
+        }
         self.set_query_running(true);
         self.set_status_pill("Analyzing Plan...", "pg-pill-accent");
         self.show_query_loading_state("Analyzing execution plan…");
@@ -3196,6 +3763,19 @@ impl PgwatchWindow {
                             .toast_overlay
                             .add_toast(adw::Toast::new("EXPLAIN cancelled"));
                     } else {
+                        if let Some(pos) = error.position {
+                            let explain_prefix_len =
+                                "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ".chars().count() as u32;
+                            if pos > explain_prefix_len {
+                                if let Some(ctrl) = obj.imp().editor_controller.borrow().as_ref() {
+                                    ctrl.set_error_position(
+                                        &sql_for_history,
+                                        pos - explain_prefix_len,
+                                        &error.message,
+                                    );
+                                }
+                            }
+                        }
                         obj.set_status_pill(
                             &format!("EXPLAIN Failed • {elapsed}"),
                             "pg-pill-error",
@@ -4494,6 +5074,7 @@ impl PgwatchWindow {
         }
         imp.sql_catalog.set_schemas(schemas);
         imp.sql_catalog.set_relations(Vec::new());
+        imp.sql_catalog.set_columns(Vec::new());
         self.apply_sidebar_filter();
         self.load_all_relations_async();
     }
@@ -4522,6 +5103,8 @@ impl PgwatchWindow {
         self.apply_sidebar_filter();
 
         let obj = self.clone();
+        let session_for_cols = session.clone();
+        let session_identity_for_cols = session_identity.clone();
         glib::spawn_future_local(async move {
             let handle = gio::spawn_blocking(move || session.fetch_all_relations_blocking());
             match handle.await {
@@ -4543,6 +5126,30 @@ impl PgwatchWindow {
                             obj.select_schema(&schema);
                         }
                         obj.apply_sidebar_filter();
+
+                        let obj_cols = obj.clone();
+                        glib::spawn_future_local(async move {
+                            let col_handle = gio::spawn_blocking(move || {
+                                session_for_cols.fetch_all_columns_blocking()
+                            });
+                            if let Ok(Ok(columns)) = col_handle.await {
+                                let still_current = obj_cols.imp().explorer_request_id.get()
+                                    == request_id
+                                    && obj_cols
+                                        .imp()
+                                        .active_session
+                                        .borrow()
+                                        .as_ref()
+                                        .is_some_and(|active| {
+                                            active.is_same_session_identity(
+                                                &session_identity_for_cols,
+                                            )
+                                        });
+                                if still_current {
+                                    obj_cols.imp().sql_catalog.set_columns(columns);
+                                }
+                            }
+                        });
                     }
                 }
                 Ok(Err(err_msg)) => {
@@ -5687,5 +6294,26 @@ mod tests {
         assert_eq!(expandable_text_column(&[false, false, true]), None);
         assert_eq!(expandable_text_column(&[true, false]), Some(1));
         assert_eq!(expandable_text_column(&[true, true]), None);
+    }
+
+    #[test]
+    fn explain_node_runtime_fraction_handles_loops_and_bounds() {
+        let node = ExplainPlanNode {
+            node_type: "Index Scan".into(),
+            relation_name: Some("users".into()),
+            alias: None,
+            join_type: None,
+            estimated_rows: Some(10.0),
+            actual_rows: Some(10.0),
+            total_cost: Some(5.0),
+            actual_total_time_ms: Some(12.5),
+            actual_loops: Some(4.0),
+            shared_hit_blocks: None,
+            shared_read_blocks: None,
+            children: vec![],
+        };
+        assert_eq!(plan_node_runtime_fraction(&node, 100.0), Some(0.5));
+        assert_eq!(plan_node_runtime_fraction(&node, 25.0), Some(1.0));
+        assert_eq!(plan_node_runtime_fraction(&node, 0.0), None);
     }
 }

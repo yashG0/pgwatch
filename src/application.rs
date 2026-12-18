@@ -28,9 +28,9 @@ use gtk::{gio, glib};
 use crate::config::VERSION;
 use crate::settings::{
     self, AppSettings, AppTheme, EditorFontFamily, DEFAULT_EDITOR_FONT_SIZE,
-    DEFAULT_RESULT_ROW_LIMIT,
-    MAX_MONITOR_REFRESH_SECONDS, MAX_RESULT_ROW_LIMIT, MIN_MONITOR_REFRESH_SECONDS,
-    MIN_RESULT_ROW_LIMIT,
+    DEFAULT_EDITOR_LINE_HEIGHT, DEFAULT_RESULT_ROW_LIMIT, MAX_EDITOR_LINE_HEIGHT,
+    MAX_MONITOR_REFRESH_SECONDS, MAX_RESULT_ROW_LIMIT, MIN_EDITOR_LINE_HEIGHT,
+    MIN_MONITOR_REFRESH_SECONDS, MIN_RESULT_ROW_LIMIT,
 };
 use crate::PgwatchWindow;
 
@@ -61,6 +61,7 @@ mod imp {
 
     impl ApplicationImpl for PgwatchApplication {
         fn activate(&self) {
+            sourceview5::init();
             let application = self.obj();
             if let Some(display) = gtk::gdk::Display::default() {
                 let icon_theme = gtk::IconTheme::for_display(&display);
@@ -198,7 +199,11 @@ impl PgwatchApplication {
         font_family_row.connect_selected_notify(move |row| {
             let mut s = app_for_font_family.imp().settings.borrow().clone();
             s.editor_font_family = EditorFontFamily::from_index(row.selected());
-            settings::apply_editor_font(s.editor_font_family, s.editor_font_size);
+            settings::apply_editor_font(
+                s.editor_font_family,
+                s.editor_font_size,
+                s.editor_line_height,
+            );
             if let Err(err) = settings::save_settings(&s) {
                 eprintln!("PgWatch settings could not be saved: {err}");
             }
@@ -219,13 +224,53 @@ impl PgwatchApplication {
         font_row.connect_value_notify(move |row| {
             let mut s = app_for_font.imp().settings.borrow().clone();
             s.editor_font_size = row.value().round() as u32;
-            settings::apply_editor_font(s.editor_font_family, s.editor_font_size);
+            settings::apply_editor_font(
+                s.editor_font_family,
+                s.editor_font_size,
+                s.editor_line_height,
+            );
             if let Err(err) = settings::save_settings(&s) {
                 eprintln!("PgWatch settings could not be saved: {err}");
             }
+            let font_size = s.editor_font_size;
+            let line_height = s.editor_line_height;
             *app_for_font.imp().settings.borrow_mut() = s;
             if let Some(window) = app_for_font.active_window() {
                 if let Ok(window) = window.downcast::<PgwatchWindow>() {
+                    window.apply_editor_line_spacing(font_size, line_height);
+                    window.refresh_editor_gutter();
+                }
+            }
+        });
+
+        let line_height_row = adw::SpinRow::with_range(
+            MIN_EDITOR_LINE_HEIGHT,
+            MAX_EDITOR_LINE_HEIGHT,
+            0.1,
+        );
+        line_height_row.set_digits(1);
+        line_height_row.set_title("Line height");
+        line_height_row.set_subtitle("Vertical line spacing multiplier (DataGrip default: 1.2)");
+        line_height_row.set_value(current.editor_line_height);
+
+        let app_for_line_height = self.clone();
+        line_height_row.connect_value_notify(move |row| {
+            let mut s = app_for_line_height.imp().settings.borrow().clone();
+            s.editor_line_height = (row.value() * 10.0).round() / 10.0;
+            settings::apply_editor_font(
+                s.editor_font_family,
+                s.editor_font_size,
+                s.editor_line_height,
+            );
+            if let Err(err) = settings::save_settings(&s) {
+                eprintln!("PgWatch settings could not be saved: {err}");
+            }
+            let font_size = s.editor_font_size;
+            let line_height = s.editor_line_height;
+            *app_for_line_height.imp().settings.borrow_mut() = s;
+            if let Some(window) = app_for_line_height.active_window() {
+                if let Ok(window) = window.downcast::<PgwatchWindow>() {
+                    window.apply_editor_line_spacing(font_size, line_height);
                     window.refresh_editor_gutter();
                 }
             }
@@ -233,6 +278,7 @@ impl PgwatchApplication {
 
         editor_group.add(&font_family_row);
         editor_group.add(&font_row);
+        editor_group.add(&line_height_row);
 
         let line_numbers_row = adw::SwitchRow::builder()
             .title("Show line numbers")
@@ -345,6 +391,7 @@ impl PgwatchApplication {
         let app_for_reset = self.clone();
         let theme_row_reset = theme_row.clone();
         let font_row_reset = font_row.clone();
+        let line_height_row_reset = line_height_row.clone();
         let font_family_row_reset = font_family_row.clone();
         let line_numbers_row_reset = line_numbers_row.clone();
         let word_wrap_row_reset = word_wrap_row.clone();
@@ -355,6 +402,7 @@ impl PgwatchApplication {
             s.theme = AppTheme::System;
             s.editor_font_family = EditorFontFamily::SystemMonospace;
             s.editor_font_size = DEFAULT_EDITOR_FONT_SIZE;
+            s.editor_line_height = DEFAULT_EDITOR_LINE_HEIGHT;
             s.editor_line_numbers = true;
             s.editor_word_wrap = false;
             s.result_row_limit = DEFAULT_RESULT_ROW_LIMIT;
@@ -368,6 +416,7 @@ impl PgwatchApplication {
             theme_row_reset.set_selected(0);
             font_family_row_reset.set_selected(EditorFontFamily::SystemMonospace.to_index());
             font_row_reset.set_value(DEFAULT_EDITOR_FONT_SIZE as f64);
+            line_height_row_reset.set_value(DEFAULT_EDITOR_LINE_HEIGHT);
             line_numbers_row_reset.set_active(true);
             word_wrap_row_reset.set_active(false);
             result_limit_reset.set_value(DEFAULT_RESULT_ROW_LIMIT as f64);
@@ -375,6 +424,10 @@ impl PgwatchApplication {
             if let Some(window) = app_for_reset.active_window() {
                 if let Ok(window) = window.downcast::<PgwatchWindow>() {
                     window.apply_monitor_refresh_setting(settings::DEFAULT_MONITOR_REFRESH_SECONDS);
+                    window.apply_editor_line_spacing(
+                        DEFAULT_EDITOR_FONT_SIZE,
+                        DEFAULT_EDITOR_LINE_HEIGHT,
+                    );
                     window.apply_editor_line_numbers(true);
                     window.apply_editor_word_wrap(false);
                 }

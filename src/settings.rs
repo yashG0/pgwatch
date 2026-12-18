@@ -19,6 +19,9 @@ pub const DEFAULT_RESULT_ROW_LIMIT: u32 = 10_000;
 pub const MIN_RESULT_ROW_LIMIT: u32 = 100;
 pub const MAX_RESULT_ROW_LIMIT: u32 = 10_000;
 pub const DEFAULT_EDITOR_FONT_SIZE: u32 = 14;
+pub const DEFAULT_EDITOR_LINE_HEIGHT: f64 = 1.2;
+pub const MIN_EDITOR_LINE_HEIGHT: f64 = 1.0;
+pub const MAX_EDITOR_LINE_HEIGHT: f64 = 2.0;
 pub const DEFAULT_MONITOR_REFRESH_SECONDS: u32 = 3;
 pub const MIN_MONITOR_REFRESH_SECONDS: u32 = 3;
 pub const MAX_MONITOR_REFRESH_SECONDS: u32 = 60;
@@ -147,6 +150,7 @@ pub struct AppSettings {
     pub theme: AppTheme,
     pub editor_font_family: EditorFontFamily,
     pub editor_font_size: u32,
+    pub editor_line_height: f64,
     pub editor_line_numbers: bool,
     pub editor_word_wrap: bool,
     pub result_row_limit: u32,
@@ -160,6 +164,7 @@ impl Default for AppSettings {
             theme: AppTheme::System,
             editor_font_family: EditorFontFamily::SystemMonospace,
             editor_font_size: DEFAULT_EDITOR_FONT_SIZE,
+            editor_line_height: DEFAULT_EDITOR_LINE_HEIGHT,
             editor_line_numbers: true,
             editor_word_wrap: false,
             result_row_limit: DEFAULT_RESULT_ROW_LIMIT,
@@ -239,6 +244,16 @@ fn parse_settings(content: &str) -> AppSettings {
                     settings.editor_font_size = sz.clamp(10, 26);
                 }
             }
+            "editor_line_height" => {
+                if let Ok(lh) = val.trim().parse::<f64>() {
+                    if lh.is_finite() {
+                        settings.editor_line_height =
+                            (lh.clamp(MIN_EDITOR_LINE_HEIGHT, MAX_EDITOR_LINE_HEIGHT) * 10.0)
+                                .round()
+                                / 10.0;
+                    }
+                }
+            }
             "editor_line_numbers" => {
                 settings.editor_line_numbers = val.trim() == "true" || val.trim() == "1";
             }
@@ -304,10 +319,13 @@ fn settings_body(settings: &AppSettings, legacy_password: Option<&str>) -> Strin
     let pw_str = legacy_password.unwrap_or("");
 
     format!(
-        "theme={}\neditor_font_family={}\neditor_font_size={}\neditor_line_numbers={}\neditor_word_wrap={}\nresult_row_limit={}\nmonitor_refresh_seconds={}\nconn_name={}\nconn_host={}\nconn_port={}\nconn_db={}\nconn_user={}\nconn_ssl={}\nconn_read_only={}\nremember_password={}\nconn_password={}\n",
+        "theme={}\neditor_font_family={}\neditor_font_size={}\neditor_line_height={:.1}\neditor_line_numbers={}\neditor_word_wrap={}\nresult_row_limit={}\nmonitor_refresh_seconds={}\nconn_name={}\nconn_host={}\nconn_port={}\nconn_db={}\nconn_user={}\nconn_ssl={}\nconn_read_only={}\nremember_password={}\nconn_password={}\n",
         settings.theme.as_str(),
         settings.editor_font_family.as_str(),
         settings.editor_font_size.clamp(10, 26),
+        settings
+            .editor_line_height
+            .clamp(MIN_EDITOR_LINE_HEIGHT, MAX_EDITOR_LINE_HEIGHT),
         settings.editor_line_numbers,
         settings.editor_word_wrap,
         settings
@@ -436,10 +454,20 @@ pub fn apply_theme(theme: AppTheme) {
     adw::StyleManager::default().set_color_scheme(scheme);
 }
 
-pub fn apply_editor_font(family: EditorFontFamily, size_px: u32) {
+pub fn editor_line_padding(font_size_px: u32, line_height: f64) -> (i32, i32) {
+    let size = font_size_px.clamp(10, 26) as f64;
+    let mult = line_height.clamp(MIN_EDITOR_LINE_HEIGHT, MAX_EDITOR_LINE_HEIGHT);
+    let extra = (size * (mult - 1.0)).round().max(0.0) as i32;
+    let above = extra / 2;
+    let below = extra - above;
+    (above, below)
+}
+
+pub fn apply_editor_font(family: EditorFontFamily, size_px: u32, line_height: f64) {
     let size = size_px.clamp(10, 26);
+    let lh = line_height.clamp(MIN_EDITOR_LINE_HEIGHT, MAX_EDITOR_LINE_HEIGHT);
     let css = format!(
-        "textview.pg-editor-view, textview.pg-editor-view text, list.pg-comp-list > row, .pg-comp-badge {{ font-family: {}; }} textview.pg-editor-view, textview.pg-editor-view text {{ font-size: {size}px; }}",
+        "textview.pg-editor-view, textview.pg-editor-view text, list.pg-comp-list > row, .pg-comp-badge {{ font-family: {}; }} textview.pg-editor-view, textview.pg-editor-view text {{ font-size: {size}px; line-height: {lh:.1}; }}",
         family.css_family()
     );
 
@@ -462,7 +490,11 @@ pub fn apply_editor_font(family: EditorFontFamily, size_px: u32) {
 
 pub fn apply_all(settings: &AppSettings) {
     apply_theme(settings.theme);
-    apply_editor_font(settings.editor_font_family, settings.editor_font_size);
+    apply_editor_font(
+        settings.editor_font_family,
+        settings.editor_font_size,
+        settings.editor_line_height,
+    );
 }
 
 #[cfg(test)]
@@ -506,5 +538,20 @@ mod tests {
 
         assert!(body.contains("result_row_limit=5000\n"));
         assert!(body.contains("monitor_refresh_seconds=15\n"));
+    }
+
+    #[test]
+    fn editor_line_height_is_bounded_and_scales_padding() {
+        let low = parse_settings("editor_line_height=0.5\n");
+        assert_eq!(low.editor_line_height, MIN_EDITOR_LINE_HEIGHT);
+        assert_eq!(editor_line_padding(14, low.editor_line_height), (0, 0));
+
+        let high = parse_settings("editor_line_height=3.5\n");
+        assert_eq!(high.editor_line_height, MAX_EDITOR_LINE_HEIGHT);
+        assert_eq!(editor_line_padding(14, high.editor_line_height), (7, 7));
+
+        let dg = parse_settings("editor_line_height=1.2\n");
+        assert_eq!(dg.editor_line_height, 1.2);
+        assert_eq!(editor_line_padding(15, 1.2), (1, 2));
     }
 }

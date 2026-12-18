@@ -286,6 +286,16 @@
                                                         <property name="margin-start">6</property>
                                                         <property name="margin-end">6</property>
                                                         <child>
+                                                          <object class="GtkButton" id="format_sql_button">
+                                                            <property name="label" translatable="yes">Format SQL</property>
+                                                            <property name="tooltip-text" translatable="yes">Format SQL query (Alt+Shift+F)</property>
+                                                            <property name="halign">fill</property>
+                                                            <style>
+                                                              <class name="flat"/>
+                                                            </style>
+                                                          </object>
+                                                        </child>
+                                                        <child>
                                                           <object class="GtkButton" id="sample_sql_button">
                                                             <property name="label" translatable="yes">Insert Sample SQL</property>
                                                             <property name="halign">fill</property>
@@ -340,30 +350,26 @@
                                                   <class name="pg-workspace-pane"/>
                                                 </style>
                                                 <child>
-                                                  <object class="GtkBox">
-                                                    <property name="orientation">horizontal</property>
+                                                  <object class="GtkBox" id="sql_editor_container">
+                                                    <property name="orientation">vertical</property>
                                                     <property name="spacing">0</property>
-                                                    <child>
-                                                      <object class="GtkDrawingArea" id="sql_line_numbers">
-                                                        <property name="width-request">52</property>
-                                                        <property name="valign">fill</property>
-                                                        <property name="vexpand">True</property>
-                                                        <property name="can-target">False</property>
-                                                        <property name="focusable">False</property>
-                                                        <style>
-                                                          <class name="pg-editor-gutter"/>
-                                                        </style>
-                                                      </object>
-                                                    </child>
                                                     <child>
                                                       <object class="GtkScrolledWindow">
                                                         <property name="vexpand">True</property>
                                                         <property name="hexpand">True</property>
                                                         <child>
-                                                          <object class="GtkTextView" id="sql_text_view">
+                                                          <object class="GtkSourceView" id="sql_text_view">
                                                             <property name="monospace">True</property>
                                                             <property name="wrap-mode">none</property>
-                                                            <property name="tooltip-text" translatable="yes">SQL editor. Ctrl+Enter runs the query; Ctrl+Space opens completions; Ctrl+Plus/Minus or Ctrl+scroll wheel changes font size.</property>
+                                                            <property name="show-line-numbers">True</property>
+                                                            <property name="show-line-marks">True</property>
+                                                            <property name="highlight-current-line">True</property>
+                                                            <property name="auto-indent">True</property>
+                                                            <property name="indent-on-tab">True</property>
+                                                            <property name="tab-width">4</property>
+                                                            <property name="insert-spaces-instead-of-tabs">True</property>
+                                                            <property name="smart-backspace">True</property>
+                                                            <property name="tooltip-text" translatable="yes">SQL editor. Ctrl+Enter runs the query; Ctrl+Space opens completions; Ctrl+F finds text; Ctrl+/ toggles comments.</property>
                                                             <property name="top-margin">14</property>
                                                             <property name="bottom-margin">14</property>
                                                             <property name="left-margin">14</property>

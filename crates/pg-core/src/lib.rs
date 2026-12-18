@@ -544,6 +544,16 @@ impl PgSession {
         })
     }
 
+    pub fn fetch_all_columns_blocking(&self) -> Result<Vec<(String, String, String)>, String> {
+        let client = Arc::clone(&self.client);
+        runtime()?.block_on(async move {
+            let guard = client.lock().await;
+            list_all_columns(&guard)
+                .await
+                .map_err(|error| error.classified_message())
+        })
+    }
+
     pub fn fetch_relation_inspector_blocking(
         &self,
         schema: &str,
@@ -1261,6 +1271,35 @@ pub async fn list_columns(
         .collect())
 }
 
+pub async fn list_all_columns(
+    client: &Client,
+) -> Result<Vec<(String, String, String)>, PgCoreError> {
+    let rows = client
+        .query(
+            "SELECT
+                n.nspname,
+                c.relname,
+                a.attname
+             FROM pg_attribute a
+             JOIN pg_class c ON c.oid = a.attrelid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname NOT IN ('pg_catalog', 'pg_toast', 'information_schema')
+               AND n.nspname NOT LIKE 'pg_temp_%'
+               AND n.nspname NOT LIKE 'pg_toast_temp_%'
+               AND c.relkind IN ('r', 'p', 'v', 'm')
+               AND a.attnum > 0
+               AND NOT a.attisdropped
+             ORDER BY n.nspname, c.relname, a.attnum",
+            &[],
+        )
+        .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect())
+}
+
 pub async fn list_constraints(
     client: &Client,
     schema: &str,
@@ -1708,6 +1747,56 @@ pub fn redact_sensitive_sql(sql: &str) -> String {
     out
 }
 
+pub fn pretty_json_if_valid(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    serde_json::to_string_pretty(&val).ok()
+}
+
+fn cell_to_json_value(cell: &Option<String>) -> serde_json::Value {
+    match cell {
+        None => serde_json::Value::Null,
+        Some(s) => {
+            let trimmed = s.trim();
+            if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+            {
+                serde_json::from_str(trimmed).unwrap_or_else(|_| serde_json::Value::String(s.clone()))
+            } else {
+                serde_json::Value::String(s.clone())
+            }
+        }
+    }
+}
+
+pub fn row_to_json(columns: &[String], row: &[Option<String>]) -> String {
+    let mut map = serde_json::Map::new();
+    for (idx, col) in columns.iter().enumerate() {
+        let cell = row.get(idx).cloned().unwrap_or(None);
+        map.insert(col.clone(), cell_to_json_value(&cell));
+    }
+    serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap_or_else(|_| "{}".into())
+}
+
+pub fn grid_to_json(grid: &TextResultSet) -> String {
+    let arr: Vec<serde_json::Value> = grid
+        .rows
+        .iter()
+        .map(|row| {
+            let mut map = serde_json::Map::new();
+            for (idx, col) in grid.columns.iter().enumerate() {
+                let cell = row.get(idx).cloned().unwrap_or(None);
+                map.insert(col.clone(), cell_to_json_value(&cell));
+            }
+            serde_json::Value::Object(map)
+        })
+        .collect();
+    serde_json::to_string_pretty(&serde_json::Value::Array(arr)).unwrap_or_else(|_| "[]".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2146,5 +2235,29 @@ mod tests {
             redact_sensitive_sql("ALTER ROLE app PASSWORD $cred$secret$cred$;"),
             "ALTER ROLE app PASSWORD $cred$***$cred$;"
         );
+    }
+
+    #[test]
+    fn json_helpers_pretty_print_and_export_rows() {
+        assert_eq!(
+            pretty_json_if_valid(r#"{"a":1,"b":[2,3]}"#).as_deref(),
+            Some("{\n  \"a\": 1,\n  \"b\": [\n    2,\n    3\n  ]\n}")
+        );
+        assert!(pretty_json_if_valid("plain text").is_none());
+
+        let grid = TextResultSet {
+            columns: vec!["id".into(), "meta".into(), "note".into()],
+            rows: vec![vec![
+                Some("1".into()),
+                Some(r#"{"ok":true}"#.into()),
+                None,
+            ]],
+            command_rows: None,
+            truncated: false,
+        };
+        let exported = grid_to_json(&grid);
+        assert!(exported.contains("\"id\": \"1\""));
+        assert!(exported.contains("\"ok\": true"));
+        assert!(exported.contains("\"note\": null"));
     }
 }

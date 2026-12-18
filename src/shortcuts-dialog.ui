@@ -23,6 +23,42 @@
         <property name="title" translatable="yes">SQL Editor</property>
         <child>
           <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Run query or selection</property>
+            <property name="accelerator">&lt;Control&gt;Return</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Run statement at cursor</property>
+            <property name="accelerator">&lt;Control&gt;&lt;Shift&gt;Return</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Find in SQL</property>
+            <property name="accelerator">&lt;Control&gt;f</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Find and replace</property>
+            <property name="accelerator">&lt;Control&gt;h</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Format SQL</property>
+            <property name="accelerator">&lt;Alt&gt;&lt;Shift&gt;f</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
+            <property name="title" translatable="yes" context="shortcut window">Toggle line comment</property>
+            <property name="accelerator">&lt;Control&gt;slash</property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwShortcutsItem">
             <property name="title" translatable="yes" context="shortcut window">Show completions</property>
             <property name="accelerator">&lt;Control&gt;space</property>
           </object>
