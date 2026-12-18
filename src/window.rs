@@ -474,24 +474,25 @@ drawingarea.pg-editor-gutter {
     background-color: @view_bg_color;
 }
 .pg-result-toolbar {
-    padding: 8px 14px;
-    background-color: alpha(@view_fg_color, 0.035);
+    padding: 10px 16px;
+    background-color: alpha(@view_fg_color, 0.03);
     border-bottom: 1px solid @borders;
 }
 .pg-grid-header {
-    padding: 9px 14px;
+    padding: 10px 16px;
     font-weight: 700;
     font-family: monospace;
-    background-color: alpha(@view_fg_color, 0.055);
+    background-color: alpha(@view_fg_color, 0.05);
     border-bottom: 1px solid @borders;
 }
 .pg-grid-cell {
-    padding: 7px 14px;
+    padding: 8px 16px;
     font-family: monospace;
-    border-bottom: 1px solid alpha(@view_fg_color, 0.07);
+    border-bottom: 1px solid alpha(@view_fg_color, 0.06);
 }
 .pg-result-cell {
-    padding: 7px 14px;
+    padding: 8px 16px;
+    font-family: monospace;
 }
 .pg-session-cell {
     padding: 8px 10px;
@@ -1017,8 +1018,10 @@ fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResultSet>) -> g
     let column_view = gtk::ColumnView::new(Some(selection_model.clone()));
     column_view.set_hexpand(true);
     column_view.set_vexpand(true);
-    column_view.set_show_column_separators(false);
+    column_view.set_show_column_separators(true);
     column_view.set_show_row_separators(true);
+    column_view.add_css_class("data-table");
+    column_view.add_css_class("monospace");
 
     let row_number_factory = gtk::SignalListItemFactory::new();
     row_number_factory.connect_setup(|_, object| {
@@ -1060,7 +1063,11 @@ fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResultSet>) -> g
             };
             let label = gtk::Label::new(None);
             label.set_xalign(if numeric { 1.0 } else { 0.0 });
-            label.set_halign(gtk::Align::Fill);
+            label.set_halign(if numeric {
+                gtk::Align::End
+            } else {
+                gtk::Align::Start
+            });
             label.set_hexpand(true);
             label.set_max_width_chars(64);
             label.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -2078,11 +2085,7 @@ impl PgwatchWindow {
                 let collapsed = true.to_value();
                 let show_content = true.to_value();
                 breakpoint.add_setter(&*self.imp().split_view, "collapsed", Some(&collapsed));
-                breakpoint.add_setter(
-                    &*self.imp().split_view,
-                    "show-content",
-                    Some(&show_content),
-                );
+                breakpoint.add_setter(&*self.imp().split_view, "show-content", Some(&show_content));
             }
             self.add_breakpoint(breakpoint);
         }
@@ -2967,7 +2970,10 @@ impl PgwatchWindow {
             let details = risks
                 .iter()
                 .map(|(index, stmt, reason)| {
-                    format!("Statement {index}: {reason}\n{}", redact_sensitive_sql(stmt))
+                    format!(
+                        "Statement {index}: {reason}\n{}",
+                        redact_sensitive_sql(stmt)
+                    )
                 })
                 .collect::<Vec<_>>()
                 .join("\n\n");
@@ -3151,9 +3157,8 @@ impl PgwatchWindow {
         glib::spawn_future_local(async move {
             let sql_for_history = sql.clone();
             let started = Instant::now();
-            let handle = gio::spawn_blocking(move || {
-                session.run_explain_analyze_detailed_blocking(&sql)
-            });
+            let handle =
+                gio::spawn_blocking(move || session.run_explain_analyze_detailed_blocking(&sql));
 
             match handle.await {
                 Ok(Ok(plan)) => {
@@ -4644,7 +4649,9 @@ impl PgwatchWindow {
                             "Could not load {}.{}",
                             rel_owned.schema, rel_owned.name
                         ));
-                        obj.imp().inspector_empty_state.set_description(Some(&err_msg));
+                        obj.imp()
+                            .inspector_empty_state
+                            .set_description(Some(&err_msg));
                     }
                 }
                 Err(join_err) => {
@@ -4654,9 +4661,11 @@ impl PgwatchWindow {
                             "Could not load {}.{}",
                             rel_owned.schema, rel_owned.name
                         ));
-                        obj.imp().inspector_empty_state.set_description(Some(&format!(
-                            "The database worker failed: {join_err:?}"
-                        )));
+                        obj.imp()
+                            .inspector_empty_state
+                            .set_description(Some(&format!(
+                                "The database worker failed: {join_err:?}"
+                            )));
                     }
                 }
             }
@@ -4835,7 +4844,8 @@ impl PgwatchWindow {
 
     fn clear_inspector_sections(&self) {
         let imp = self.imp();
-        imp.inspector_empty_state.set_title("Select a table or view");
+        imp.inspector_empty_state
+            .set_title("Select a table or view");
         imp.inspector_empty_state.set_description(Some(
             "Choose a relation in the database sidebar to inspect its columns, indexes, constraints, and sample rows.",
         ));
@@ -5155,7 +5165,8 @@ impl PgwatchWindow {
         imp.connection_status_spinner.set_spinning(connecting);
         imp.connection_status_spinner.set_visible(connecting);
         imp.connection_status_icon.set_visible(!connecting);
-        imp.connection_status_label.set_visible(connecting || !connected);
+        imp.connection_status_label
+            .set_visible(connecting || !connected);
         imp.connection_status_button.set_sensitive(!connecting);
 
         if connecting {
@@ -5307,13 +5318,7 @@ impl PgwatchWindow {
                     imp.status_page_title.set_text("Connect to PostgreSQL");
                     let profile = cfg_opt
                         .as_ref()
-                        .map(|cfg| {
-                            format!(
-                                "Saved profile: {}\n{}",
-                                cfg.name,
-                                cfg.display_target()
-                            )
-                        })
+                        .map(|cfg| format!("Saved profile: {}\n{}", cfg.name, cfg.display_target()))
                         .unwrap_or_else(|| "Choose a PostgreSQL connection profile.".to_string());
                     imp.status_page_description.set_text(&format!(
                         "{profile}\n\nConnect to browse schemas, run SQL, and monitor sessions and locks."
