@@ -504,7 +504,7 @@ columnview row:hover .pg-result-cell {
     background-color: alpha(@view_fg_color, 0.035);
     border: 1px solid @borders;
     border-radius: 10px;
-    padding: 4px 8px;
+    padding: 8px 12px;
 }
 .pg-history-status {
     min-width: 78px;
@@ -1691,6 +1691,14 @@ fn plan_node_runtime_fraction(node: &ExplainPlanNode, total_ms: f64) -> Option<f
     Some(((node_ms * loops) / total_ms).clamp(0.0, 1.0))
 }
 
+fn format_plan_count(value: Option<f64>) -> String {
+    match value {
+        Some(v) if (v - v.round()).abs() < 0.005 => format!("{:.0}", v.round()),
+        Some(v) => format!("{v:.2}"),
+        None => "n/a".to_string(),
+    }
+}
+
 fn build_plan_node_widget(
     node: &ExplainPlanNode,
     depth: usize,
@@ -1712,31 +1720,31 @@ fn build_plan_node_widget(
     let mut details = Vec::new();
     match (node.actual_rows, node.estimated_rows) {
         (Some(actual), Some(estimated)) => details.push(format!(
-            "Rows: {} actual / {} estimated per loop",
-            format_plan_value(Some(actual)),
-            format_plan_value(Some(estimated))
+            "Rows: {} actual / {} est.",
+            format_plan_count(Some(actual)),
+            format_plan_count(Some(estimated))
         )),
         (Some(actual), None) => {
-            details.push(format!("Rows: {} actual", format_plan_value(Some(actual))))
+            details.push(format!("Rows: {} actual", format_plan_count(Some(actual))))
         }
         (None, Some(estimated)) => details.push(format!(
-            "Rows: {} estimated",
-            format_plan_value(Some(estimated))
+            "Rows: {} est.",
+            format_plan_count(Some(estimated))
         )),
         (None, None) => {}
     }
     if let Some(time) = node.actual_total_time_ms {
-        details.push(format!("Node time: {time:.2} ms per loop"));
+        details.push(format!("Time: {time:.2} ms"));
     }
     if let Some(loops) = node.actual_loops {
-        details.push(format!("Loops: {}", format_plan_value(Some(loops))));
+        details.push(format!("Loops: {}", format_plan_count(Some(loops))));
     }
     if let Some(cost) = node.total_cost {
-        details.push(format!("Estimated total cost: {cost:.2}"));
+        details.push(format!("Cost: {cost:.2}"));
     }
     if node.shared_hit_blocks.is_some() || node.shared_read_blocks.is_some() {
         details.push(format!(
-            "Shared buffers: {} hit / {} read",
+            "Buffers: {} hit / {} read",
             node.shared_hit_blocks.unwrap_or_default(),
             node.shared_read_blocks.unwrap_or_default()
         ));
@@ -1749,10 +1757,13 @@ fn build_plan_node_widget(
 
     let header_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     header_box.set_hexpand(true);
+    header_box.set_margin_top(2);
+    header_box.set_margin_bottom(2);
     let title_lbl = gtk::Label::new(Some(&title));
     title_lbl.set_xalign(0.0);
     title_lbl.set_hexpand(true);
     title_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    title_lbl.add_css_class("heading");
     header_box.append(&title_lbl);
 
     if let Some(frac) = plan_node_runtime_fraction(node, total_ms) {
@@ -1760,7 +1771,7 @@ fn build_plan_node_widget(
         let bar = gtk::ProgressBar::new();
         bar.set_fraction(frac);
         bar.set_valign(gtk::Align::Center);
-        bar.set_size_request(96, -1);
+        bar.set_size_request(110, -1);
         bar.add_css_class("pg-plan-progress");
         bar.set_tooltip_text(Some(&format!("{pct:.1}% of total execution time")));
         header_box.append(&bar);
@@ -1778,18 +1789,18 @@ fn build_plan_node_widget(
     }
     expander.set_label_widget(Some(&header_box));
 
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    content.set_margin_start(12);
-    content.set_margin_end(8);
-    content.set_margin_top(4);
-    content.set_margin_bottom(8);
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    content.set_margin_start(14);
+    content.set_margin_end(4);
+    content.set_margin_top(8);
+    content.set_margin_bottom(4);
     if !details.is_empty() {
-        let details_label = gtk::Label::new(Some(&details.join(" · ")));
+        let details_label = gtk::Label::new(Some(&details.join("  ·  ")));
         details_label.set_xalign(0.0);
         details_label.set_wrap(true);
         details_label.set_selectable(true);
-        details_label.set_max_width_chars(120);
         details_label.add_css_class("dim-label");
+        details_label.add_css_class("monospace");
         content.append(&details_label);
     }
 
@@ -1848,13 +1859,13 @@ fn build_plan_summary_chip(title: &str, value: &str) -> gtk::Box {
 }
 
 fn build_plan_table(plan: &ExplainPlan) -> gtk::Box {
-    let container = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    container.set_hexpand(false);
-    container.set_halign(gtk::Align::Center);
-    container.set_margin_top(10);
-    container.set_margin_bottom(10);
-    container.set_margin_start(10);
-    container.set_margin_end(10);
+    let container = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    container.set_hexpand(true);
+    container.set_halign(gtk::Align::Fill);
+    container.set_margin_top(14);
+    container.set_margin_bottom(14);
+    container.set_margin_start(16);
+    container.set_margin_end(16);
 
     let total_ms = plan
         .execution_time_ms
@@ -1868,14 +1879,14 @@ fn build_plan_table(plan: &ExplainPlan) -> gtk::Box {
         .map(|r| format!("{r:.0}"))
         .unwrap_or_else(|| "n/a".to_string());
 
-    let summary_strip = gtk::Box::new(gtk::Orientation::Horizontal, 18);
+    let summary_strip = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     summary_strip.add_css_class("pg-plan-node");
-    summary_strip.set_margin_bottom(2);
+    summary_strip.set_hexpand(true);
     let summary_inner = gtk::Box::new(gtk::Orientation::Horizontal, 24);
-    summary_inner.set_margin_top(10);
-    summary_inner.set_margin_bottom(10);
-    summary_inner.set_margin_start(14);
-    summary_inner.set_margin_end(14);
+    summary_inner.set_margin_top(6);
+    summary_inner.set_margin_bottom(6);
+    summary_inner.set_margin_start(6);
+    summary_inner.set_margin_end(6);
     summary_inner.set_hexpand(true);
     summary_inner.append(&build_plan_summary_chip(
         "Execution Time",
@@ -1890,17 +1901,17 @@ fn build_plan_table(plan: &ExplainPlan) -> gtk::Box {
         "Plan Nodes",
         &node_count.to_string(),
     ));
+
+    let info_icon = gtk::Image::from_icon_name("dialog-information-symbolic");
+    info_icon.add_css_class("dim-label");
+    info_icon.set_valign(gtk::Align::Center);
+    info_icon.set_tooltip_text(Some(
+        "Estimated costs and rows come from the planner; actual rows and timings come from EXPLAIN ANALYZE.",
+    ));
+    summary_inner.append(&info_icon);
+
     summary_strip.append(&summary_inner);
     container.append(&summary_strip);
-
-    let note = gtk::Label::new(Some(
-        "Estimated costs and rows come from the planner; actual rows and timings come from EXPLAIN ANALYZE. Row-mismatch and timing markers describe observations, not guaranteed improvements.",
-    ));
-    note.set_xalign(0.0);
-    note.set_wrap(true);
-    note.set_max_width_chars(112);
-    note.add_css_class("dim-label");
-    container.append(&note);
     container.append(&build_plan_node_widget(&plan.root, 0, total_ms));
     container
 }
