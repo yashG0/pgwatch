@@ -127,10 +127,8 @@ enum SessionColumn {
     User,
     Database,
     Duration,
-    TransactionDuration,
     WaitEvent,
-    BlockedBy,
-    Blocking,
+    Locks,
     Query,
 }
 
@@ -141,30 +139,28 @@ impl SessionColumn {
             Self::State => "State",
             Self::User => "User",
             Self::Database => "Database",
-            Self::Duration => "Query duration",
-            Self::TransactionDuration => "Transaction duration",
-            Self::WaitEvent => "Wait event",
-            Self::BlockedBy => "Blocked by",
-            Self::Blocking => "Blocking",
+            Self::Duration => "Duration",
+            Self::WaitEvent => "Wait",
+            Self::Locks => "Locks",
             Self::Query => "Query",
         }
     }
 
     fn width(self) -> i32 {
         match self {
-            Self::Pid => 76,
-            Self::State => 112,
-            Self::User | Self::Database => 132,
-            Self::Duration => 100,
-            Self::TransactionDuration => 130,
-            Self::WaitEvent => 180,
-            Self::BlockedBy | Self::Blocking => 112,
-            Self::Query => 360,
+            Self::Pid => 64,
+            Self::State => 92,
+            Self::User => 92,
+            Self::Database => 98,
+            Self::Duration => 84,
+            Self::WaitEvent => 126,
+            Self::Locks => 96,
+            Self::Query => -1,
         }
     }
 
     fn is_numeric(self) -> bool {
-        matches!(self, Self::Pid | Self::Duration | Self::TransactionDuration)
+        matches!(self, Self::Pid | Self::Duration)
     }
 }
 
@@ -295,6 +291,142 @@ fn session_activity_css_class(activity: SessionActivity) -> &'static str {
     }
 }
 
+fn open_session_inspector_dialog(window: &PgwatchWindow, row: &SessionTableRow) {
+    let session = &row.session;
+    let dialog = adw::Dialog::builder()
+        .title(format!("Session PID {}", session.pid))
+        .content_width(600)
+        .content_height(window.height().saturating_sub(140).clamp(360, 640))
+        .build();
+
+    let toolbar_view = adw::ToolbarView::new();
+    let header = adw::HeaderBar::new();
+
+    if let Some(ref q) = session.query {
+        let copy_btn = gtk::Button::with_label("Copy Query");
+        copy_btn.add_css_class("flat");
+        let q_copy = q.clone();
+        let win_weak = window.downgrade();
+        copy_btn.connect_clicked(move |btn| {
+            if let Some(display) = gdk::Display::default() {
+                display.clipboard().set_text(&q_copy);
+            }
+            btn.set_label("Copied");
+            if let Some(win) = win_weak.upgrade() {
+                win.imp()
+                    .toast_overlay
+                    .add_toast(adw::Toast::new("Copied session query"));
+            }
+        });
+        header.pack_end(&copy_btn);
+    }
+    toolbar_view.add_top_bar(&header);
+
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    body.set_margin_top(16);
+    body.set_margin_bottom(16);
+    body.set_margin_start(16);
+    body.set_margin_end(16);
+
+    let group = adw::PreferencesGroup::new();
+    let wait = match (&session.wait_event_type, &session.wait_event) {
+        (Some(t), Some(e)) => format!("{t} · {e}"),
+        (Some(t), None) => t.clone(),
+        (None, Some(e)) => e.clone(),
+        (None, None) => "—".into(),
+    };
+    let blocked_by = if session.blocked_by_pids.is_empty() {
+        "—".into()
+    } else {
+        session
+            .blocked_by_pids
+            .iter()
+            .map(i32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let blocking = if row.blocking_pids.is_empty() {
+        "—".into()
+    } else {
+        row.blocking_pids
+            .iter()
+            .map(i32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    for (label, val) in [
+        ("State", session_activity_label(row)),
+        ("User", session.user.clone()),
+        ("Database", session.database.clone()),
+        (
+            "Query Duration",
+            format_session_duration(session.duration_ms),
+        ),
+        (
+            "Transaction Duration",
+            format_session_duration(session.transaction_duration_ms),
+        ),
+        ("Wait Event", wait),
+        ("Blocked By PIDs", blocked_by),
+        ("Blocking PIDs", blocking),
+    ] {
+        let info_row = adw::ActionRow::builder()
+            .title(label)
+            .subtitle(val)
+            .subtitle_selectable(true)
+            .activatable(false)
+            .build();
+        group.add(&info_row);
+    }
+    body.append(&group);
+
+    if let Some(ref q) = session.query {
+        let is_dark = adw::StyleManager::default().is_dark();
+        let sql_buf = sourceview5::Buffer::new(None);
+        sql_buf.set_highlight_syntax(true);
+        if let Some(lang) = sourceview5::LanguageManager::default().language("sql") {
+            sql_buf.set_language(Some(&lang));
+        }
+        let scheme_mgr = sourceview5::StyleSchemeManager::default();
+        if let Some(scheme) = scheme_mgr
+            .scheme(if is_dark { "Adwaita-dark" } else { "Adwaita" })
+            .or_else(|| scheme_mgr.scheme(if is_dark { "classic-dark" } else { "classic" }))
+        {
+            sql_buf.set_style_scheme(Some(&scheme));
+        }
+        let text_buf: &gtk::TextBuffer = sql_buf.upcast_ref();
+        text_buf.set_text(q);
+
+        let sql_view = sourceview5::View::with_buffer(&sql_buf);
+        sql_view.set_editable(false);
+        sql_view.set_monospace(true);
+        sql_view.set_wrap_mode(gtk::WrapMode::WordChar);
+        sql_view.set_top_margin(10);
+        sql_view.set_bottom_margin(10);
+        sql_view.set_left_margin(12);
+        sql_view.set_right_margin(12);
+        sql_view.add_css_class("pg-editor-view");
+
+        let sql_scroller = gtk::ScrolledWindow::builder()
+            .min_content_height(100)
+            .max_content_height(240)
+            .child(&sql_view)
+            .build();
+        let frame = gtk::Frame::builder().child(&sql_scroller).build();
+        body.append(&frame);
+    }
+
+    let scroller = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .hexpand(true)
+        .child(&body)
+        .build();
+    toolbar_view.set_content(Some(&scroller));
+    dialog.set_child(Some(&toolbar_view));
+    dialog.present(Some(window));
+}
+
 fn session_column_factory(column: SessionColumn) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(move |_, object| {
@@ -343,11 +475,12 @@ fn session_column_factory(column: SessionColumn) -> gtk::SignalListItemFactory {
             ),
             SessionColumn::User => (session.user.clone(), None),
             SessionColumn::Database => (session.database.clone(), None),
-            SessionColumn::Duration => (format_session_duration(session.duration_ms), None),
-            SessionColumn::TransactionDuration => (
-                format_session_duration(session.transaction_duration_ms),
-                None,
-            ),
+            SessionColumn::Duration => {
+                let q = format_session_duration(session.duration_ms);
+                let tx = format_session_duration(session.transaction_duration_ms);
+                let tip = (tx != "—").then(|| format!("Query: {q}\nTransaction: {tx}"));
+                (q, tip)
+            }
             SessionColumn::WaitEvent => {
                 let wait = match (&session.wait_event_type, &session.wait_event) {
                     (Some(event_type), Some(event)) => format!("{event_type} · {event}"),
@@ -357,31 +490,28 @@ fn session_column_factory(column: SessionColumn) -> gtk::SignalListItemFactory {
                 };
                 (wait, None)
             }
-            SessionColumn::BlockedBy => (
-                if session.blocked_by_pids.is_empty() {
-                    "—".into()
-                } else {
-                    session
+            SessionColumn::Locks => {
+                let mut parts = Vec::new();
+                if !session.blocked_by_pids.is_empty() {
+                    let pids: Vec<String> = session
                         .blocked_by_pids
                         .iter()
                         .map(i32::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                },
-                None,
-            ),
-            SessionColumn::Blocking => (
-                if row.blocking_pids.is_empty() {
-                    "—".into()
+                        .collect();
+                    parts.push(format!("Wait: {}", pids.join(", ")));
+                }
+                if !row.blocking_pids.is_empty() {
+                    let pids: Vec<String> =
+                        row.blocking_pids.iter().map(i32::to_string).collect();
+                    parts.push(format!("Blocks: {}", pids.join(", ")));
+                }
+                if parts.is_empty() {
+                    ("—".into(), None)
                 } else {
-                    row.blocking_pids
-                        .iter()
-                        .map(i32::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                },
-                None,
-            ),
+                    let text = parts.join(" · ");
+                    (text.clone(), Some(text))
+                }
+            }
             SessionColumn::Query => {
                 let query = session.query.as_deref().unwrap_or("—").to_string();
                 let tooltip =
@@ -3039,14 +3169,19 @@ impl PgwatchWindow {
 
     fn setup_sessions_table(&self) {
         let store = gio::ListStore::new::<glib::BoxedAnyObject>();
-        let selection = gtk::SingleSelection::new(Some(store.clone()));
-        selection.set_autoselect(false);
-        selection.set_can_unselect(true);
-        let view = gtk::ColumnView::new(Some(selection));
+        let view = gtk::ColumnView::new(None::<gtk::SelectionModel>);
         view.set_hexpand(true);
         view.set_vexpand(true);
-        view.set_show_column_separators(false);
+        view.set_show_column_separators(true);
         view.set_show_row_separators(true);
+        view.add_css_class("data-table");
+        view.add_css_class("pg-result-view");
+
+        let sort_model = gtk::SortListModel::new(Some(store.clone()), view.sorter());
+        let selection = gtk::SingleSelection::new(Some(sort_model.clone()));
+        selection.set_autoselect(false);
+        selection.set_can_unselect(true);
+        view.set_model(Some(&selection));
 
         for column_kind in [
             SessionColumn::Pid,
@@ -3054,19 +3189,76 @@ impl PgwatchWindow {
             SessionColumn::User,
             SessionColumn::Database,
             SessionColumn::Duration,
-            SessionColumn::TransactionDuration,
             SessionColumn::WaitEvent,
-            SessionColumn::BlockedBy,
-            SessionColumn::Blocking,
+            SessionColumn::Locks,
             SessionColumn::Query,
         ] {
             let factory = session_column_factory(column_kind);
             let column = gtk::ColumnViewColumn::new(Some(column_kind.title()), Some(factory));
-            column.set_fixed_width(column_kind.width());
+            if column_kind.width() > 0 {
+                column.set_fixed_width(column_kind.width());
+            }
             column.set_resizable(true);
             column.set_expand(matches!(column_kind, SessionColumn::Query));
+
+            let sorter = gtk::CustomSorter::new(move |a, b| {
+                let Some(a_box) = a.downcast_ref::<glib::BoxedAnyObject>() else {
+                    return gtk::Ordering::Equal;
+                };
+                let Some(b_box) = b.downcast_ref::<glib::BoxedAnyObject>() else {
+                    return gtk::Ordering::Equal;
+                };
+                let a_row = a_box.borrow::<SessionTableRow>();
+                let b_row = b_box.borrow::<SessionTableRow>();
+                let ord = match column_kind {
+                    SessionColumn::Pid => a_row.session.pid.cmp(&b_row.session.pid),
+                    SessionColumn::State => session_activity_label(&a_row)
+                        .cmp(&session_activity_label(&b_row)),
+                    SessionColumn::User => a_row.session.user.cmp(&b_row.session.user),
+                    SessionColumn::Database => {
+                        a_row.session.database.cmp(&b_row.session.database)
+                    }
+                    SessionColumn::Duration => a_row
+                        .session
+                        .duration_ms
+                        .unwrap_or(-1)
+                        .cmp(&b_row.session.duration_ms.unwrap_or(-1)),
+                    SessionColumn::WaitEvent => a_row
+                        .session
+                        .wait_event
+                        .as_deref()
+                        .unwrap_or("")
+                        .cmp(b_row.session.wait_event.as_deref().unwrap_or("")),
+                    SessionColumn::Locks => (a_row.session.blocked_by_pids.len()
+                        + a_row.blocking_pids.len())
+                    .cmp(&(b_row.session.blocked_by_pids.len() + b_row.blocking_pids.len())),
+                    SessionColumn::Query => a_row
+                        .session
+                        .query
+                        .as_deref()
+                        .unwrap_or("")
+                        .cmp(b_row.session.query.as_deref().unwrap_or("")),
+                };
+                ord.into()
+            });
+            column.set_sorter(Some(&sorter));
             view.append_column(&column);
         }
+
+        let win_weak = self.downgrade();
+        let selection_for_activate = selection.clone();
+        view.connect_activate(move |_, pos| {
+            let Some(item) = selection_for_activate
+                .item(pos)
+                .and_downcast::<glib::BoxedAnyObject>()
+            else {
+                return;
+            };
+            let row = item.borrow::<SessionTableRow>().clone();
+            if let Some(win) = win_weak.upgrade() {
+                open_session_inspector_dialog(&win, &row);
+            }
+        });
 
         self.imp().sessions_table_scroller.set_child(Some(&view));
         *self.imp().session_store.borrow_mut() = Some(store);

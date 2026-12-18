@@ -571,7 +571,7 @@
                                           <object class="GtkScrolledWindow" id="sessions_table_scroller">
                                             <property name="vexpand">True</property>
                                             <property name="hexpand">True</property>
-                                            <property name="hscrollbar-policy">automatic</property>
+                                            <property name="hscrollbar-policy">never</property>
                                             <property name="vscrollbar-policy">automatic</property>
                                           </object>
                                         </child>
