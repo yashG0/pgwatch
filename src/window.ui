@@ -164,11 +164,41 @@
                           <object class="GtkStackPage">
                             <property name="name">disconnected</property>
                             <property name="child">
-                              <object class="AdwStatusPage" id="status_page">
+                              <object class="GtkBox" id="status_page">
+                                <property name="orientation">vertical</property>
+                                <property name="spacing">16</property>
+                                <property name="halign">center</property>
+                                <property name="valign">center</property>
+                                <property name="hexpand">True</property>
                                 <property name="vexpand">True</property>
-                                <property name="icon-name">network-server-symbolic</property>
-                                <property name="title" translatable="yes">Connect to PostgreSQL</property>
-                                <property name="description" translatable="yes">Browse catalogs, inspect indexes, run guarded SQL, analyze EXPLAIN plans, and monitor locks.</property>
+                                <property name="margin-top">24</property>
+                                <property name="margin-bottom">24</property>
+                                <property name="margin-start">24</property>
+                                <property name="margin-end">24</property>
+                                <child>
+                                  <object class="GtkImage">
+                                    <property name="resource">/me/yashgaurkar/PgWatch/icons/scalable/apps/pgwatch-mark.svg</property>
+                                    <property name="pixel-size">104</property>
+                                    <property name="halign">center</property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkLabel" id="status_page_title">
+                                    <property name="label" translatable="yes">Connect to PostgreSQL</property>
+                                    <property name="halign">center</property>
+                                    <style><class name="title-1"/></style>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkLabel" id="status_page_description">
+                                    <property name="label" translatable="yes">Browse catalogs, inspect indexes, run guarded SQL, analyze EXPLAIN plans, and monitor locks.</property>
+                                    <property name="wrap">True</property>
+                                    <property name="justify">center</property>
+                                    <property name="halign">center</property>
+                                    <property name="max-width-chars">72</property>
+                                    <style><class name="dim-label"/></style>
+                                  </object>
+                                </child>
                                 <child>
                                   <object class="GtkBox">
                                     <property name="orientation">horizontal</property>
@@ -176,7 +206,7 @@
                                     <property name="halign">center</property>
                                     <child>
                                       <object class="GtkButton" id="empty_connect_button">
-                                        <property name="label" translatable="yes">Connect</property>
+                                        <property name="label" translatable="yes">Connect to PostgreSQL</property>
                                         <style>
                                           <class name="suggested-action"/>
                                           <class name="pill"/>
@@ -489,7 +519,7 @@
                                 <child>
                                   <object class="AdwViewStackPage">
                                     <property name="name">sessions</property>
-                                    <property name="title" translatable="yes">Sessions &amp; Locks</property>
+                                    <property name="title" translatable="yes">Sessions</property>
                                     <property name="icon-name">system-run-symbolic</property>
                                     <property name="child">
                                       <object class="GtkBox">
@@ -551,101 +581,108 @@
                                     <property name="title" translatable="yes">Performance</property>
                                     <property name="icon-name">utilities-system-monitor-symbolic</property>
                                     <property name="child">
-                                      <object class="GtkBox">
-                                        <property name="orientation">vertical</property>
-                                        <property name="spacing">12</property>
-                                        <property name="vexpand">True</property>
-                                        <property name="margin-top">14</property>
-                                        <property name="margin-bottom">18</property>
-                                        <property name="margin-start">16</property>
-                                        <property name="margin-end">16</property>
-                                        <child>
+                                      <object class="AdwClamp">
+                                        <property name="orientation">horizontal</property>
+                                        <property name="maximum-size">1100</property>
+                                        <property name="hexpand">True</property>
+                                        <property name="child">
                                           <object class="GtkBox">
-                                            <property name="orientation">horizontal</property>
+                                            <property name="orientation">vertical</property>
                                             <property name="spacing">12</property>
-                                            <child>
-                                              <object class="GtkLabel">
-                                                <property name="label" translatable="yes">Performance overview</property>
-                                                <property name="xalign">0</property>
-                                                <property name="hexpand">True</property>
-                                                <style>
-                                                  <class name="title-2"/>
-                                                </style>
-                                              </object>
-                                            </child>
-                                            <child>
-                                              <object class="GtkButton" id="performance_refresh_button">
-                                                <property name="label" translatable="yes">Refresh</property>
-                                                <style>
-                                                  <class name="suggested-action"/>
-                                                </style>
-                                              </object>
-                                            </child>
-                                          </object>
-                                        </child>
-                                        <child>
-                                          <object class="GtkLabel" id="performance_status_label">
-                                            <property name="label" translatable="yes">Refresh to load lightweight PostgreSQL statistics. Estimates are labeled and are not exact counts.</property>
-                                            <property name="xalign">0</property>
-                                            <property name="wrap">True</property>
-                                            <style>
-                                              <class name="dim-label"/>
-                                            </style>
-                                          </object>
-                                        </child>
-                                        <child>
-                                          <object class="GtkScrolledWindow">
                                             <property name="vexpand">True</property>
-                                            <property name="hexpand">True</property>
-                                            <property name="hscrollbar-policy">never</property>
-                                            <property name="vscrollbar-policy">automatic</property>
+                                            <property name="margin-top">14</property>
+                                            <property name="margin-bottom">18</property>
+                                            <property name="margin-start">16</property>
+                                            <property name="margin-end">16</property>
                                             <child>
                                               <object class="GtkBox">
-                                                <property name="orientation">vertical</property>
-                                                <property name="spacing">20</property>
-                                                <property name="margin-bottom">16</property>
+                                                <property name="orientation">horizontal</property>
+                                                <property name="spacing">12</property>
                                                 <child>
-                                                  <object class="GtkBox">
-                                                    <property name="orientation">vertical</property>
-                                                    <property name="spacing">10</property>
-                                                    <child>
-                                                      <object class="GtkLabel">
-                                                        <property name="label" translatable="yes">Database and activity</property>
-                                                        <property name="xalign">0</property>
-                                                        <style><class name="heading"/></style>
-                                                      </object>
-                                                    </child>
-                                                    <child>
-                                                      <object class="GtkFlowBox" id="performance_metrics_grid">
-                                                        <property name="selection-mode">none</property>
-                                                        <property name="homogeneous">True</property>
-                                                        <property name="min-children-per-line">1</property>
-                                                        <property name="max-children-per-line">4</property>
-                                                        <property name="row-spacing">12</property>
-                                                        <property name="column-spacing">12</property>
-                                                      </object>
-                                                    </child>
+                                                  <object class="GtkLabel">
+                                                    <property name="label" translatable="yes">Performance overview</property>
+                                                    <property name="xalign">0</property>
+                                                    <property name="hexpand">True</property>
+                                                    <style>
+                                                      <class name="title-2"/>
+                                                    </style>
                                                   </object>
                                                 </child>
                                                 <child>
+                                                  <object class="GtkButton" id="performance_refresh_button">
+                                                    <property name="label" translatable="yes">Refresh</property>
+                                                    <style>
+                                                      <class name="suggested-action"/>
+                                                    </style>
+                                                  </object>
+                                                </child>
+                                              </object>
+                                            </child>
+                                            <child>
+                                              <object class="GtkLabel" id="performance_status_label">
+                                                <property name="label" translatable="yes">Refresh to load lightweight PostgreSQL statistics. Estimates are labeled and are not exact counts.</property>
+                                                <property name="xalign">0</property>
+                                                <property name="wrap">True</property>
+                                                <style>
+                                                  <class name="dim-label"/>
+                                                </style>
+                                              </object>
+                                            </child>
+                                            <child>
+                                              <object class="GtkScrolledWindow">
+                                                <property name="vexpand">True</property>
+                                                <property name="hexpand">True</property>
+                                                <property name="hscrollbar-policy">never</property>
+                                                <property name="vscrollbar-policy">automatic</property>
+                                                <child>
                                                   <object class="GtkBox">
                                                     <property name="orientation">vertical</property>
-                                                    <property name="spacing">10</property>
+                                                    <property name="spacing">20</property>
+                                                    <property name="margin-bottom">16</property>
                                                     <child>
-                                                      <object class="GtkLabel">
-                                                        <property name="label" translatable="yes">Index statistics</property>
-                                                        <property name="xalign">0</property>
-                                                        <style><class name="heading"/></style>
+                                                      <object class="GtkBox">
+                                                        <property name="orientation">vertical</property>
+                                                        <property name="spacing">10</property>
+                                                        <child>
+                                                          <object class="GtkLabel">
+                                                            <property name="label" translatable="yes">Database and activity</property>
+                                                            <property name="xalign">0</property>
+                                                            <style><class name="heading"/></style>
+                                                          </object>
+                                                        </child>
+                                                        <child>
+                                                          <object class="GtkFlowBox" id="performance_metrics_grid">
+                                                            <property name="selection-mode">none</property>
+                                                            <property name="homogeneous">True</property>
+                                                            <property name="min-children-per-line">1</property>
+                                                            <property name="max-children-per-line">2</property>
+                                                            <property name="row-spacing">12</property>
+                                                            <property name="column-spacing">12</property>
+                                                          </object>
+                                                        </child>
                                                       </object>
                                                     </child>
                                                     <child>
-                                                      <object class="GtkFlowBox" id="performance_indexes_grid">
-                                                        <property name="selection-mode">none</property>
-                                                        <property name="homogeneous">True</property>
-                                                        <property name="min-children-per-line">1</property>
-                                                        <property name="max-children-per-line">4</property>
-                                                        <property name="row-spacing">12</property>
-                                                        <property name="column-spacing">12</property>
+                                                      <object class="GtkBox">
+                                                        <property name="orientation">vertical</property>
+                                                        <property name="spacing">10</property>
+                                                        <child>
+                                                          <object class="GtkLabel">
+                                                            <property name="label" translatable="yes">Index statistics</property>
+                                                            <property name="xalign">0</property>
+                                                            <style><class name="heading"/></style>
+                                                          </object>
+                                                        </child>
+                                                        <child>
+                                                          <object class="GtkFlowBox" id="performance_indexes_grid">
+                                                            <property name="selection-mode">none</property>
+                                                            <property name="homogeneous">True</property>
+                                                            <property name="min-children-per-line">1</property>
+                                                            <property name="max-children-per-line">2</property>
+                                                            <property name="row-spacing">12</property>
+                                                            <property name="column-spacing">12</property>
+                                                          </object>
+                                                        </child>
                                                       </object>
                                                     </child>
                                                   </object>
@@ -653,7 +690,7 @@
                                               </object>
                                             </child>
                                           </object>
-                                        </child>
+                                        </property>
                                       </object>
                                     </property>
                                   </object>

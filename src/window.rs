@@ -1429,7 +1429,9 @@ mod imp {
         #[template_child]
         pub root_stack: TemplateChild<gtk::Stack>,
         #[template_child]
-        pub status_page: TemplateChild<adw::StatusPage>,
+        pub status_page_title: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub status_page_description: TemplateChild<gtk::Label>,
         #[template_child]
         pub empty_connect_button: TemplateChild<gtk::Button>,
         #[template_child]
@@ -1565,7 +1567,8 @@ mod imp {
                 workspace_switcher_bar: TemplateChild::default(),
                 workspace_title: TemplateChild::default(),
                 root_stack: TemplateChild::default(),
-                status_page: TemplateChild::default(),
+                status_page_title: TemplateChild::default(),
+                status_page_description: TemplateChild::default(),
                 empty_connect_button: TemplateChild::default(),
                 workspace_stack: TemplateChild::default(),
                 inspector_empty_state: TemplateChild::default(),
@@ -2123,17 +2126,26 @@ impl PgwatchWindow {
     }
 
     fn show_empty_result_state(&self) {
-        let status = adw::StatusPage::builder()
-            .icon_name("me.yashgaurkar.PgWatch")
-            .title("Ready to Run SQL")
-            .description(
-                "Write a query above and press Run Query (Ctrl+Enter), or click ▶ on any table in the sidebar.",
-            )
-            .vexpand(true)
-            .hexpand(true)
-            .build();
-        status.add_css_class("compact");
-        self.imp().query_result_scroller.set_child(Some(&status));
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        content.set_halign(gtk::Align::Center);
+        content.set_valign(gtk::Align::Center);
+        content.set_hexpand(true);
+        content.set_vexpand(true);
+
+        let title = gtk::Label::new(Some("Ready to Run SQL"));
+        title.add_css_class("title-3");
+        content.append(&title);
+
+        let description = gtk::Label::new(Some(
+            "Write a query above and press Run Query (Ctrl+Enter), or click ▶ on any table in the sidebar.",
+        ));
+        description.set_wrap(true);
+        description.set_justify(gtk::Justification::Center);
+        description.set_max_width_chars(64);
+        description.add_css_class("dim-label");
+        content.append(&description);
+
+        self.imp().query_result_scroller.set_child(Some(&content));
     }
 
     fn show_query_cancelled_state(&self) {
@@ -5235,38 +5247,42 @@ impl PgwatchWindow {
                     connection_state,
                     ConnectionUiState::Connecting | ConnectionUiState::Switching
                 ) {
-                    imp.status_page.set_title(if reconnecting {
+                    imp.status_page_title.set_text(if reconnecting {
                         "Reconnecting to PostgreSQL"
                     } else {
                         "Connecting to PostgreSQL"
                     });
-                    imp.status_page.set_description(Some(if reconnecting {
+                    imp.status_page_description.set_text(if reconnecting {
                         "Restoring the saved PostgreSQL connection."
                     } else {
                         "The connection attempt is in progress. Cancel it or wait for the result."
-                    }));
+                    });
                 } else if connection_state == ConnectionUiState::Failed {
                     let err = last_err.as_deref().unwrap_or("The connection failed.");
-                    imp.status_page.set_title("Connection Failed");
+                    imp.status_page_title.set_text("Connection Failed");
                     let profile = cfg_opt
                         .as_ref()
                         .map(|cfg| {
                             format!("\n\nSaved profile: {} · {}", cfg.name, cfg.display_target())
                         })
                         .unwrap_or_default();
-                    imp.status_page
-                        .set_description(Some(&format!("{err}{profile}")));
+                    imp.status_page_description
+                        .set_text(&format!("{err}{profile}"));
                 } else {
-                    imp.status_page.set_title("Connect to PostgreSQL");
+                    imp.status_page_title.set_text("Connect to PostgreSQL");
                     let profile = cfg_opt
                         .as_ref()
                         .map(|cfg| {
-                            format!("Saved profile: {} · {}.", cfg.name, cfg.display_target())
+                            format!(
+                                "Saved profile: {}\n{}",
+                                cfg.name,
+                                cfg.display_target()
+                            )
                         })
                         .unwrap_or_else(|| "Choose a PostgreSQL connection profile.".to_string());
-                    imp.status_page.set_description(Some(&format!(
-                        "{profile} Select Connect to review or edit the profile. Preferences are available here or from the app menu."
-                    )));
+                    imp.status_page_description.set_text(&format!(
+                        "{profile}\n\nConnect to browse schemas, run SQL, and monitor sessions and locks."
+                    ));
                 }
 
                 let (title, subtitle, icon_cls) = match cfg_opt {

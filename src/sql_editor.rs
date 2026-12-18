@@ -715,17 +715,14 @@ fn draw_line_numbers(
     let visible_iter = text_view
         .iter_at_location(visible.x(), visible.y())
         .unwrap_or_else(|| buffer.start_iter());
-    let first_line = visible_iter.line().saturating_sub(1);
+    // GtkTextIter lines are signed; `saturating_sub` would still produce -1
+    // at the start of the buffer, which GTK can map back onto row zero.
+    let first_line = visible_iter.line().saturating_sub(1).max(0);
 
     let active_line = text_view
         .buffer()
         .iter_at_mark(&buffer.get_insert())
         .line();
-    let active_row = buffer.iter_at_line(active_line).map(|iter| {
-        let rect = text_view.iter_location(&iter);
-        let (_, y) = text_view.buffer_to_window_coords(gtk::TextWindowType::Widget, 0, rect.y());
-        (y, rect.height())
-    });
     let style_manager = adw::StyleManager::default();
     let foreground = if style_manager.is_dark() {
         gdk::RGBA::new(0.60, 0.60, 0.59, 1.0)
@@ -753,23 +750,39 @@ fn draw_line_numbers(
     context.set_font_size(line_number_font_size);
     let font_extents = context.font_extents().ok();
 
+    // Collect rows first so we can avoid drawing two labels into the same
+    // vertical area. GTK can briefly report coincident ranges for distinct
+    // buffer lines while the view is relayouting (for example after edits).
+    let mut rows: Vec<(i32, i32, i32)> = Vec::new();
     for line in first_line..buffer.line_count() {
         let Some(iter) = buffer.iter_at_line(line) else {
             continue;
         };
-        let rect = text_view.iter_location(&iter);
-        let (_, y) = text_view.buffer_to_window_coords(gtk::TextWindowType::Widget, 0, rect.y());
-        // If GTK reports two logical rows at the same vertical position (for
-        // example while the view is being resized), keep the active row's
-        // number and suppress the inactive one instead of compositing digits.
-        if line != active_line
-            && active_row.is_some_and(|(active_y, active_height)| {
-                y < active_y + active_height && y + rect.height() > active_y
-            })
-        {
-            continue;
+        // Use the full display-line range. `iter_location` only describes the
+        // character at the start of the buffer line and its height can be too
+        // small when the TextView applies extra line spacing. That made
+        // adjacent gutter labels overlap in some layouts.
+        let (buffer_y, line_height) = text_view.line_yrange(&iter);
+        let (_, y) = text_view.buffer_to_window_coords(gtk::TextWindowType::Widget, 0, buffer_y);
+        if y + line_height >= 0 && y <= height {
+            if let Some(overlap_idx) = rows.iter().position(|(_, row_y, row_height)| {
+                y < *row_y + *row_height && y + line_height > *row_y
+            }) {
+                let (overlap_line, _, _) = rows[overlap_idx];
+                if line == active_line && overlap_line != active_line {
+                    rows[overlap_idx] = (line, y, line_height);
+                }
+                continue;
+            }
+            rows.push((line, y, line_height));
         }
-        if y + rect.height() >= 0 && y <= height {
+        if y > height {
+            break;
+        }
+    }
+
+    for (line, y, line_height) in rows {
+        if y + line_height >= 0 && y <= height {
             let (color, alpha) = if line == active_line {
                 (&accent, 1.0)
             } else {
@@ -796,18 +809,15 @@ fn draw_line_numbers(
                 .as_ref()
                 .map(|extents| {
                     f64::from(y)
-                        + (f64::from(rect.height()) - extents.height()) / 2.0
+                        + (f64::from(line_height) - extents.height()) / 2.0
                         + extents.ascent()
                 })
-                .unwrap_or(f64::from(y + rect.height() - 4));
+                .unwrap_or(f64::from(y + line_height - 4));
             // Account for glyph bearings when right-aligning. Placing by advance
             // alone can clip the active digit against the gutter edge.
             let x = (f64::from(width) - text_width - 8.0 - x_bearing).max(4.0);
             context.move_to(x, baseline);
             let _ = context.show_text(&label);
-        }
-        if y > height {
-            break;
         }
     }
 }

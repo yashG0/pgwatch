@@ -1,6 +1,6 @@
  <div align="center">
   <p align="center">
-    <img src="data/icons/hicolor/scalable/apps/me.yashgaurkar.PgWatch.svg" width="84" height="84" alt="PgWatch Logo" />
+    <img src="data/icons/hicolor/scalable/apps/pgwatch-mark.svg" width="84" height="84" alt="PgWatch database monitoring logo" />
   </p>
 
   <h1>PgWatch</h1>

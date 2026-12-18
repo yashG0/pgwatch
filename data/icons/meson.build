@@ -5,6 +5,10 @@ install_data(
   scalable_dir / ('@0@.svg').format(application_id),
   install_dir: get_option('datadir') / 'icons' / scalable_dir
 )
+install_data(
+  'hicolor/scalable/apps/pgwatch-mark.svg',
+  install_dir: get_option('datadir') / 'icons' / scalable_dir
+)
 
 symbolic_dir = 'hicolor' / 'symbolic' / 'apps'
 install_data(

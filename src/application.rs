@@ -62,6 +62,17 @@ mod imp {
     impl ApplicationImpl for PgwatchApplication {
         fn activate(&self) {
             let application = self.obj();
+            if let Some(display) = gtk::gdk::Display::default() {
+                let icon_theme = gtk::IconTheme::for_display(&display);
+                let resource_path = "/me/yashgaurkar/PgWatch/icons";
+                if !icon_theme
+                    .resource_path()
+                    .iter()
+                    .any(|path| path.as_str() == resource_path)
+                {
+                    icon_theme.add_resource_path(resource_path);
+                }
+            }
 
             let loaded = settings::load_settings();
             settings::apply_all(&loaded);
@@ -384,7 +395,7 @@ impl PgwatchApplication {
         let window = self.active_window().unwrap();
         let about = adw::AboutDialog::builder()
             .application_name("PgWatch")
-            .application_icon("me.yashgaurkar.PgWatch")
+            .application_icon("pgwatch-mark")
             .developer_name("Yash Gaurkar")
             .version(VERSION)
             .developers(vec!["Yash Gaurkar"])
