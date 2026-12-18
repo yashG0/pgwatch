@@ -504,6 +504,13 @@ columnview row:hover .pg-result-cell {
     background-color: alpha(@view_fg_color, 0.035);
     border: 1px solid @borders;
     border-radius: 10px;
+    padding: 4px 8px;
+}
+.pg-history-status {
+    min-width: 78px;
+}
+.pg-history-row row.header {
+    min-height: 58px;
 }
 .pg-plan-progress trough {
     min-height: 6px;
@@ -2820,25 +2827,48 @@ impl PgwatchWindow {
             return;
         }
 
+        let is_dark = adw::StyleManager::default().is_dark();
+        let sql_lang = sourceview5::LanguageManager::default().language("sql");
+        let scheme_mgr = sourceview5::StyleSchemeManager::default();
+        let scheme = scheme_mgr
+            .scheme(if is_dark { "Adwaita-dark" } else { "Adwaita" })
+            .or_else(|| scheme_mgr.scheme(if is_dark { "classic-dark" } else { "classic" }));
+
         for entry in matching_entries {
             let duration = entry
                 .duration
                 .as_deref()
                 .map(|duration| format!(" · {duration}"))
                 .unwrap_or_default();
+            let compact_summary = sql_preview(&entry.summary, 110);
             let row = adw::ExpanderRow::builder()
                 .title(sql_preview(&entry.sql, 120))
-                .title_lines(2)
-                .subtitle(format!("{} · {}{duration}", entry.timestamp, entry.summary))
-                .subtitle_lines(2)
+                .title_lines(1)
+                .subtitle(format!("{} · {compact_summary}{duration}", entry.timestamp))
+                .subtitle_lines(1)
                 .use_markup(false)
                 .build();
+            row.add_css_class("pg-history-row");
 
-            let badge = gtk::Label::new(Some(entry.status.label()));
-            badge.add_css_class("pg-pill");
-            badge.add_css_class(entry.status.css_class());
-            badge.set_valign(gtk::Align::Center);
-            row.add_suffix(&badge);
+            let actions_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            actions_box.set_valign(gtk::Align::Center);
+
+            let sql_to_run = entry.sql.clone();
+            let load_button = gtk::Button::with_label("Load");
+            load_button.add_css_class("flat");
+            load_button.set_valign(gtk::Align::Center);
+            load_button.set_tooltip_text(Some(
+                "Load the redacted SQL into the editor for review; it will not run automatically",
+            ));
+            let obj = self.clone();
+            load_button.connect_clicked(move |_| {
+                obj.replace_editor_text(&sql_to_run);
+                obj.imp().workspace_stack.set_visible_child_name("sql");
+                obj.imp().sql_text_view.grab_focus();
+                obj.imp().toast_overlay.add_toast(adw::Toast::new(
+                    "Loaded redacted SQL. Review it before running.",
+                ));
+            });
 
             let sql_to_copy = entry.sql.clone();
             let copy_button = gtk::Button::with_label("Copy");
@@ -2858,36 +2888,53 @@ impl PgwatchWindow {
                         .add_toast(adw::Toast::new("Could not access the system clipboard"));
                 }
             });
-            row.add_suffix(&copy_button);
 
-            let sql_to_run = entry.sql.clone();
-            let load_button = gtk::Button::with_label("Load");
-            load_button.add_css_class("flat");
-            load_button.set_valign(gtk::Align::Center);
-            load_button.set_tooltip_text(Some(
-                "Load the redacted SQL into the editor for review; it will not run automatically",
-            ));
-            let obj = self.clone();
-            load_button.connect_clicked(move |_| {
-                obj.replace_editor_text(&sql_to_run);
-                obj.imp().workspace_stack.set_visible_child_name("sql");
-                obj.imp().sql_text_view.grab_focus();
-                obj.imp().toast_overlay.add_toast(adw::Toast::new(
-                    "Loaded redacted SQL. Review it before running.",
-                ));
-            });
-            row.add_suffix(&load_button);
+            let badge = gtk::Label::new(Some(entry.status.label()));
+            badge.set_xalign(0.5);
+            badge.add_css_class("pg-pill");
+            badge.add_css_class("pg-history-status");
+            badge.add_css_class(entry.status.css_class());
+            badge.set_valign(gtk::Align::Center);
 
-            let detail_row = adw::ActionRow::builder()
-                .title("Full SQL")
-                .subtitle(entry.sql.clone())
-                .subtitle_lines(0)
-                .subtitle_selectable(true)
-                .use_markup(false)
-                .activatable(false)
+            actions_box.append(&load_button);
+            actions_box.append(&copy_button);
+            actions_box.append(&badge);
+            row.add_suffix(&actions_box);
+
+            let sql_buf = sourceview5::Buffer::new(None);
+            sql_buf.set_highlight_syntax(true);
+            if let Some(ref lang) = sql_lang {
+                sql_buf.set_language(Some(lang));
+            }
+            if let Some(ref s) = scheme {
+                sql_buf.set_style_scheme(Some(s));
+            }
+            let text_buf: &gtk::TextBuffer = sql_buf.upcast_ref();
+            text_buf.set_text(&entry.sql);
+
+            let sql_view = sourceview5::View::with_buffer(&sql_buf);
+            sql_view.set_editable(false);
+            sql_view.set_monospace(true);
+            sql_view.set_wrap_mode(gtk::WrapMode::WordChar);
+            sql_view.set_top_margin(8);
+            sql_view.set_bottom_margin(8);
+            sql_view.set_left_margin(10);
+            sql_view.set_right_margin(10);
+            sql_view.add_css_class("pg-editor-view");
+
+            let sql_scroller = gtk::ScrolledWindow::builder()
+                .min_content_height(48)
+                .max_content_height(200)
+                .child(&sql_view)
                 .build();
-            detail_row.add_css_class("pg-history-query");
-            row.add_row(&detail_row);
+            let sql_frame = gtk::Frame::builder()
+                .margin_top(8)
+                .margin_bottom(4)
+                .margin_start(12)
+                .margin_end(12)
+                .child(&sql_scroller)
+                .build();
+            row.add_row(&sql_frame);
 
             let summary_row = adw::ActionRow::builder()
                 .title("Result")
