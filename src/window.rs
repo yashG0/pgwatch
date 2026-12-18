@@ -1960,7 +1960,7 @@ mod imp {
                     }
                     let dialog = adw::AlertDialog::builder()
                         .heading("Clear query history?")
-                        .body("This removes all saved query history and cannot be undone.")
+                        .body("This removes query history from the current session.")
                         .build();
                     dialog.add_response("cancel", "Keep History");
                     dialog.add_response("clear", "Clear History");
@@ -2263,7 +2263,7 @@ impl PgwatchWindow {
             .filter(|entry| history_entry_matches(entry, &query, status_filter))
             .collect::<Vec<_>>();
         imp.history_group.set_title(&format!(
-            "Query History ({} of {})",
+            "This Session · Query History ({} of {})",
             matching_entries.len(),
             entries.len()
         ));
@@ -2276,7 +2276,7 @@ impl PgwatchWindow {
                     "No queries match these filters"
                 })
                 .subtitle(if entries.is_empty() {
-                    "Executed SQL statements and EXPLAIN plans appear here with date and time."
+                    "Executed SQL statements and EXPLAIN plans from this session appear here."
                 } else {
                     "Change the search text or status filter to see more history."
                 })
@@ -3011,6 +3011,7 @@ impl PgwatchWindow {
         glib::spawn_future_local(async move {
             let total = statements.len();
             let mut remaining_rows = max_rows;
+            let mut result_sections: Option<gtk::Box> = None;
             for (idx, sql) in statements.into_iter().enumerate() {
                 let sess = session.clone();
                 let s = sql.clone();
@@ -3026,7 +3027,20 @@ impl PgwatchWindow {
                         remaining_rows = remaining_rows.saturating_sub(grid.rows.len());
                         let grid = Rc::new(grid);
                         let panel = build_result_panel(&obj, Rc::clone(&grid));
-                        obj.imp().query_result_scroller.set_child(Some(&panel));
+                        let sections = result_sections.get_or_insert_with(|| {
+                            let sections = gtk::Box::new(gtk::Orientation::Vertical, 12);
+                            sections.set_hexpand(true);
+                            sections.set_vexpand(true);
+                            obj.imp().query_result_scroller.set_child(Some(&sections));
+                            sections
+                        });
+                        if total > 1 {
+                            let heading = gtk::Label::new(Some(&format!("Statement {}", idx + 1)));
+                            heading.set_xalign(0.0);
+                            heading.add_css_class("heading");
+                            sections.append(&heading);
+                        }
+                        sections.append(&panel);
                         let status_msg = if total > 1 {
                             format!("Statement {}/{total} succeeded • {elapsed}", idx + 1)
                         } else if grid.truncated {
@@ -3866,18 +3880,6 @@ impl PgwatchWindow {
                                 .map_err(ConnectError::SecureStorage)?;
                         }
 
-                        if remember_pw {
-                            if let Some(legacy_password) = previous_saved.legacy_password.as_deref()
-                            {
-                                secrets::store_password(&previous_saved.config, legacy_password)
-                                    .map_err(ConnectError::SecureStorage)?;
-                            }
-                            if let Some(password) = resolved_password.as_deref() {
-                                secrets::store_password(&cfg_bg, password)
-                                    .map_err(ConnectError::SecureStorage)?;
-                            }
-                        }
-
                         let (session, schemas) =
                             PgSession::connect_and_fetch_schemas_blocking_cancellable(
                                 &cfg_bg,
@@ -3887,10 +3889,18 @@ impl PgwatchWindow {
                             .map_err(|err| {
                                 ConnectError::Database(err, resolved_password.clone())
                             })?;
-                        Ok::<(PgSession, Vec<String>, Option<String>), ConnectError>((
+                        let password_storage_error = if remember_pw {
+                            resolved_password.as_deref().and_then(|password| {
+                                secrets::store_password(&cfg_bg, password).err()
+                            })
+                        } else {
+                            None
+                        };
+                        Ok::<(PgSession, Vec<String>, Option<String>, Option<String>), ConnectError>((
                             session,
                             schemas,
                             resolved_password,
+                            password_storage_error,
                         ))
                     });
 
@@ -3915,7 +3925,12 @@ impl PgwatchWindow {
                     );
 
                     match result {
-                        Ok(Ok((session, schemas, resolved_password))) => {
+                        Ok(Ok((session, schemas, resolved_password, password_storage_error))) => {
+                            if let Some(err) = password_storage_error {
+                                obj_cb.imp().toast_overlay.add_toast(adw::Toast::new(
+                                    &format!("Connected, but password could not be saved: {err}"),
+                                ));
+                            }
                             if let Err(err) = persist_connection(&cfg, remember_pw) {
                                 obj_cb.imp().toast_overlay.add_toast(adw::Toast::new(&err));
                             }

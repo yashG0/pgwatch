@@ -1634,7 +1634,7 @@ pub fn classify_statement_risk(sql: &str) -> StatementRisk {
     StatementRisk::Safe
 }
 
-/// Redacts `PASSWORD '...'` literals (e.g. in `CREATE ROLE` / `ALTER USER`)
+/// Redacts quoted `PASSWORD` literals (e.g. in `CREATE ROLE` / `ALTER USER`)
 /// before storing SQL in query history.
 pub fn redact_sensitive_sql(sql: &str) -> String {
     let bytes = sql.as_bytes();
@@ -1672,6 +1672,31 @@ pub fn redact_sensitive_sql(sql: &str) -> String {
                     }
                     i = j;
                     continue;
+                }
+                if j < bytes.len() && bytes[j] == b'$' {
+                    let tag_end = bytes[j + 1..]
+                        .iter()
+                        .position(|byte| *byte == b'$')
+                        .map(|offset| j + 1 + offset);
+                    if let Some(tag_end) = tag_end {
+                        let tag = &sql[j..=tag_end];
+                        if tag[1..tag.len() - 1]
+                            .chars()
+                            .all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+                        {
+                            out.push_str(&sql[i..j]);
+                            out.push_str(tag);
+                            out.push_str("***");
+                            out.push_str(tag);
+                            let body_start = tag_end + 1;
+                            if let Some(relative_end) = sql[body_start..].find(tag) {
+                                i = body_start + relative_end + tag.len();
+                            } else {
+                                i = bytes.len();
+                            }
+                            continue;
+                        }
+                    }
                 }
             }
         }
@@ -2113,5 +2138,13 @@ mod tests {
         );
         let safe = "SELECT password_hash FROM users;";
         assert_eq!(redact_sensitive_sql(safe), safe);
+        assert_eq!(
+            redact_sensitive_sql("ALTER ROLE app PASSWORD $$secret$$;"),
+            "ALTER ROLE app PASSWORD $$***$$;"
+        );
+        assert_eq!(
+            redact_sensitive_sql("ALTER ROLE app PASSWORD $cred$secret$cred$;"),
+            "ALTER ROLE app PASSWORD $cred$***$cred$;"
+        );
     }
 }

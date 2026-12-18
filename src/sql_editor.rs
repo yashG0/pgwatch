@@ -298,6 +298,7 @@ pub fn attach_sql_editor(
         line_numbers_for_buffer.queue_draw();
     });
 
+
     // Update syntax palette automatically when switching between Light and Dark themes.
     let buf_for_theme = buffer.clone();
     let line_numbers_for_theme = line_numbers.clone();

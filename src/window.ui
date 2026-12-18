@@ -721,7 +721,7 @@
                                                   <object class="GtkSearchEntry" id="history_search_entry">
                                                     <property name="hexpand">True</property>
                                                     <property name="placeholder-text" translatable="yes">Search SQL history</property>
-                                                    <property name="tooltip-text" translatable="yes">Search saved SQL statements and result summaries</property>
+                                                    <property name="tooltip-text" translatable="yes">Search SQL statements and result summaries from this session</property>
                                                   </object>
                                                 </child>
                                                 <child>
@@ -744,7 +744,7 @@
                                             <child>
                                               <object class="AdwPreferencesGroup" id="history_group">
                                                 <property name="title" translatable="yes">Executed Queries (0)</property>
-                                                <property name="description" translatable="yes">Click any query to load it into the SQL editor.</property>
+                                                <property name="description" translatable="yes">This session only. Click any query to load it into the SQL editor.</property>
                                               </object>
                                             </child>
                                           </object>
