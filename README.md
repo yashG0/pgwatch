@@ -8,7 +8,7 @@
   <p>Explore databases, write SQL, inspect query plans, monitor sessions and locks, and understand PostgreSQL performance.</p>
 
   <p>
-    <img src="https://img.shields.io/badge/Version-1.3.0-blue" alt="Version 1.3.0" />
+    <img src="https://img.shields.io/badge/Version-1.3.1-blue" alt="Version 1.3.1" />
     <img src="https://img.shields.io/badge/Rust-Edition%202024-orange?logo=rust" alt="Rust" />
     <img src="https://img.shields.io/badge/PostgreSQL-tokio--postgres-336791?logo=postgresql&logoColor=white" alt="PostgreSQL" />
     <img src="https://img.shields.io/badge/GTK-4-4A86CF?logo=gtk" alt="GTK 4" />
@@ -18,6 +18,21 @@
   </p>
 </div>
 
+---
+
+## Workspace Preview
+
+<p align="center">
+  <img src="assets/images/01.png" alt="PgWatch SQL Editor and Database Workspace" width="100%" />
+</p>
+<p align="center">
+  <img src="assets/images/02.png" alt="PgWatch Query Results and Table Grid" width="100%" />
+</p>
+<p align="center">
+  <img src="assets/images/03.png" alt="PgWatch Data Explorer and Schema Inspection" width="100%" />
+</p>
+
+---
 **PgWatch** (`me.yashgaurkar.PgWatch`) is a native Linux PostgreSQL client built with Rust, GTK4, Libadwaita, and Meson.
 
 It provides an integrated workspace for SQL development, database exploration, query analysis, session monitoring, and PostgreSQL performance insights.
