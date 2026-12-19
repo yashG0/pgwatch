@@ -78,18 +78,27 @@ textview.pg-editor-view text {
 .pg-grid-header {
     padding: 10px 16px;
     font-weight: 700;
-    font-family: monospace;
+    font-family: "JetBrains Mono", monospace;
     background-color: alpha(@view_fg_color, 0.05);
     border-bottom: 1px solid @borders;
 }
 .pg-grid-cell {
     padding: 8px 16px;
-    font-family: monospace;
+    font-family: "JetBrains Mono", monospace;
     border-bottom: 1px solid alpha(@view_fg_color, 0.06);
 }
 .pg-result-cell {
     padding: 5px 12px;
-    font-family: monospace;
+    font-family: "JetBrains Mono", monospace;
+}
+columnview.pg-result-view.monospace,
+columnview.pg-result-view.monospace header button,
+columnview.pg-result-view.monospace label,
+.pg-result-value,
+textview.pg-result-value,
+textview.pg-result-value text,
+.pg-plan-node .monospace {
+    font-family: "JetBrains Mono", monospace;
 }
 .pg-session-cell {
     padding: 8px 10px;

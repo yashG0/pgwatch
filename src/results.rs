@@ -364,7 +364,7 @@ pub(crate) fn open_row_inspector_dialog(
                             sv.set_editable(false);
                             sv.set_monospace(true);
                             sv.set_wrap_mode(gtk::WrapMode::WordChar);
-                            sv.add_css_class("pg-editor-view");
+                            sv.add_css_class("pg-result-value");
                             let scroller = gtk::ScrolledWindow::builder()
                                 .min_content_height(72)
                                 .max_content_height(240)
@@ -376,7 +376,7 @@ pub(crate) fn open_row_inspector_dialog(
                             val_lbl.set_xalign(0.0);
                             val_lbl.set_selectable(true);
                             val_lbl.set_wrap(true);
-                            val_lbl.add_css_class("monospace");
+                            val_lbl.add_css_class("pg-result-value");
                             card_inner.append(&val_lbl);
                         }
                     }
