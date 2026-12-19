@@ -4,161 +4,157 @@
   <requires lib="Adw" version="1.0"/>
   <template class="PgwatchWindow" parent="AdwApplicationWindow">
     <property name="title" translatable="yes">PgWatch</property>
-    <property name="default-width">1240</property>
-    <property name="default-height">800</property>
+    <property name="default-width">1280</property>
+    <property name="default-height">820</property>
     <property name="content">
       <object class="AdwToastOverlay" id="toast_overlay">
         <property name="child">
-          <object class="AdwNavigationSplitView" id="split_view">
-            <property name="sidebar-width-fraction">0.26</property>
-            <property name="min-sidebar-width">250</property>
-            <property name="max-sidebar-width">360</property>
+          <object class="AdwToolbarView">
+            <child type="top">
+              <object class="AdwHeaderBar" id="main_header_bar">
+                <property name="centering-policy">loose</property>
+                <style>
+                  <class name="pg-ide-header"/>
+                </style>
 
-            <property name="sidebar">
-              <object class="AdwNavigationPage">
-                <property name="title" translatable="yes">Database</property>
-                <property name="child">
-                  <object class="AdwToolbarView">
-                    <child type="top">
-                      <object class="AdwHeaderBar">
-                        <property name="title-widget">
-                          <object class="GtkLabel">
-                            <property name="label" translatable="yes">Database</property>
-                            <style>
-                              <class name="title"/>
-                            </style>
-                          </object>
-                        </property>
-                        <child type="end">
-                          <object class="GtkButton" id="refresh_schema_button">
-                            <property name="icon-name">view-refresh-symbolic</property>
-                            <property name="tooltip-text" translatable="yes">Refresh Schemas and Relations</property>
-                          </object>
-                        </child>
+                <child type="start">
+                  <object class="GtkToggleButton" id="sidebar_toggle_button">
+                    <property name="icon-name">sidebar-show-symbolic</property>
+                    <property name="active">True</property>
+                    <property name="visible">False</property>
+                    <property name="tooltip-text" translatable="yes">Toggle Database Explorer (Ctrl+B)</property>
+                    <style>
+                      <class name="flat"/>
+                    </style>
+                  </object>
+                </child>
+
+                <child type="start">
+                  <object class="GtkLabel" id="header_brand_label">
+                    <property name="label" translatable="yes">PgWatch</property>
+                    <property name="valign">center</property>
+                    <property name="margin-start">4</property>
+                    <style>
+                      <class name="pg-header-brand"/>
+                    </style>
+                  </object>
+                </child>
+
+                <property name="title-widget">
+                  <object class="GtkBox" id="workspace_tab_bar">
+                    <property name="orientation">horizontal</property>
+                    <property name="spacing">2</property>
+                    <property name="halign">center</property>
+                    <property name="valign">center</property>
+                    <property name="visible">False</property>
+                    <style>
+                      <class name="pg-tab-bar"/>
+                    </style>
+                    <child>
+                      <object class="GtkToggleButton" id="tab_sql_button">
+                        <property name="label" translatable="yes">SQL</property>
+                        <property name="active">True</property>
+                        <property name="tooltip-text" translatable="yes">SQL Editor</property>
+                        <style>
+                          <class name="flat"/>
+                          <class name="pg-tab-btn"/>
+                        </style>
                       </object>
                     </child>
-                    <property name="content">
-                      <object class="GtkBox">
-                        <property name="orientation">vertical</property>
-                        <property name="spacing">8</property>
-                        <property name="margin-top">8</property>
-                        <property name="margin-start">12</property>
-                        <property name="margin-end">12</property>
-                        <child>
-                          <object class="GtkSearchEntry" id="sidebar_search_entry">
-                            <property name="placeholder-text" translatable="yes">Search schemas and tables</property>
-                            <property name="tooltip-text" translatable="yes">Search database schemas, tables, and views</property>
-                          </object>
-                        </child>
-                        <child>
-                          <object class="GtkScrolledWindow">
-                            <property name="vexpand">True</property>
-                            <child>
-                              <object class="AdwPreferencesPage">
-                                <child>
-                                  <object class="AdwPreferencesGroup" id="connection_group">
-                                    <property name="title" translatable="yes">Connection</property>
-                                  </object>
-                                </child>
-                                <child>
-                                  <object class="AdwPreferencesGroup" id="schema_group">
-                                    <property name="title" translatable="yes">Schemas and Tables</property>
-                                  </object>
-                                </child>
-                              </object>
-                            </child>
-                          </object>
-                        </child>
+                    <child>
+                      <object class="GtkToggleButton" id="tab_inspector_button">
+                        <property name="label" translatable="yes">Tables</property>
+                        <property name="group">tab_sql_button</property>
+                        <property name="tooltip-text" translatable="yes">Schema &amp; Table Inspector</property>
+                        <style>
+                          <class name="flat"/>
+                          <class name="pg-tab-btn"/>
+                        </style>
                       </object>
-                    </property>
-                  </object>
-                    </property>
+                    </child>
+                    <child>
+                      <object class="GtkToggleButton" id="tab_sessions_button">
+                        <property name="label" translatable="yes">Sessions</property>
+                        <property name="group">tab_sql_button</property>
+                        <property name="tooltip-text" translatable="yes">Active Sessions &amp; Locks</property>
+                        <style>
+                          <class name="flat"/>
+                          <class name="pg-tab-btn"/>
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkToggleButton" id="tab_performance_button">
+                        <property name="label" translatable="yes">Performance</property>
+                        <property name="group">tab_sql_button</property>
+                        <property name="tooltip-text" translatable="yes">Database Performance Overview</property>
+                        <style>
+                          <class name="flat"/>
+                          <class name="pg-tab-btn"/>
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkToggleButton" id="tab_history_button">
+                        <property name="label" translatable="yes">History</property>
+                        <property name="group">tab_sql_button</property>
+                        <property name="tooltip-text" translatable="yes">Query History</property>
+                        <style>
+                          <class name="flat"/>
+                          <class name="pg-tab-btn"/>
+                        </style>
+                      </object>
+                    </child>
                   </object>
                 </property>
 
+                <child type="end">
+                  <object class="GtkMenuButton">
+                    <property name="primary">True</property>
+                    <property name="icon-name">open-menu-symbolic</property>
+                    <property name="tooltip-text" translatable="yes">Main Menu</property>
+                    <property name="menu-model">primary_menu</property>
+                    <style>
+                      <class name="flat"/>
+                    </style>
+                  </object>
+                </child>
+
+                <child type="end">
+                  <object class="GtkButton" id="connection_status_button">
+                    <property name="tooltip-text" translatable="yes">Connect to PostgreSQL</property>
+                    <style>
+                      <class name="flat"/>
+                      <class name="pg-conn-btn"/>
+                    </style>
+                    <property name="child">
+                      <object class="GtkBox">
+                        <property name="spacing">6</property>
+                        <child>
+                          <object class="GtkImage" id="connection_status_icon">
+                            <property name="icon-name">network-server-symbolic</property>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="GtkSpinner" id="connection_status_spinner">
+                            <property name="visible">False</property>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="GtkLabel" id="connection_status_label">
+                            <property name="label" translatable="yes">Connect</property>
+                          </object>
+                        </child>
+                      </object>
+                    </property>
+                  </object>
+                </child>
+              </object>
+            </child>
+
             <property name="content">
-              <object class="AdwNavigationPage">
-                <property name="title" translatable="yes">Workspace</property>
-                <property name="child">
-                  <object class="AdwToolbarView">
-                    <child type="top">
-                      <object class="AdwHeaderBar">
-                        <property name="centering-policy">loose</property>
-                        <property name="title-widget">
-                          <object class="GtkStack" id="workspace_title_stack">
-                            <property name="transition-type">none</property>
-                            <property name="hhomogeneous">False</property>
-                            <property name="vhomogeneous">False</property>
-                            <child>
-                              <object class="GtkStackPage">
-                                <property name="name">switcher</property>
-                                <property name="child">
-                                  <object class="AdwViewSwitcher" id="workspace_switcher">
-                                    <property name="stack">workspace_stack</property>
-                                    <property name="policy">wide</property>
-                                  </object>
-                                </property>
-                              </object>
-                            </child>
-                            <child>
-                              <object class="GtkStackPage">
-                                <property name="name">compact</property>
-                                <property name="child">
-                                  <object class="AdwWindowTitle" id="workspace_title">
-                                    <property name="title" translatable="yes">SQL Editor</property>
-                                    <property name="subtitle" translatable="yes">PgWatch</property>
-                                  </object>
-                                </property>
-                              </object>
-                            </child>
-                          </object>
-                        </property>
-                        <child type="end">
-                          <object class="GtkButton" id="connection_status_button">
-                            <property name="tooltip-text" translatable="yes">Connect to PostgreSQL</property>
-                            <property name="child">
-                              <object class="GtkBox">
-                                <property name="spacing">6</property>
-                                <child>
-                                  <object class="GtkImage" id="connection_status_icon">
-                                    <property name="icon-name">network-server-symbolic</property>
-                                  </object>
-                                </child>
-                                <child>
-                                  <object class="GtkSpinner" id="connection_status_spinner">
-                                    <property name="visible">False</property>
-                                  </object>
-                                </child>
-                                <child>
-                                  <object class="GtkLabel" id="connection_status_label">
-                                    <property name="label" translatable="yes">Connect</property>
-                                  </object>
-                                </child>
-                              </object>
-                            </property>
-                          </object>
-                        </child>
-                        <child type="end">
-                          <object class="GtkMenuButton">
-                            <property name="primary">True</property>
-                            <property name="icon-name">open-menu-symbolic</property>
-                            <property name="tooltip-text" translatable="yes">Main Menu</property>
-                            <property name="menu-model">primary_menu</property>
-                          </object>
-                        </child>
-                      </object>
-                    </child>
-
-                    <child type="bottom">
-                      <object class="AdwViewSwitcherBar" id="workspace_switcher_bar">
-                        <property name="stack">workspace_stack</property>
-                        <property name="reveal">False</property>
-                      </object>
-                    </child>
-
-                    <property name="content">
-                      <object class="GtkStack" id="root_stack">
-                        <property name="transition-type">crossfade</property>
+              <object class="GtkStack" id="root_stack">
+                <property name="transition-type">crossfade</property>
 
                         <child>
                           <object class="GtkStackPage">
@@ -229,10 +225,191 @@
                           </object>
                         </child>
 
+
+                <child>
+                  <object class="GtkStackPage">
+                    <property name="name">connected</property>
+                    <property name="child">
+                      <object class="GtkBox">
+                        <property name="orientation">horizontal</property>
+                        <property name="hexpand">True</property>
+                        <property name="vexpand">True</property>
+
+                        <!-- IDE Activity Rail (always visible when connected) -->
                         <child>
-                          <object class="GtkStackPage">
-                            <property name="name">connected</property>
-                            <property name="child">
+                          <object class="GtkBox" id="ide_rail">
+                            <property name="orientation">vertical</property>
+                            <property name="spacing">4</property>
+                            <property name="width-request">44</property>
+                            <property name="vexpand">True</property>
+                            <style>
+                              <class name="pg-ide-rail"/>
+                            </style>
+                            <child>
+                              <object class="GtkToggleButton" id="rail_sql_button">
+                                <property name="icon-name">utilities-terminal-symbolic</property>
+                                <property name="active">True</property>
+                                <property name="tooltip-text" translatable="yes">SQL Editor</property>
+                                <style>
+                                  <class name="flat"/>
+                                  <class name="pg-rail-btn"/>
+                                </style>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkToggleButton" id="rail_inspector_button">
+                                <property name="icon-name">view-grid-symbolic</property>
+                                <property name="group">rail_sql_button</property>
+                                <property name="tooltip-text" translatable="yes">Tables &amp; Schema Inspector</property>
+                                <style>
+                                  <class name="flat"/>
+                                  <class name="pg-rail-btn"/>
+                                </style>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkToggleButton" id="rail_sessions_button">
+                                <property name="icon-name">network-transmit-receive-symbolic</property>
+                                <property name="group">rail_sql_button</property>
+                                <property name="tooltip-text" translatable="yes">Sessions &amp; Locks</property>
+                                <style>
+                                  <class name="flat"/>
+                                  <class name="pg-rail-btn"/>
+                                </style>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkToggleButton" id="rail_performance_button">
+                                <property name="icon-name">utilities-system-monitor-symbolic</property>
+                                <property name="group">rail_sql_button</property>
+                                <property name="tooltip-text" translatable="yes">Performance Overview</property>
+                                <style>
+                                  <class name="flat"/>
+                                  <class name="pg-rail-btn"/>
+                                </style>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkToggleButton" id="rail_history_button">
+                                <property name="icon-name">document-open-recent-symbolic</property>
+                                <property name="group">rail_sql_button</property>
+                                <property name="tooltip-text" translatable="yes">Query History</property>
+                                <style>
+                                  <class name="flat"/>
+                                  <class name="pg-rail-btn"/>
+                                </style>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkBox">
+                                <property name="vexpand">True</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkButton">
+                                <property name="icon-name">emblem-system-symbolic</property>
+                                <property name="action-name">app.preferences</property>
+                                <property name="tooltip-text" translatable="yes">Preferences (Ctrl+,)</property>
+                                <style>
+                                  <class name="flat"/>
+                                  <class name="pg-rail-btn"/>
+                                </style>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+
+                        <!-- Draggable + Collapsible Sidebar and Workspace -->
+                        <child>
+                          <object class="GtkPaned" id="workspace_paned">
+                            <property name="orientation">horizontal</property>
+                            <property name="hexpand">True</property>
+                            <property name="vexpand">True</property>
+                            <property name="position">270</property>
+                            <property name="resize-start-child">False</property>
+                            <property name="resize-end-child">True</property>
+                            <property name="shrink-start-child">True</property>
+                            <property name="shrink-end-child">False</property>
+                            <property name="wide-handle">False</property>
+                            <style>
+                              <class name="pg-workspace-paned"/>
+                            </style>
+
+                            <property name="start-child">
+                              <object class="GtkRevealer" id="sidebar_revealer">
+                                <property name="transition-type">slide-right</property>
+                                <property name="transition-duration">180</property>
+                                <property name="reveal-child">True</property>
+                                <child>
+                                  <object class="GtkBox" id="database_sidebar">
+                                    <property name="orientation">vertical</property>
+                                    <property name="spacing">6</property>
+                                    <property name="width-request">220</property>
+                                    <property name="vexpand">True</property>
+                                    <style>
+                                      <class name="pg-ide-sidebar"/>
+                                    </style>
+                                    <child>
+                                      <object class="GtkBox">
+                                        <property name="orientation">horizontal</property>
+                                        <property name="spacing">4</property>
+                                        <property name="margin-top">8</property>
+                                        <property name="margin-start">12</property>
+                                        <property name="margin-end">8</property>
+                                        <child>
+                                          <object class="GtkLabel">
+                                            <property name="label" translatable="yes">EXPLORER</property>
+                                            <property name="xalign">0</property>
+                                            <property name="hexpand">True</property>
+                                            <style>
+                                              <class name="pg-sidebar-heading"/>
+                                            </style>
+                                          </object>
+                                        </child>
+                                        <child>
+                                          <object class="GtkButton" id="refresh_schema_button">
+                                            <property name="icon-name">view-refresh-symbolic</property>
+                                            <property name="tooltip-text" translatable="yes">Refresh Schemas and Relations</property>
+                                            <style>
+                                              <class name="flat"/>
+                                            </style>
+                                          </object>
+                                        </child>
+                                      </object>
+                                    </child>
+                                    <child>
+                                      <object class="GtkSearchEntry" id="sidebar_search_entry">
+                                        <property name="margin-start">10</property>
+                                        <property name="margin-end">10</property>
+                                        <property name="placeholder-text" translatable="yes">Search schemas and tables</property>
+                                        <property name="tooltip-text" translatable="yes">Search database schemas, tables, and views</property>
+                                      </object>
+                                    </child>
+                                    <child>
+                                      <object class="GtkScrolledWindow">
+                                        <property name="vexpand">True</property>
+                                        <child>
+                                          <object class="AdwPreferencesPage">
+                                            <child>
+                                              <object class="AdwPreferencesGroup" id="connection_group">
+                                                <property name="title" translatable="yes">Connection</property>
+                                              </object>
+                                            </child>
+                                            <child>
+                                              <object class="AdwPreferencesGroup" id="schema_group">
+                                                <property name="title" translatable="yes">Schemas and Tables</property>
+                                              </object>
+                                            </child>
+                                          </object>
+                                        </child>
+                                      </object>
+                                    </child>
+                                  </object>
+                                </child>
+                              </object>
+                            </property>
+
+                            <property name="end-child">
                               <object class="AdwViewStack" id="workspace_stack">
                                 <property name="vexpand">True</property>
 
@@ -245,23 +422,32 @@
                                     <property name="child">
                                       <object class="GtkBox">
                                         <property name="orientation">vertical</property>
-                                        <property name="spacing">12</property>
-                                        <property name="margin-top">12</property>
-                                        <property name="margin-bottom">14</property>
-                                        <property name="margin-start">16</property>
-                                        <property name="margin-end">16</property>
+                                        <property name="spacing">6</property>
+                                        <property name="margin-top">6</property>
+                                        <property name="margin-bottom">8</property>
+                                        <property name="margin-start">10</property>
+                                        <property name="margin-end">10</property>
 
-                                        <!-- Minimal Action Bar: Run Query + Overflow Menu -->
+                                        <!-- Compact IDE Action Bar -->
                                         <child>
                                           <object class="GtkBox">
                                             <property name="orientation">horizontal</property>
-                                            <property name="spacing">8</property>
+                                            <property name="spacing">6</property>
+                                            <style>
+                                              <class name="pg-sql-toolbar"/>
+                                            </style>
                                             <child>
                                               <object class="GtkButton" id="run_sql_button">
-                                                <property name="label" translatable="yes">Run Query</property>
-                                                <property name="tooltip-text" translatable="yes">Execute SQL (Ctrl+Enter)</property>
+                                                <property name="tooltip-text" translatable="yes">Execute SQL (Ctrl+Enter) · Run statement at cursor (Ctrl+Shift+Enter)</property>
+                                                <property name="child">
+                                                  <object class="AdwButtonContent">
+                                                    <property name="icon-name">media-playback-start-symbolic</property>
+                                                    <property name="label" translatable="yes">Run</property>
+                                                  </object>
+                                                </property>
                                                 <style>
                                                   <class name="suggested-action"/>
+                                                  <class name="pg-run-btn"/>
                                                 </style>
                                               </object>
                                             </child>
@@ -269,6 +455,9 @@
                                               <object class="GtkButton" id="explain_sql_button">
                                                 <property name="label" translatable="yes">Explain</property>
                                                 <property name="tooltip-text" translatable="yes">Run EXPLAIN (ANALYZE, BUFFERS). ANALYZE executes the statement in a read-only transaction.</property>
+                                                <style>
+                                                  <class name="flat"/>
+                                                </style>
                                               </object>
                                             </child>
                                             <child>
@@ -770,7 +959,7 @@
                       </object>
                     </property>
                   </object>
-                </property>
+                </child>
               </object>
             </property>
           </object>

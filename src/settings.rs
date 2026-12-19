@@ -25,6 +25,9 @@ pub const MAX_EDITOR_LINE_HEIGHT: f64 = 2.0;
 pub const DEFAULT_MONITOR_REFRESH_SECONDS: u32 = 3;
 pub const MIN_MONITOR_REFRESH_SECONDS: u32 = 3;
 pub const MAX_MONITOR_REFRESH_SECONDS: u32 = 60;
+pub const DEFAULT_SIDEBAR_WIDTH: i32 = 270;
+pub const MIN_SIDEBAR_WIDTH: i32 = 220;
+pub const MAX_SIDEBAR_WIDTH: i32 = 440;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditorFontFamily {
@@ -155,6 +158,8 @@ pub struct AppSettings {
     pub editor_word_wrap: bool,
     pub result_row_limit: u32,
     pub monitor_refresh_seconds: u32,
+    pub sidebar_open: bool,
+    pub sidebar_width: i32,
     pub saved_connection: SavedConnection,
 }
 
@@ -169,6 +174,8 @@ impl Default for AppSettings {
             editor_word_wrap: false,
             result_row_limit: DEFAULT_RESULT_ROW_LIMIT,
             monitor_refresh_seconds: DEFAULT_MONITOR_REFRESH_SECONDS,
+            sidebar_open: true,
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             saved_connection: SavedConnection::default(),
         }
     }
@@ -260,6 +267,14 @@ fn parse_settings(content: &str) -> AppSettings {
             "editor_word_wrap" => {
                 settings.editor_word_wrap = val.trim() == "true" || val.trim() == "1";
             }
+            "sidebar_open" => {
+                settings.sidebar_open = val.trim() == "true" || val.trim() == "1";
+            }
+            "sidebar_width" => {
+                if let Ok(width) = val.trim().parse::<i32>() {
+                    settings.sidebar_width = width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+                }
+            }
             "result_row_limit" => {
                 if let Ok(limit) = val.trim().parse::<u32>() {
                     settings.result_row_limit =
@@ -319,7 +334,7 @@ fn settings_body(settings: &AppSettings, legacy_password: Option<&str>) -> Strin
     let pw_str = legacy_password.unwrap_or("");
 
     format!(
-        "theme={}\neditor_font_family={}\neditor_font_size={}\neditor_line_height={:.1}\neditor_line_numbers={}\neditor_word_wrap={}\nresult_row_limit={}\nmonitor_refresh_seconds={}\nconn_name={}\nconn_host={}\nconn_port={}\nconn_db={}\nconn_user={}\nconn_ssl={}\nconn_read_only={}\nremember_password={}\nconn_password={}\n",
+        "theme={}\neditor_font_family={}\neditor_font_size={}\neditor_line_height={:.1}\neditor_line_numbers={}\neditor_word_wrap={}\nsidebar_open={}\nsidebar_width={}\nresult_row_limit={}\nmonitor_refresh_seconds={}\nconn_name={}\nconn_host={}\nconn_port={}\nconn_db={}\nconn_user={}\nconn_ssl={}\nconn_read_only={}\nremember_password={}\nconn_password={}\n",
         settings.theme.as_str(),
         settings.editor_font_family.as_str(),
         settings.editor_font_size.clamp(10, 26),
@@ -328,6 +343,10 @@ fn settings_body(settings: &AppSettings, legacy_password: Option<&str>) -> Strin
             .clamp(MIN_EDITOR_LINE_HEIGHT, MAX_EDITOR_LINE_HEIGHT),
         settings.editor_line_numbers,
         settings.editor_word_wrap,
+        settings.sidebar_open,
+        settings
+            .sidebar_width
+            .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH),
         settings
             .result_row_limit
             .clamp(MIN_RESULT_ROW_LIMIT, MAX_RESULT_ROW_LIMIT),
@@ -553,5 +572,20 @@ mod tests {
         let dg = parse_settings("editor_line_height=1.2\n");
         assert_eq!(dg.editor_line_height, 1.2);
         assert_eq!(editor_line_padding(15, 1.2), (1, 2));
+    }
+
+    #[test]
+    fn sidebar_state_and_width_are_persisted_and_bounded() {
+        let low = parse_settings("sidebar_open=false\nsidebar_width=80\n");
+        assert!(!low.sidebar_open);
+        assert_eq!(low.sidebar_width, MIN_SIDEBAR_WIDTH);
+
+        let high = parse_settings("sidebar_open=true\nsidebar_width=900\n");
+        assert!(high.sidebar_open);
+        assert_eq!(high.sidebar_width, MAX_SIDEBAR_WIDTH);
+
+        let body = settings_body(&low, None);
+        assert!(body.contains("sidebar_open=false\n"));
+        assert!(body.contains(&format!("sidebar_width={MIN_SIDEBAR_WIDTH}\n")));
     }
 }

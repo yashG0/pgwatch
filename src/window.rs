@@ -105,7 +105,37 @@ mod imp {
         #[template_child]
         pub toast_overlay: TemplateChild<adw::ToastOverlay>,
         #[template_child]
-        pub split_view: TemplateChild<adw::NavigationSplitView>,
+        pub sidebar_toggle_button: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        pub header_brand_label: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub workspace_tab_bar: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub tab_sql_button: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        pub tab_inspector_button: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        pub tab_sessions_button: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        pub tab_performance_button: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        pub tab_history_button: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        pub rail_sql_button: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        pub rail_inspector_button: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        pub rail_sessions_button: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        pub rail_performance_button: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        pub rail_history_button: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        pub workspace_paned: TemplateChild<gtk::Paned>,
+        #[template_child]
+        pub sidebar_revealer: TemplateChild<gtk::Revealer>,
+        #[template_child]
+        pub database_sidebar: TemplateChild<gtk::Box>,
         #[template_child]
         pub connection_status_button: TemplateChild<gtk::Button>,
         #[template_child]
@@ -122,14 +152,6 @@ mod imp {
         pub connection_group: TemplateChild<adw::PreferencesGroup>,
         #[template_child]
         pub schema_group: TemplateChild<adw::PreferencesGroup>,
-        #[template_child]
-        pub workspace_title_stack: TemplateChild<gtk::Stack>,
-        #[template_child]
-        pub workspace_switcher: TemplateChild<adw::ViewSwitcher>,
-        #[template_child]
-        pub workspace_switcher_bar: TemplateChild<adw::ViewSwitcherBar>,
-        #[template_child]
-        pub workspace_title: TemplateChild<adw::WindowTitle>,
         #[template_child]
         pub root_stack: TemplateChild<gtk::Stack>,
         #[template_child]
@@ -254,13 +276,30 @@ mod imp {
         pub session_timer: RefCell<Option<glib::SourceId>>,
         pub search_debounce_timer: RefCell<Option<glib::SourceId>>,
         pub initial_split_applied: Cell<bool>,
+        pub syncing_nav: Cell<bool>,
+        pub sidebar_saved_width: Cell<i32>,
     }
 
     impl Default for PgwatchWindow {
         fn default() -> Self {
             Self {
                 toast_overlay: TemplateChild::default(),
-                split_view: TemplateChild::default(),
+                sidebar_toggle_button: TemplateChild::default(),
+                header_brand_label: TemplateChild::default(),
+                workspace_tab_bar: TemplateChild::default(),
+                tab_sql_button: TemplateChild::default(),
+                tab_inspector_button: TemplateChild::default(),
+                tab_sessions_button: TemplateChild::default(),
+                tab_performance_button: TemplateChild::default(),
+                tab_history_button: TemplateChild::default(),
+                rail_sql_button: TemplateChild::default(),
+                rail_inspector_button: TemplateChild::default(),
+                rail_sessions_button: TemplateChild::default(),
+                rail_performance_button: TemplateChild::default(),
+                rail_history_button: TemplateChild::default(),
+                workspace_paned: TemplateChild::default(),
+                sidebar_revealer: TemplateChild::default(),
+                database_sidebar: TemplateChild::default(),
                 connection_status_button: TemplateChild::default(),
                 connection_status_icon: TemplateChild::default(),
                 connection_status_spinner: TemplateChild::default(),
@@ -269,10 +308,6 @@ mod imp {
                 sidebar_search_entry: TemplateChild::default(),
                 connection_group: TemplateChild::default(),
                 schema_group: TemplateChild::default(),
-                workspace_title_stack: TemplateChild::default(),
-                workspace_switcher: TemplateChild::default(),
-                workspace_switcher_bar: TemplateChild::default(),
-                workspace_title: TemplateChild::default(),
                 root_stack: TemplateChild::default(),
                 status_page_title: TemplateChild::default(),
                 status_page_description: TemplateChild::default(),
@@ -357,6 +392,8 @@ mod imp {
                 session_timer: RefCell::new(None),
                 search_debounce_timer: RefCell::new(None),
                 initial_split_applied: Cell::new(false),
+                syncing_nav: Cell::new(false),
+                sidebar_saved_width: Cell::new(crate::settings::DEFAULT_SIDEBAR_WIDTH),
             }
         }
     }
@@ -398,6 +435,133 @@ mod imp {
                 editor_settings.editor_font_size,
                 editor_settings.editor_line_height,
             );
+            self.sidebar_saved_width.set(editor_settings.sidebar_width);
+            obj.apply_sidebar_state(editor_settings.sidebar_open, false);
+
+            // Sync sidebar toggle button with animated revealer and clean paned collapse.
+            self.sidebar_toggle_button.connect_toggled(glib::clone!(
+                #[weak]
+                obj,
+                move |btn| {
+                    if obj.imp().syncing_nav.get() {
+                        return;
+                    }
+                    obj.apply_sidebar_state(btn.is_active(), true);
+                }
+            ));
+
+            self.sidebar_revealer
+                .connect_child_revealed_notify(glib::clone!(
+                    #[weak]
+                    obj,
+                    move |revealer| {
+                        let imp = obj.imp();
+                        if !revealer.reveals_child() {
+                            if let Some(start) = imp.workspace_paned.start_child() {
+                                start.set_visible(false);
+                            }
+                            imp.workspace_paned.set_position(0);
+                        }
+                    }
+                ));
+
+            // Persist sidebar width on drag when open.
+            self.workspace_paned.connect_position_notify(glib::clone!(
+                #[weak]
+                obj,
+                move |paned| {
+                    let imp = obj.imp();
+                    if !imp.sidebar_revealer.reveals_child() {
+                        return;
+                    }
+                    let pos = paned.position();
+                    if pos < crate::settings::MIN_SIDEBAR_WIDTH {
+                        return;
+                    }
+                    let clamped = pos.clamp(
+                        crate::settings::MIN_SIDEBAR_WIDTH,
+                        crate::settings::MAX_SIDEBAR_WIDTH,
+                    );
+                    if clamped != imp.sidebar_saved_width.get() {
+                        imp.sidebar_saved_width.set(clamped);
+                        let mut s = load_settings();
+                        s.sidebar_width = clamped;
+                        let _ = crate::settings::save_settings(&s);
+                    }
+                }
+            ));
+
+            // Window-level Ctrl+B shortcut to toggle Database Explorer.
+            let win_key_ctrl = gtk::EventControllerKey::new();
+            win_key_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
+            win_key_ctrl.connect_key_pressed(glib::clone!(
+                #[weak]
+                obj,
+                #[upgrade_or]
+                glib::Propagation::Proceed,
+                move |_, key, _, state| {
+                    if state.contains(gdk::ModifierType::CONTROL_MASK)
+                        && !state.intersects(
+                            gdk::ModifierType::ALT_MASK | gdk::ModifierType::SHIFT_MASK,
+                        )
+                        && matches!(key, gdk::Key::b | gdk::Key::B)
+                        && obj.imp().is_connected.get()
+                    {
+                        let next = !obj.imp().sidebar_revealer.reveals_child();
+                        obj.apply_sidebar_state(next, true);
+                        return glib::Propagation::Stop;
+                    }
+                    glib::Propagation::Proceed
+                }
+            ));
+            obj.add_controller(win_key_ctrl);
+
+            // Wire top tab buttons and left Activity Rail buttons to workspace_stack.
+            let nav_pairs: [(&gtk::ToggleButton, &gtk::ToggleButton, &str); 5] = [
+                (&self.tab_sql_button, &self.rail_sql_button, "sql"),
+                (
+                    &self.tab_inspector_button,
+                    &self.rail_inspector_button,
+                    "inspector",
+                ),
+                (
+                    &self.tab_sessions_button,
+                    &self.rail_sessions_button,
+                    "sessions",
+                ),
+                (
+                    &self.tab_performance_button,
+                    &self.rail_performance_button,
+                    "performance",
+                ),
+                (
+                    &self.tab_history_button,
+                    &self.rail_history_button,
+                    "history",
+                ),
+            ];
+            for (tab_btn, rail_btn, page) in nav_pairs {
+                let page_name = page.to_string();
+                tab_btn.connect_toggled(glib::clone!(
+                    #[weak]
+                    obj,
+                    move |btn| {
+                        if btn.is_active() && !obj.imp().syncing_nav.get() {
+                            obj.imp().workspace_stack.set_visible_child_name(&page_name);
+                        }
+                    }
+                ));
+                let page_name = page.to_string();
+                rail_btn.connect_toggled(glib::clone!(
+                    #[weak]
+                    obj,
+                    move |btn| {
+                        if btn.is_active() && !obj.imp().syncing_nav.get() {
+                            obj.imp().workspace_stack.set_visible_child_name(&page_name);
+                        }
+                    }
+                ));
+            }
             let font_zoom_scroll =
                 gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
             font_zoom_scroll.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -740,7 +904,9 @@ mod imp {
                 .connect_visible_child_name_notify(glib::clone!(
                     #[weak]
                     obj,
-                    move |stack| match stack.visible_child_name().as_deref() {
+                    move |stack| {
+                    obj.sync_workspace_nav(stack.visible_child_name().as_deref());
+                    match stack.visible_child_name().as_deref() {
                         Some("sql") => {
                             let paned = obj.imp().sql_output_paned.get();
                             obj.schedule_initial_split(&paned);
@@ -760,6 +926,7 @@ mod imp {
                         }
                         _ => obj.stop_session_auto_refresh_timer(),
                     }
+                }
                 ));
         }
 
@@ -788,54 +955,37 @@ glib::wrapper! {
 
 impl PgwatchWindow {
     fn configure_responsive_layout(&self) {
-        // Keep workspace navigation usable before the header switcher runs out
-        // of room; collapse the database sidebar only on genuinely narrow windows.
-        for (condition, collapse_sidebar) in
-            [("max-width: 1050px", false), ("max-width: 800px", true)]
-        {
-            let breakpoint = adw::Breakpoint::new(
-                adw::BreakpointCondition::parse(condition).expect("valid window breakpoint"),
-            );
-            let compact_title = "compact".to_value();
-            let reveal_switcher = true.to_value();
-            breakpoint.add_setter(
-                &*self.imp().workspace_title_stack,
-                "visible-child-name",
-                Some(&compact_title),
-            );
-            breakpoint.add_setter(
-                &*self.imp().workspace_switcher_bar,
-                "reveal",
-                Some(&reveal_switcher),
-            );
-            if collapse_sidebar {
-                let collapsed = true.to_value();
-                let show_content = true.to_value();
-                breakpoint.add_setter(&*self.imp().split_view, "collapsed", Some(&collapsed));
-                breakpoint.add_setter(&*self.imp().split_view, "show-content", Some(&show_content));
-            }
-            self.add_breakpoint(breakpoint);
-        }
+        // On narrower windows, hide the top tab bar (the Activity Rail stays visible
+        // for switching views at any width) and auto-collapse the sidebar on small screens.
+        let compact = adw::Breakpoint::new(
+            adw::BreakpointCondition::parse("max-width: 960px")
+                .expect("valid compact window breakpoint"),
+        );
+        let hide_tabs = false.to_value();
+        compact.add_setter(
+            &*self.imp().workspace_tab_bar,
+            "visible",
+            Some(&hide_tabs),
+        );
+        self.add_breakpoint(compact);
 
-        let wide = adw::Breakpoint::new(
-            adw::BreakpointCondition::parse("min-width: 1051px")
-                .expect("valid wide window breakpoint"),
+        let narrow = adw::Breakpoint::new(
+            adw::BreakpointCondition::parse("max-width: 760px")
+                .expect("valid narrow window breakpoint"),
         );
-        let wide_title = "switcher".to_value();
-        let hide_switcher_bar = false.to_value();
-        let expanded = false.to_value();
-        wide.add_setter(
-            &*self.imp().workspace_title_stack,
-            "visible-child-name",
-            Some(&wide_title),
-        );
-        wide.add_setter(
-            &*self.imp().workspace_switcher_bar,
-            "reveal",
-            Some(&hide_switcher_bar),
-        );
-        wide.add_setter(&*self.imp().split_view, "collapsed", Some(&expanded));
-        self.add_breakpoint(wide);
+        let obj_for_narrow = self.clone();
+        narrow.connect_apply(move |_| {
+            if obj_for_narrow.imp().is_connected.get() {
+                obj_for_narrow.apply_sidebar_state(false, false);
+            }
+        });
+        let obj_for_narrow_exit = self.clone();
+        narrow.connect_unapply(move |_| {
+            if obj_for_narrow_exit.imp().is_connected.get() && load_settings().sidebar_open {
+                obj_for_narrow_exit.apply_sidebar_state(true, false);
+            }
+        });
+        self.add_breakpoint(narrow);
     }
 
     pub fn new<P: IsA<gtk::Application>>(application: &P) -> Self {
@@ -844,15 +994,65 @@ impl PgwatchWindow {
             .build()
     }
 
+    fn apply_sidebar_state(&self, open: bool, persist: bool) {
+        let imp = self.imp();
+        imp.syncing_nav.set(true);
+        imp.sidebar_toggle_button.set_active(open);
+        imp.syncing_nav.set(false);
+
+        if open {
+            if let Some(start) = imp.workspace_paned.start_child() {
+                start.set_visible(true);
+            }
+            let width = imp.sidebar_saved_width.get().clamp(
+                crate::settings::MIN_SIDEBAR_WIDTH,
+                crate::settings::MAX_SIDEBAR_WIDTH,
+            );
+            imp.workspace_paned.set_position(width);
+            imp.sidebar_revealer.set_reveal_child(true);
+        } else {
+            imp.sidebar_revealer.set_reveal_child(false);
+        }
+
+        if persist {
+            let mut s = load_settings();
+            if s.sidebar_open != open {
+                s.sidebar_open = open;
+                let _ = crate::settings::save_settings(&s);
+            }
+        }
+    }
+
+    fn sync_workspace_nav(&self, name: Option<&str>) {
+        let imp = self.imp();
+        imp.syncing_nav.set(true);
+        match name {
+            Some("inspector") => {
+                imp.tab_inspector_button.set_active(true);
+                imp.rail_inspector_button.set_active(true);
+            }
+            Some("sessions") => {
+                imp.tab_sessions_button.set_active(true);
+                imp.rail_sessions_button.set_active(true);
+            }
+            Some("performance") => {
+                imp.tab_performance_button.set_active(true);
+                imp.rail_performance_button.set_active(true);
+            }
+            Some("history") => {
+                imp.tab_history_button.set_active(true);
+                imp.rail_history_button.set_active(true);
+            }
+            _ => {
+                imp.tab_sql_button.set_active(true);
+                imp.rail_sql_button.set_active(true);
+            }
+        }
+        imp.syncing_nav.set(false);
+    }
+
     fn update_compact_workspace_title(&self) {
-        let title = match self.imp().workspace_stack.visible_child_name().as_deref() {
-            Some("inspector") => "Tables",
-            Some("sessions") => "Sessions & Locks",
-            Some("performance") => "Performance",
-            Some("history") => "History",
-            _ => "SQL Editor",
-        };
-        self.imp().workspace_title.set_title(title);
+        self.sync_workspace_nav(self.imp().workspace_stack.visible_child_name().as_deref());
     }
 
     fn show_empty_result_state(&self) {
@@ -2832,9 +3032,6 @@ impl PgwatchWindow {
                             obj_cb.imp().is_connected.set(true);
                             status_spinner_cb.stop();
                             status_spinner_cb.set_visible(false);
-                            if obj_cb.imp().split_view.is_collapsed() {
-                                obj_cb.imp().split_view.set_show_content(true);
-                            }
 
                             obj_cb.render_connection_status();
                             obj_cb.replace_explorer_schemas(schemas.clone());
@@ -3059,9 +3256,6 @@ impl PgwatchWindow {
                     obj.imp().is_connecting.set(false);
                     obj.imp().is_reconnecting.set(false);
                     obj.imp().is_connected.set(true);
-                    if obj.imp().split_view.is_collapsed() {
-                        obj.imp().split_view.set_show_content(true);
-                    }
                     *obj.imp().last_conn_error.borrow_mut() = None;
                     obj.render_connection_status();
                     obj.replace_explorer_schemas(schemas.clone());
@@ -3515,9 +3709,6 @@ impl PgwatchWindow {
             .set_description(Some("Loading relation details and sample rows."));
         self.apply_sidebar_filter();
         imp.workspace_stack.set_visible_child_name("inspector");
-        if imp.split_view.is_collapsed() {
-            imp.split_view.set_show_content(true);
-        }
 
         let rel_owned = rel.clone();
         let session_identity = session.identity();
@@ -4129,17 +4320,14 @@ impl PgwatchWindow {
 
         match (connected, active_cfg) {
             (true, Some(cfg)) => {
-                if let Some(sidebar) = imp.split_view.sidebar() {
-                    sidebar.set_visible(true);
-                }
-                imp.split_view.set_min_sidebar_width(250.0);
-                imp.split_view.set_max_sidebar_width(360.0);
-                imp.split_view.set_sidebar_width_fraction(0.26);
-                if imp.split_view.is_collapsed() {
-                    imp.split_view.set_show_content(true);
-                }
+                imp.sidebar_toggle_button.set_visible(true);
+                imp.workspace_tab_bar.set_visible(true);
+                imp.header_brand_label
+                    .set_text(&format!("{} / {}", cfg.name, cfg.dbname));
                 imp.root_stack.set_visible_child_name("connected");
-                imp.workspace_title_stack.set_visible(true);
+                self.sync_workspace_nav(imp.workspace_stack.visible_child_name().as_deref());
+                let saved = load_settings();
+                self.apply_sidebar_state(saved.sidebar_open, false);
 
                 let paned = imp.sql_output_paned.get();
                 self.schedule_initial_split(&paned);
@@ -4189,14 +4377,10 @@ impl PgwatchWindow {
                 }
             }
             (_, cfg_opt) => {
-                if let Some(sidebar) = imp.split_view.sidebar() {
-                    sidebar.set_visible(false);
-                }
-                imp.split_view.set_min_sidebar_width(0.0);
-                imp.split_view.set_max_sidebar_width(0.0);
-                imp.split_view.set_sidebar_width_fraction(0.0);
+                imp.sidebar_toggle_button.set_visible(false);
+                imp.workspace_tab_bar.set_visible(false);
+                imp.header_brand_label.set_text("PgWatch");
                 imp.root_stack.set_visible_child_name("disconnected");
-                imp.workspace_title_stack.set_visible(false);
 
                 if matches!(
                     connection_state,

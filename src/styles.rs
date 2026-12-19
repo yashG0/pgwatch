@@ -146,6 +146,97 @@ columnview row:selected {
     color: @accent_color;
     font-weight: 600;
 }
+
+/* ==========================================
+ * IDE Shell: Compact Header, Rail & Sidebar
+ * ========================================== */
+.pg-ide-header {
+    background-color: @headerbar_bg_color;
+    border-bottom: 1px solid alpha(@borders, 0.7);
+    box-shadow: none;
+    min-height: 40px;
+}
+.pg-header-brand {
+    font-size: 0.88em;
+    font-weight: 600;
+    color: alpha(@headerbar_fg_color, 0.8);
+}
+.pg-tab-bar {
+    padding: 2px;
+}
+button.pg-tab-btn {
+    padding: 4px 12px;
+    min-height: 28px;
+    border-radius: 6px;
+    font-size: 0.88em;
+    font-weight: 500;
+    color: alpha(@headerbar_fg_color, 0.65);
+    transition: background-color 140ms ease, color 140ms ease;
+}
+button.pg-tab-btn:hover {
+    background-color: alpha(@headerbar_fg_color, 0.06);
+    color: @headerbar_fg_color;
+}
+button.pg-tab-btn:checked {
+    background-color: alpha(@headerbar_fg_color, 0.09);
+    color: @headerbar_fg_color;
+    font-weight: 600;
+    box-shadow: inset 0 -2px 0 @accent_color;
+}
+button.pg-conn-btn {
+    padding: 3px 10px;
+    min-height: 28px;
+    border-radius: 6px;
+    font-size: 0.86em;
+}
+.pg-ide-rail {
+    background-color: color-mix(in srgb, @sidebar_bg_color 88%, black 12%);
+    border-right: 1px solid alpha(@borders, 0.65);
+    padding: 6px 4px;
+}
+button.pg-rail-btn {
+    min-width: 34px;
+    min-height: 34px;
+    padding: 0;
+    border-radius: 7px;
+    color: alpha(@window_fg_color, 0.58);
+    transition: background-color 140ms ease, color 140ms ease;
+}
+button.pg-rail-btn:hover {
+    background-color: alpha(@window_fg_color, 0.07);
+    color: @window_fg_color;
+}
+button.pg-rail-btn:checked {
+    background-color: alpha(@window_fg_color, 0.09);
+    color: @window_fg_color;
+    box-shadow: inset 2px 0 0 @accent_color;
+}
+.pg-ide-sidebar {
+    background-color: @sidebar_bg_color;
+    border-right: 1px solid alpha(@borders, 0.65);
+}
+.pg-sidebar-heading {
+    font-size: 0.72em;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: alpha(@sidebar_fg_color, 0.55);
+}
+paned.pg-workspace-paned > separator {
+    background-color: alpha(@borders, 0.55);
+    min-width: 1px;
+    margin: 0;
+    transition: background-color 140ms ease;
+}
+paned.pg-workspace-paned > separator:hover {
+    background-color: @accent_color;
+}
+.pg-sql-toolbar {
+    padding: 2px 0;
+}
+button.pg-run-btn {
+    padding: 3px 12px;
+    min-height: 28px;
+}
 "#;
 
 pub(crate) fn install_css() {

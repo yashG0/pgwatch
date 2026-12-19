@@ -39,6 +39,17 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.3.2" date="2026-12-19">
+      <description>
+        <p>
+          Introduces a streamlined, IDE-style GTK4 and Libadwaita workspace with a compact
+          single header bar, persistent left Activity Rail, and a collapsible, resizable
+          Database Explorer sidebar (Ctrl+B) that remembers open state and width across
+          restarts. Refines visual hierarchy across the SQL editor, results grid, Sessions,
+          Performance, History, and Preferences, and applies JetBrains Mono to SQL output views.
+        </p>
+      </description>
+    </release>
     <release version="1.3.1" date="2026-12-18">
       <description>
         <p>
