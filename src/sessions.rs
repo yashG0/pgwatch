@@ -59,13 +59,13 @@ impl SessionColumn {
 
     pub(crate) fn width(self) -> i32 {
         match self {
-            Self::Pid => 64,
-            Self::State => 92,
-            Self::User => 92,
-            Self::Database => 98,
-            Self::Duration => 84,
-            Self::WaitEvent => 126,
-            Self::Locks => 96,
+            Self::Pid => 58,
+            Self::State => 84,
+            Self::User => 112,
+            Self::Database => 112,
+            Self::Duration => 78,
+            Self::WaitEvent => 168,
+            Self::Locks => 86,
             Self::Query => -1,
         }
     }

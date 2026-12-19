@@ -1418,13 +1418,14 @@ impl PgwatchWindow {
         value: Option<String>,
         subtitle: Option<String>,
     ) {
-        let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let card = gtk::Box::new(gtk::Orientation::Vertical, 0);
         card.add_css_class("pg-metric-card");
         card.set_hexpand(true);
-        card.set_size_request(168, -1);
-        let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        content.set_margin_top(14);
-        content.set_margin_bottom(14);
+        card.set_valign(gtk::Align::Start);
+        card.set_size_request(180, -1);
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        content.set_margin_top(12);
+        content.set_margin_bottom(12);
         content.set_margin_start(14);
         content.set_margin_end(14);
 
@@ -3784,8 +3785,9 @@ impl PgwatchWindow {
         for row in imp.overview_rows.borrow_mut().drain(..) {
             imp.overview_group.remove(&row);
         }
+        imp.overview_group.set_title("Overview");
         imp.overview_group
-            .set_title("Overview · statistics are database estimates where noted");
+            .set_description(Some("Statistics are database estimates where noted."));
 
         let size = match relation.kind.as_str() {
             "view" => "Not stored for an ordinary view".to_string(),

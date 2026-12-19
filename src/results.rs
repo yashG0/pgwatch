@@ -470,24 +470,11 @@ pub(crate) fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResul
         .build();
     filter_entry.set_visible(has_rows);
 
-    let copy_btn = gtk::Button::with_label("Copy TSV");
-    copy_btn.add_css_class("flat");
-    copy_btn.set_tooltip_text(Some("Copy all returned rows as tab-separated values"));
-    copy_btn.set_visible(has_rows);
+    let copy_all_btn = gtk::Button::with_label("Copy All (TSV)");
+    copy_all_btn.add_css_class("flat");
+    copy_all_btn.set_halign(gtk::Align::Fill);
     let copy_all_data = Rc::clone(&grid_data);
     let win_weak_copy = window.downgrade();
-    copy_btn.connect_clicked(move |btn| {
-        let tsv = grid_to_tsv(&copy_all_data);
-        if let Some(display) = gdk::Display::default() {
-            display.clipboard().set_text(&tsv);
-        }
-        if let Some(win) = win_weak_copy.upgrade() {
-            win.imp()
-                .toast_overlay
-                .add_toast(adw::Toast::new("Copied result set as TSV"));
-        }
-        btn.set_label("Copied");
-    });
 
     let store = gio::ListStore::new::<glib::BoxedAnyObject>();
     for row_index in 0..grid_data.rows.len() {
@@ -554,17 +541,40 @@ pub(crate) fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResul
         });
     }
 
-    let inspect_row_btn = gtk::Button::with_label("Inspect");
+    let inspect_row_btn = gtk::Button::builder()
+        .icon_name("view-reveal-symbolic")
+        .tooltip_text("Inspect selected row (or double-click any row)")
+        .sensitive(false)
+        .visible(has_rows)
+        .build();
     inspect_row_btn.add_css_class("flat");
-    inspect_row_btn.set_tooltip_text(Some("Inspect selected row (or double-click any row)"));
-    inspect_row_btn.set_sensitive(false);
-    inspect_row_btn.set_visible(has_rows);
 
-    let copy_selected_btn = gtk::Button::with_label("Copy Selected");
+    let copy_menu_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    copy_menu_box.set_margin_top(6);
+    copy_menu_box.set_margin_bottom(6);
+    copy_menu_box.set_margin_start(6);
+    copy_menu_box.set_margin_end(6);
+    let copy_popover = gtk::Popover::new();
+    copy_popover.set_child(Some(&copy_menu_box));
+
+    let pop_copy_all = copy_popover.clone();
+    copy_all_btn.connect_clicked(move |_| {
+        pop_copy_all.popdown();
+        let tsv = grid_to_tsv(&copy_all_data);
+        if let Some(display) = gdk::Display::default() {
+            display.clipboard().set_text(&tsv);
+        }
+        if let Some(win) = win_weak_copy.upgrade() {
+            win.imp()
+                .toast_overlay
+                .add_toast(adw::Toast::new("Copied result set as TSV"));
+        }
+    });
+
+    let copy_selected_btn = gtk::Button::with_label("Copy Selected (TSV)");
     copy_selected_btn.add_css_class("flat");
-    copy_selected_btn.set_tooltip_text(Some("Copy selected rows as tab-separated values"));
+    copy_selected_btn.set_halign(gtk::Align::Fill);
     copy_selected_btn.set_sensitive(false);
-    copy_selected_btn.set_visible(has_rows);
     let copy_button = copy_selected_btn.clone();
     let inspect_button = inspect_row_btn.clone();
     selection_model.connect_selection_changed(move |selection, _, _| {
@@ -596,7 +606,9 @@ pub(crate) fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResul
     let selected_data = Rc::clone(&grid_data);
     let selected_model = selection_model.clone();
     let win_weak_selected = window.downgrade();
+    let pop_copy_sel = copy_popover.clone();
     copy_selected_btn.connect_clicked(move |_| {
+        pop_copy_sel.popdown();
         if let Some((tsv, count)) = selected_rows_to_tsv(&selected_data, &selected_model) {
             if let Some(display) = gdk::Display::default() {
                 display.clipboard().set_text(&tsv);
@@ -612,6 +624,16 @@ pub(crate) fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResul
                 .add_toast(adw::Toast::new("Select one or more result rows first"));
         }
     });
+    copy_menu_box.append(&copy_all_btn);
+    copy_menu_box.append(&copy_selected_btn);
+
+    let copy_menu_btn = gtk::MenuButton::builder()
+        .icon_name("edit-copy-symbolic")
+        .popover(&copy_popover)
+        .tooltip_text("Copy results as TSV")
+        .visible(has_rows)
+        .build();
+    copy_menu_btn.add_css_class("flat");
 
     // Consolidated Export popover menu (CSV + TSV)
     let export_menu_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -681,8 +703,7 @@ pub(crate) fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResul
     bar.append(&summary);
     bar.append(&filter_entry);
     bar.append(&inspect_row_btn);
-    bar.append(&copy_btn);
-    bar.append(&copy_selected_btn);
+    bar.append(&copy_menu_btn);
     bar.append(&export_menu_btn);
     container.append(&bar);
 
@@ -735,11 +756,7 @@ pub(crate) fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResul
             };
             let label = gtk::Label::new(None);
             label.set_xalign(if numeric { 1.0 } else { 0.0 });
-            label.set_halign(if numeric {
-                gtk::Align::End
-            } else {
-                gtk::Align::Start
-            });
+            label.set_halign(gtk::Align::Fill);
             label.set_hexpand(true);
             label.set_max_width_chars(64);
             label.set_ellipsize(gtk::pango::EllipsizeMode::End);

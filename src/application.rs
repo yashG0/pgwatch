@@ -130,7 +130,7 @@ impl PgwatchApplication {
 
         let dialog = adw::PreferencesDialog::builder()
             .title("Preferences")
-            .content_width(580)
+            .content_width(640)
             .content_height(window.height().saturating_sub(100).clamp(360, 760))
             .build();
 
@@ -250,7 +250,7 @@ impl PgwatchApplication {
         );
         line_height_row.set_digits(1);
         line_height_row.set_title("Line height");
-        line_height_row.set_subtitle("Vertical line spacing multiplier (DataGrip default: 1.2)");
+        line_height_row.set_subtitle("Vertical line spacing multiplier (default: 1.2)");
         line_height_row.set_value(current.editor_line_height);
 
         let app_for_line_height = self.clone();

@@ -57,8 +57,8 @@ const PGWATCH_CSS: &str = r#"
     background: none;
 }
 .pg-metric-card {
-    background-color: alpha(@view_fg_color, 0.035);
-    border: 1px solid @borders;
+    background-color: alpha(@view_fg_color, 0.045);
+    border: 1px solid alpha(@borders, 0.55);
     border-radius: 12px;
 }
 textview.pg-editor-view,
@@ -88,7 +88,7 @@ textview.pg-editor-view text {
     border-bottom: 1px solid alpha(@view_fg_color, 0.06);
 }
 .pg-result-cell {
-    padding: 5px 12px;
+    padding: 6px 12px;
     font-family: "JetBrains Mono", monospace;
 }
 columnview.pg-result-view.monospace,
@@ -103,16 +103,16 @@ textview.pg-result-value text,
 .pg-session-cell {
     padding: 8px 10px;
 }
-columnview.pg-result-view row:nth-child(even) .pg-result-cell {
-    background-color: alpha(@view_fg_color, 0.025);
+columnview.pg-result-view row:nth-child(even) {
+    background-color: alpha(@view_fg_color, 0.03);
 }
-columnview row:hover .pg-session-cell,
-columnview row:hover .pg-result-cell {
-    background-color: color-mix(in srgb, @accent_bg_color 7%, transparent);
+columnview.pg-result-view row:hover,
+columnview row:hover {
+    background-color: color-mix(in srgb, @accent_bg_color 9%, transparent);
 }
 .pg-plan-node {
-    background-color: alpha(@view_fg_color, 0.035);
-    border: 1px solid @borders;
+    background-color: alpha(@view_fg_color, 0.04);
+    border: 1px solid alpha(@borders, 0.65);
     border-radius: 10px;
     padding: 8px 12px;
 }
@@ -130,10 +130,8 @@ columnview row:hover .pg-result-cell {
     min-height: 6px;
     border-radius: 999px;
 }
-columnview row:selected .pg-session-cell {
-    background-color: color-mix(in srgb, @accent_bg_color 24%, transparent);
-}
-columnview row:selected .pg-result-cell {
+columnview.pg-result-view row:selected,
+columnview row:selected {
     background-color: color-mix(in srgb, @accent_bg_color 24%, transparent);
 }
 .pg-grid-rownum {
