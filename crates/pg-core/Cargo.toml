@@ -5,7 +5,7 @@ edition = "2021"
 
 [dependencies]
 native-tls = "0.2"
-sqlparser = "0.53" # keep your current workspace version if different
+sqlparser = "0.53"
 thiserror = "2"
 futures-util = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }

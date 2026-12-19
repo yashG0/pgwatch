@@ -1,0 +1,157 @@
+/* styles.rs
+ *
+ * Application CSS and theme helpers for PgWatch.
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+use std::sync::Once;
+
+use gtk::gdk;
+
+static CSS_INSTALLED: Once = Once::new();
+
+const PGWATCH_CSS: &str = r#"
+.pg-pill {
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 0.8em;
+    font-weight: 700;
+}
+.pg-pill-accent {
+    background-color: color-mix(in srgb, @accent_bg_color 18%, transparent);
+    color: @accent_color;
+}
+.pg-pill-neutral {
+    background-color: alpha(@view_fg_color, 0.08);
+    color: alpha(@view_fg_color, 0.72);
+}
+.pg-pill-success {
+    background-color: color-mix(in srgb, @success_bg_color 18%, transparent);
+    color: @success_color;
+}
+.pg-pill-warning {
+    background-color: color-mix(in srgb, @warning_bg_color 20%, transparent);
+    color: @warning_color;
+}
+.pg-pill-error {
+    background-color: color-mix(in srgb, @error_bg_color 20%, transparent);
+    color: @error_color;
+}
+.pg-sidebar-active {
+    background-color: color-mix(in srgb, @accent_bg_color 10%, transparent);
+    box-shadow: inset 2px 0 0 @accent_color;
+    border-radius: 6px;
+}
+.pg-sidebar-dim-pill {
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 0.72em;
+    font-weight: 700;
+    background-color: alpha(currentColor, 0.08);
+    color: alpha(currentColor, 0.65);
+}
+.pg-workspace-pane {
+    border: none;
+    box-shadow: none;
+    background: none;
+}
+.pg-metric-card {
+    background-color: alpha(@view_fg_color, 0.035);
+    border: 1px solid @borders;
+    border-radius: 12px;
+}
+textview.pg-editor-view,
+textview.pg-editor-view text {
+    font-family: monospace;
+    font-size: 14px;
+    line-height: 1.5;
+}
+.pg-result-surface {
+    background-color: @view_bg_color;
+}
+.pg-result-toolbar {
+    padding: 8px 14px;
+    background-color: alpha(@view_fg_color, 0.03);
+    border-bottom: 1px solid @borders;
+}
+.pg-grid-header {
+    padding: 10px 16px;
+    font-weight: 700;
+    font-family: monospace;
+    background-color: alpha(@view_fg_color, 0.05);
+    border-bottom: 1px solid @borders;
+}
+.pg-grid-cell {
+    padding: 8px 16px;
+    font-family: monospace;
+    border-bottom: 1px solid alpha(@view_fg_color, 0.06);
+}
+.pg-result-cell {
+    padding: 5px 12px;
+    font-family: monospace;
+}
+.pg-session-cell {
+    padding: 8px 10px;
+}
+columnview.pg-result-view row:nth-child(even) .pg-result-cell {
+    background-color: alpha(@view_fg_color, 0.025);
+}
+columnview row:hover .pg-session-cell,
+columnview row:hover .pg-result-cell {
+    background-color: color-mix(in srgb, @accent_bg_color 7%, transparent);
+}
+.pg-plan-node {
+    background-color: alpha(@view_fg_color, 0.035);
+    border: 1px solid @borders;
+    border-radius: 10px;
+    padding: 8px 12px;
+}
+.pg-history-status {
+    min-width: 78px;
+}
+.pg-history-row row.header {
+    min-height: 58px;
+}
+.pg-plan-progress trough {
+    min-height: 6px;
+    border-radius: 999px;
+}
+.pg-plan-progress progress {
+    min-height: 6px;
+    border-radius: 999px;
+}
+columnview row:selected .pg-session-cell {
+    background-color: color-mix(in srgb, @accent_bg_color 24%, transparent);
+}
+columnview row:selected .pg-result-cell {
+    background-color: color-mix(in srgb, @accent_bg_color 24%, transparent);
+}
+.pg-grid-rownum {
+    color: alpha(currentColor, 0.45);
+    min-width: 38px;
+}
+.pg-null-badge {
+    opacity: 0.55;
+    font-style: italic;
+}
+.pg-bool-badge {
+    color: @accent_color;
+    font-weight: 600;
+}
+"#;
+
+pub(crate) fn install_css() {
+    CSS_INSTALLED.call_once(|| {
+        let provider = gtk::CssProvider::new();
+        provider.load_from_string(PGWATCH_CSS);
+        if let Some(display) = gdk::Display::default() {
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+    });
+}
+

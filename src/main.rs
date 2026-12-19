@@ -20,9 +20,14 @@
 
 mod application;
 mod config;
+mod explain;
+mod format;
+mod results;
 mod secrets;
+mod sessions;
 mod settings;
 mod sql_editor;
+mod styles;
 mod window;
 
 use std::ffi::CString;

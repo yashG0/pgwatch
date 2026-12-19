@@ -19,9 +19,15 @@ rustc-ice-*.txt
 # ==========================================
 # Standard Meson build directories
 /build/
+/_build/
+/_build_release/
+/_build_appimage/
 /builddir/
 /subprojects/
 !/subprojects/*.wrap
+
+# AppImage release artifacts
+*.AppImage
 
 # Generated files inside the source directory (if not built out-of-tree)
 # Custom scripts often generate these from *.in templates
