@@ -850,12 +850,14 @@
                                                         <child>
                                                           <object class="GtkFlowBox" id="performance_metrics_grid">
                                                             <property name="selection-mode">none</property>
-                                                            <property name="homogeneous">False</property>
+                                                            <property name="homogeneous">True</property>
+                                                            <property name="hexpand">True</property>
+                                                            <property name="halign">fill</property>
                                                             <property name="valign">start</property>
                                                             <property name="min-children-per-line">2</property>
                                                             <property name="max-children-per-line">3</property>
-                                                            <property name="row-spacing">10</property>
-                                                            <property name="column-spacing">10</property>
+                                                            <property name="row-spacing">12</property>
+                                                            <property name="column-spacing">12</property>
                                                           </object>
                                                         </child>
                                                       </object>
@@ -872,14 +874,34 @@
                                                           </object>
                                                         </child>
                                                         <child>
+                                                          <object class="GtkBox" id="performance_scan_card_box">
+                                                            <property name="orientation">vertical</property>
+                                                            <property name="hexpand">True</property>
+                                                          </object>
+                                                        </child>
+                                                        <child>
                                                           <object class="GtkFlowBox" id="performance_indexes_grid">
                                                             <property name="selection-mode">none</property>
-                                                            <property name="homogeneous">False</property>
+                                                            <property name="homogeneous">True</property>
+                                                            <property name="hexpand">True</property>
+                                                            <property name="halign">fill</property>
                                                             <property name="valign">start</property>
-                                                            <property name="min-children-per-line">1</property>
+                                                            <property name="min-children-per-line">2</property>
                                                             <property name="max-children-per-line">2</property>
-                                                            <property name="row-spacing">10</property>
-                                                            <property name="column-spacing">10</property>
+                                                            <property name="row-spacing">12</property>
+                                                            <property name="column-spacing">12</property>
+                                                          </object>
+                                                        </child>
+                                                        <child>
+                                                          <object class="GtkLabel" id="performance_note_label">
+                                                            <property name="label" translatable="yes">Zero scans alone do not prove that an index is unused. Counts are cumulative since the last statistics reset.</property>
+                                                            <property name="xalign">0</property>
+                                                            <property name="wrap">True</property>
+                                                            <property name="visible">False</property>
+                                                            <style>
+                                                              <class name="caption"/>
+                                                              <class name="dim-label"/>
+                                                            </style>
                                                           </object>
                                                         </child>
                                                       </object>
@@ -941,9 +963,19 @@
                                               </object>
                                             </child>
                                             <child>
-                                              <object class="AdwPreferencesGroup" id="history_group">
-                                                <property name="title" translatable="yes">Executed Queries (0)</property>
-                                                <property name="description" translatable="yes">This session only. Click any query to load it into the SQL editor.</property>
+                                              <object class="GtkLabel" id="history_summary_label">
+                                                <property name="label" translatable="yes">This session only · Repeated queries are grouped with run counts.</property>
+                                                <property name="xalign">0</property>
+                                                <property name="wrap">True</property>
+                                                <style>
+                                                  <class name="dim-label"/>
+                                                </style>
+                                              </object>
+                                            </child>
+                                            <child>
+                                              <object class="GtkBox" id="history_groups_box">
+                                                <property name="orientation">vertical</property>
+                                                <property name="spacing">16</property>
                                               </object>
                                             </child>
                                           </object>

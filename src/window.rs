@@ -43,10 +43,12 @@ const MAX_HISTORY_ITEMS: usize = 250;
 
 use crate::explain::{build_plan_table, count_plan_nodes};
 use crate::format::{
-    connection_ui_state, current_local_timestamp, execution_error_details, format_bytes,
-    format_connection_error, format_duration, history_entry_matches, history_status_for_error,
-    redact_known_secret, sql_preview, ConnectError, ConnectionUiState, HistoryStatus,
-    QueryHistoryEntry,
+    connection_ui_state, current_local_date_iso, current_local_timestamp, execution_error_details,
+    format_bytes, format_connection_error, format_date_dmy, format_duration,
+    format_history_date_heading, history_date_and_time, history_entry_matches,
+    history_status_for_error, record_history_entry, redact_known_secret,
+    split_connection_error_message, sql_preview, yesterday_local_date_iso, ConnectError,
+    ConnectionUiState, HistoryStatus, QueryHistoryEntry,
 };
 use crate::results::{
     build_result_panel, build_result_table, result_summary_text, sort_preview_rows,
@@ -62,6 +64,7 @@ use crate::styles::install_css;
 fn set_connection_badge(badge: &gtk::Label, text: &str, status_class: &str) {
     for class in [
         "pg-pill-accent",
+        "pg-pill-neutral",
         "pg-pill-success",
         "pg-pill-error",
         "pg-pill-warning",
@@ -71,6 +74,167 @@ fn set_connection_badge(badge: &gtk::Label, text: &str, status_class: &str) {
     }
     badge.set_text(text);
     badge.add_css_class(status_class);
+}
+
+#[derive(Clone)]
+struct ConnectionStatusBanner {
+    card: gtk::Box,
+    icon: gtk::Image,
+    spinner: gtk::Spinner,
+    title: gtk::Label,
+    subtitle: gtk::Label,
+    badge: gtk::Label,
+    details_expander: gtk::Expander,
+    details_label: gtk::Label,
+}
+
+impl ConnectionStatusBanner {
+    fn new() -> Self {
+        let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        card.add_css_class("pg-conn-banner");
+
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        top.set_valign(gtk::Align::Center);
+
+        let icon = gtk::Image::builder()
+            .icon_name("network-server-symbolic")
+            .pixel_size(18)
+            .valign(gtk::Align::Center)
+            .build();
+        icon.add_css_class("dim-label");
+
+        let spinner = gtk::Spinner::new();
+        spinner.set_visible(false);
+        spinner.set_valign(gtk::Align::Center);
+        spinner.set_tooltip_text(Some("Connection operation in progress"));
+
+        let text_col = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        text_col.set_hexpand(true);
+        text_col.set_valign(gtk::Align::Center);
+
+        let title = gtk::Label::new(Some("Ready to connect"));
+        title.set_xalign(0.0);
+        title.set_wrap(true);
+        title.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        title.add_css_class("heading");
+
+        let subtitle = gtk::Label::new(Some(
+            "Run Test Connection to verify this profile before connecting.",
+        ));
+        subtitle.set_xalign(0.0);
+        subtitle.set_wrap(true);
+        subtitle.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        subtitle.set_selectable(true);
+        subtitle.add_css_class("dim-label");
+        subtitle.add_css_class("caption");
+
+        text_col.append(&title);
+        text_col.append(&subtitle);
+
+        let badge = gtk::Label::new(Some("NOT TESTED"));
+        badge.add_css_class("pg-pill");
+        badge.add_css_class("pg-pill-neutral");
+        badge.set_valign(gtk::Align::Center);
+
+        top.append(&icon);
+        top.append(&spinner);
+        top.append(&text_col);
+        top.append(&badge);
+
+        let details_label = gtk::Label::new(None);
+        details_label.set_xalign(0.0);
+        details_label.set_wrap(true);
+        details_label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        details_label.set_selectable(true);
+        details_label.set_margin_top(6);
+        details_label.add_css_class("pg-conn-detail-box");
+
+        let details_expander = gtk::Expander::new(Some("Technical details"));
+        details_expander.set_child(Some(&details_label));
+        details_expander.set_visible(false);
+        details_expander.set_expanded(false);
+
+        card.append(&top);
+        card.append(&details_expander);
+
+        Self {
+            card,
+            icon,
+            spinner,
+            title,
+            subtitle,
+            badge,
+            details_expander,
+            details_label,
+        }
+    }
+
+    fn widget(&self) -> &gtk::Box {
+        &self.card
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn set_state(
+        &self,
+        banner_class: Option<&str>,
+        icon_name: &str,
+        title: &str,
+        subtitle: &str,
+        badge_text: &str,
+        badge_class: &str,
+        details: Option<&str>,
+        spinning: bool,
+    ) {
+        for class in [
+            "pg-conn-banner-testing",
+            "pg-conn-banner-success",
+            "pg-conn-banner-warning",
+            "pg-conn-banner-error",
+        ] {
+            self.card.remove_css_class(class);
+        }
+        for class in ["accent", "success", "warning", "error", "dim-label"] {
+            self.icon.remove_css_class(class);
+        }
+        if let Some(class) = banner_class {
+            self.card.add_css_class(class);
+            let icon_class = match class {
+                "pg-conn-banner-testing" => "accent",
+                "pg-conn-banner-success" => "success",
+                "pg-conn-banner-warning" => "warning",
+                "pg-conn-banner-error" => "error",
+                _ => "dim-label",
+            };
+            self.icon.add_css_class(icon_class);
+        } else {
+            self.icon.add_css_class("dim-label");
+        }
+
+        self.icon.set_icon_name(Some(icon_name));
+        if spinning {
+            self.icon.set_visible(false);
+            self.spinner.set_visible(true);
+            self.spinner.start();
+        } else {
+            self.spinner.stop();
+            self.spinner.set_visible(false);
+            self.icon.set_visible(true);
+        }
+
+        self.title.set_text(title);
+        self.subtitle.set_text(subtitle);
+        set_connection_badge(&self.badge, badge_text, badge_class);
+
+        if let Some(text) = details.map(str::trim).filter(|s| !s.is_empty()) {
+            self.details_label.set_text(text);
+            self.details_expander.set_expanded(false);
+            self.details_expander.set_visible(true);
+        } else {
+            self.details_label.set_text("");
+            self.details_expander.set_expanded(false);
+            self.details_expander.set_visible(false);
+        }
+    }
 }
 
 fn set_connection_dialog_busy(
@@ -217,6 +381,10 @@ mod imp {
         #[template_child]
         pub performance_indexes_grid: TemplateChild<gtk::FlowBox>,
         #[template_child]
+        pub performance_scan_card_box: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub performance_note_label: TemplateChild<gtk::Label>,
+        #[template_child]
         pub auto_refresh_sessions_toggle: TemplateChild<gtk::ToggleButton>,
         #[template_child]
         pub sessions_status_label: TemplateChild<gtk::Label>,
@@ -229,7 +397,9 @@ mod imp {
         #[template_child]
         pub history_status_filter: TemplateChild<gtk::DropDown>,
         #[template_child]
-        pub history_group: TemplateChild<adw::PreferencesGroup>,
+        pub history_summary_label: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub history_groups_box: TemplateChild<gtk::Box>,
 
         pub sql_catalog: SqlCompletionCatalog,
         pub editor_controller: RefCell<Option<SqlEditorController>>,
@@ -272,7 +442,7 @@ mod imp {
         pub session_refresh_in_flight: Cell<bool>,
         pub editor_zoom_scroll: Cell<f64>,
         pub performance_rows: RefCell<Vec<(gtk::FlowBox, gtk::FlowBoxChild)>>,
-        pub history_rows: RefCell<Vec<adw::PreferencesRow>>,
+        pub history_groups: RefCell<Vec<adw::PreferencesGroup>>,
         pub session_timer: RefCell<Option<glib::SourceId>>,
         pub search_debounce_timer: RefCell<Option<glib::SourceId>>,
         pub initial_split_applied: Cell<bool>,
@@ -340,13 +510,16 @@ mod imp {
                 performance_refresh_button: TemplateChild::default(),
                 performance_metrics_grid: TemplateChild::default(),
                 performance_indexes_grid: TemplateChild::default(),
+                performance_scan_card_box: TemplateChild::default(),
+                performance_note_label: TemplateChild::default(),
                 auto_refresh_sessions_toggle: TemplateChild::default(),
                 sessions_status_label: TemplateChild::default(),
                 sessions_table_scroller: TemplateChild::default(),
                 clear_history_button: TemplateChild::default(),
                 history_search_entry: TemplateChild::default(),
                 history_status_filter: TemplateChild::default(),
-                history_group: TemplateChild::default(),
+                history_summary_label: TemplateChild::default(),
+                history_groups_box: TemplateChild::default(),
                 sql_catalog: SqlCompletionCatalog::new(),
                 cancel_sql_button: RefCell::new(None),
                 active_config: RefCell::new(None),
@@ -388,7 +561,7 @@ mod imp {
                 editor_zoom_scroll: Cell::new(0.0),
                 editor_controller: RefCell::new(None),
                 performance_rows: RefCell::new(Vec::new()),
-                history_rows: RefCell::new(Vec::new()),
+                history_groups: RefCell::new(Vec::new()),
                 session_timer: RefCell::new(None),
                 search_debounce_timer: RefCell::new(None),
                 initial_split_applied: Cell::new(false),
@@ -1164,20 +1337,19 @@ impl PgwatchWindow {
             summary: redact_sensitive_sql(&summary),
             duration,
             status,
+            run_count: 1,
         };
-        let mut entries = self.imp().history_entries.borrow_mut();
-        entries.insert(0, entry);
-        if entries.len() > MAX_HISTORY_ITEMS {
-            entries.truncate(MAX_HISTORY_ITEMS);
+        {
+            let mut entries = self.imp().history_entries.borrow_mut();
+            record_history_entry(&mut entries, entry, MAX_HISTORY_ITEMS);
         }
-        drop(entries);
         self.render_history();
     }
 
     fn render_history(&self) {
         let imp = self.imp();
-        for row in imp.history_rows.borrow_mut().drain(..) {
-            imp.history_group.remove(&row);
+        for group in imp.history_groups.borrow_mut().drain(..) {
+            imp.history_groups_box.remove(&group);
         }
 
         let entries = imp.history_entries.borrow();
@@ -1192,13 +1364,29 @@ impl PgwatchWindow {
             .iter()
             .filter(|entry| history_entry_matches(entry, &query, status_filter))
             .collect::<Vec<_>>();
-        imp.history_group.set_title(&format!(
-            "This Session · Query History ({} of {})",
-            matching_entries.len(),
-            entries.len()
-        ));
+        let total_runs: u32 = entries.iter().map(|e| e.run_count).sum();
+        let matching_runs: u32 = matching_entries.iter().map(|e| e.run_count).sum();
+
+        if entries.is_empty() {
+            imp.history_summary_label.set_text(
+                "This session only · Repeated queries are grouped with run counts.",
+            );
+        } else if matching_entries.len() == entries.len() {
+            imp.history_summary_label.set_text(&format!(
+                "This session · {} unique queries · {} total runs",
+                entries.len(),
+                total_runs
+            ));
+        } else {
+            imp.history_summary_label.set_text(&format!(
+                "Showing {} of {} unique queries ({matching_runs} of {total_runs} runs)",
+                matching_entries.len(),
+                entries.len()
+            ));
+        }
 
         if matching_entries.is_empty() {
+            let empty_group = adw::PreferencesGroup::new();
             let empty_row = adw::ActionRow::builder()
                 .title(if entries.is_empty() {
                     "No queries run yet"
@@ -1213,11 +1401,14 @@ impl PgwatchWindow {
                 .use_markup(false)
                 .activatable(false)
                 .build();
-            imp.history_group.add(&empty_row);
-            imp.history_rows.borrow_mut().push(empty_row.upcast());
+            empty_group.add(&empty_row);
+            imp.history_groups_box.append(&empty_group);
+            imp.history_groups.borrow_mut().push(empty_group);
             return;
         }
 
+        let today_iso = current_local_date_iso();
+        let yesterday_iso = yesterday_local_date_iso();
         let is_dark = adw::StyleManager::default().is_dark();
         let sql_lang = sourceview5::LanguageManager::default().language("sql");
         let scheme_mgr = sourceview5::StyleSchemeManager::default();
@@ -1225,120 +1416,177 @@ impl PgwatchWindow {
             .scheme(if is_dark { "Adwaita-dark" } else { "Adwaita" })
             .or_else(|| scheme_mgr.scheme(if is_dark { "classic-dark" } else { "classic" }));
 
+        let mut grouped: Vec<(&str, Vec<&QueryHistoryEntry>)> = Vec::new();
         for entry in matching_entries {
-            let duration = entry
-                .duration
-                .as_deref()
-                .map(|duration| format!(" · {duration}"))
-                .unwrap_or_default();
-            let compact_summary = sql_preview(&entry.summary, 110);
-            let row = adw::ExpanderRow::builder()
-                .title(sql_preview(&entry.sql, 120))
-                .title_lines(1)
-                .subtitle(format!("{} · {compact_summary}{duration}", entry.timestamp))
-                .subtitle_lines(1)
-                .use_markup(false)
+            let (date_iso, _) = history_date_and_time(&entry.timestamp);
+            if let Some((_, list)) = grouped.iter_mut().find(|(d, _)| *d == date_iso) {
+                list.push(entry);
+            } else {
+                grouped.push((date_iso, vec![entry]));
+            }
+        }
+
+        for (date_iso, date_entries) in grouped {
+            let group_runs: u32 = date_entries.iter().map(|e| e.run_count).sum();
+            let group = adw::PreferencesGroup::builder()
+                .title(format_history_date_heading(
+                    date_iso,
+                    &today_iso,
+                    &yesterday_iso,
+                ))
+                .description(format!(
+                    "{} {} · {group_runs} {}",
+                    date_entries.len(),
+                    if date_entries.len() == 1 {
+                        "query"
+                    } else {
+                        "queries"
+                    },
+                    if group_runs == 1 { "run" } else { "runs" }
+                ))
                 .build();
-            row.add_css_class("pg-history-row");
 
-            let actions_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            actions_box.set_valign(gtk::Align::Center);
+            for entry in date_entries {
+                let (entry_date, entry_time) = history_date_and_time(&entry.timestamp);
+                let duration = entry
+                    .duration
+                    .as_deref()
+                    .map(|duration| format!(" · {duration}"))
+                    .unwrap_or_default();
+                let compact_summary = sql_preview(&entry.summary, 96);
+                let row = adw::ExpanderRow::builder()
+                    .title(sql_preview(&entry.sql, 110))
+                    .title_lines(1)
+                    .subtitle(format!("{entry_time} · {compact_summary}{duration}"))
+                    .subtitle_lines(1)
+                    .use_markup(false)
+                    .build();
+                row.add_css_class("pg-history-row");
 
-            let sql_to_run = entry.sql.clone();
-            let load_button = gtk::Button::with_label("Load");
-            load_button.add_css_class("flat");
-            load_button.set_valign(gtk::Align::Center);
-            load_button.set_tooltip_text(Some(
-                "Load the redacted SQL into the editor for review; it will not run automatically",
-            ));
-            let obj = self.clone();
-            load_button.connect_clicked(move |_| {
-                obj.replace_editor_text(&sql_to_run);
-                obj.imp().workspace_stack.set_visible_child_name("sql");
-                obj.imp().sql_text_view.grab_focus();
-                obj.imp().toast_overlay.add_toast(adw::Toast::new(
-                    "Loaded redacted SQL. Review it before running.",
+                let actions_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                actions_box.set_valign(gtk::Align::Center);
+
+                let sql_to_run = entry.sql.clone();
+                let load_button = gtk::Button::with_label("Load");
+                load_button.add_css_class("flat");
+                load_button.set_valign(gtk::Align::Center);
+                load_button.set_tooltip_text(Some(
+                    "Load the redacted SQL into the editor for review; it will not run automatically",
                 ));
-            });
+                let obj = self.clone();
+                load_button.connect_clicked(move |_| {
+                    obj.replace_editor_text(&sql_to_run);
+                    obj.imp().workspace_stack.set_visible_child_name("sql");
+                    obj.imp().sql_text_view.grab_focus();
+                    obj.imp().toast_overlay.add_toast(adw::Toast::new(
+                        "Loaded redacted SQL. Review it before running.",
+                    ));
+                });
 
-            let sql_to_copy = entry.sql.clone();
-            let copy_button = gtk::Button::with_label("Copy");
-            copy_button.add_css_class("flat");
-            copy_button.set_valign(gtk::Align::Center);
-            copy_button.set_tooltip_text(Some("Copy the redacted SQL to the clipboard"));
-            let obj = self.clone();
-            copy_button.connect_clicked(move |_| {
-                if let Some(display) = gdk::Display::default() {
-                    display.clipboard().set_text(&sql_to_copy);
-                    obj.imp()
-                        .toast_overlay
-                        .add_toast(adw::Toast::new("Redacted query copied"));
-                } else {
-                    obj.imp()
-                        .toast_overlay
-                        .add_toast(adw::Toast::new("Could not access the system clipboard"));
+                let sql_to_copy = entry.sql.clone();
+                let copy_button = gtk::Button::with_label("Copy");
+                copy_button.add_css_class("flat");
+                copy_button.set_valign(gtk::Align::Center);
+                copy_button.set_tooltip_text(Some("Copy the redacted SQL to the clipboard"));
+                let obj = self.clone();
+                copy_button.connect_clicked(move |_| {
+                    if let Some(display) = gdk::Display::default() {
+                        display.clipboard().set_text(&sql_to_copy);
+                        obj.imp()
+                            .toast_overlay
+                            .add_toast(adw::Toast::new("Redacted query copied"));
+                    } else {
+                        obj.imp()
+                            .toast_overlay
+                            .add_toast(adw::Toast::new("Could not access the system clipboard"));
+                    }
+                });
+
+                let count_badge = gtk::Label::new(Some(&format!("×{}", entry.run_count)));
+                count_badge.set_xalign(0.5);
+                count_badge.add_css_class("pg-pill");
+                count_badge.add_css_class("pg-pill-neutral");
+                count_badge.add_css_class("pg-history-count");
+                count_badge.set_valign(gtk::Align::Center);
+                count_badge.set_tooltip_text(Some(&format!("Executed {} times", entry.run_count)));
+                count_badge.set_opacity(if entry.run_count > 1 { 1.0 } else { 0.0 });
+
+                let badge = gtk::Label::new(Some(entry.status.label()));
+                badge.set_xalign(0.5);
+                badge.add_css_class("pg-pill");
+                badge.add_css_class("pg-history-status");
+                badge.add_css_class(entry.status.css_class());
+                badge.set_valign(gtk::Align::Center);
+
+                actions_box.append(&load_button);
+                actions_box.append(&copy_button);
+                actions_box.append(&count_badge);
+                actions_box.append(&badge);
+                row.add_suffix(&actions_box);
+
+                let sql_buf = sourceview5::Buffer::new(None);
+                sql_buf.set_highlight_syntax(true);
+                if let Some(ref lang) = sql_lang {
+                    sql_buf.set_language(Some(lang));
                 }
-            });
+                if let Some(ref s) = scheme {
+                    sql_buf.set_style_scheme(Some(s));
+                }
+                let text_buf: &gtk::TextBuffer = sql_buf.upcast_ref();
+                text_buf.set_text(&entry.sql);
 
-            let badge = gtk::Label::new(Some(entry.status.label()));
-            badge.set_xalign(0.5);
-            badge.add_css_class("pg-pill");
-            badge.add_css_class("pg-history-status");
-            badge.add_css_class(entry.status.css_class());
-            badge.set_valign(gtk::Align::Center);
+                let sql_view = sourceview5::View::with_buffer(&sql_buf);
+                sql_view.set_editable(false);
+                sql_view.set_monospace(true);
+                sql_view.set_wrap_mode(gtk::WrapMode::WordChar);
+                sql_view.set_top_margin(8);
+                sql_view.set_bottom_margin(8);
+                sql_view.set_left_margin(10);
+                sql_view.set_right_margin(10);
+                sql_view.add_css_class("pg-editor-view");
 
-            actions_box.append(&load_button);
-            actions_box.append(&copy_button);
-            actions_box.append(&badge);
-            row.add_suffix(&actions_box);
+                let sql_scroller = gtk::ScrolledWindow::builder()
+                    .min_content_height(48)
+                    .max_content_height(200)
+                    .child(&sql_view)
+                    .build();
+                let sql_frame = gtk::Frame::builder()
+                    .margin_top(8)
+                    .margin_bottom(4)
+                    .margin_start(12)
+                    .margin_end(12)
+                    .child(&sql_scroller)
+                    .build();
+                row.add_row(&sql_frame);
 
-            let sql_buf = sourceview5::Buffer::new(None);
-            sql_buf.set_highlight_syntax(true);
-            if let Some(ref lang) = sql_lang {
-                sql_buf.set_language(Some(lang));
+                let last_run_row = adw::ActionRow::builder()
+                    .title("Execution")
+                    .subtitle(format!(
+                        "{} {} · Last run {} at {entry_time}",
+                        entry.run_count,
+                        if entry.run_count == 1 { "time" } else { "times" },
+                        format_date_dmy(entry_date)
+                    ))
+                    .use_markup(false)
+                    .activatable(false)
+                    .build();
+                row.add_row(&last_run_row);
+
+                let summary_row = adw::ActionRow::builder()
+                    .title("Result")
+                    .subtitle(entry.summary.clone())
+                    .subtitle_lines(0)
+                    .subtitle_selectable(true)
+                    .use_markup(false)
+                    .activatable(false)
+                    .build();
+                row.add_row(&summary_row);
+
+                group.add(&row);
             }
-            if let Some(ref s) = scheme {
-                sql_buf.set_style_scheme(Some(s));
-            }
-            let text_buf: &gtk::TextBuffer = sql_buf.upcast_ref();
-            text_buf.set_text(&entry.sql);
 
-            let sql_view = sourceview5::View::with_buffer(&sql_buf);
-            sql_view.set_editable(false);
-            sql_view.set_monospace(true);
-            sql_view.set_wrap_mode(gtk::WrapMode::WordChar);
-            sql_view.set_top_margin(8);
-            sql_view.set_bottom_margin(8);
-            sql_view.set_left_margin(10);
-            sql_view.set_right_margin(10);
-            sql_view.add_css_class("pg-editor-view");
-
-            let sql_scroller = gtk::ScrolledWindow::builder()
-                .min_content_height(48)
-                .max_content_height(200)
-                .child(&sql_view)
-                .build();
-            let sql_frame = gtk::Frame::builder()
-                .margin_top(8)
-                .margin_bottom(4)
-                .margin_start(12)
-                .margin_end(12)
-                .child(&sql_scroller)
-                .build();
-            row.add_row(&sql_frame);
-
-            let summary_row = adw::ActionRow::builder()
-                .title("Result")
-                .subtitle(entry.summary.clone())
-                .subtitle_lines(0)
-                .subtitle_selectable(true)
-                .use_markup(false)
-                .activatable(false)
-                .build();
-            row.add_row(&summary_row);
-
-            imp.history_group.add(&row);
-            imp.history_rows.borrow_mut().push(row.upcast());
+            imp.history_groups_box.append(&group);
+            imp.history_groups.borrow_mut().push(group);
         }
     }
 
@@ -1606,52 +1854,61 @@ impl PgwatchWindow {
     }
 
     fn clear_performance_rows(&self) {
-        for (grid, child) in self.imp().performance_rows.borrow_mut().drain(..) {
+        let imp = self.imp();
+        for (grid, child) in imp.performance_rows.borrow_mut().drain(..) {
             grid.remove(&child);
         }
+        while let Some(child) = imp.performance_scan_card_box.first_child() {
+            imp.performance_scan_card_box.remove(&child);
+        }
+        imp.performance_note_label.set_visible(false);
     }
 
     fn add_performance_row(
         &self,
         grid: &gtk::FlowBox,
         title: &str,
-        value: Option<String>,
-        subtitle: Option<String>,
+        value: &str,
+        subtitle: &str,
     ) {
         let card = gtk::Box::new(gtk::Orientation::Vertical, 0);
         card.add_css_class("pg-metric-card");
         card.set_hexpand(true);
-        card.set_valign(gtk::Align::Start);
-        card.set_size_request(180, -1);
+        card.set_vexpand(true);
+        card.set_halign(gtk::Align::Fill);
+        card.set_valign(gtk::Align::Fill);
+
         let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        content.set_margin_top(12);
-        content.set_margin_bottom(12);
-        content.set_margin_start(14);
-        content.set_margin_end(14);
+        content.set_margin_top(14);
+        content.set_margin_bottom(14);
+        content.set_margin_start(16);
+        content.set_margin_end(16);
+        content.set_vexpand(true);
 
         let title_label = gtk::Label::new(Some(title));
         title_label.set_xalign(0.0);
-        title_label.set_wrap(true);
+        title_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
         title_label.add_css_class("dim-label");
+        title_label.add_css_class("pg-metric-title");
         content.append(&title_label);
 
-        if let Some(value) = value {
-            let value_label = gtk::Label::new(Some(&value));
-            value_label.set_xalign(0.0);
-            value_label.set_wrap(true);
-            value_label.set_selectable(true);
-            value_label.add_css_class("title-2");
-            content.append(&value_label);
-        }
-        if let Some(subtitle) = subtitle {
-            let subtitle_label = gtk::Label::new(Some(&subtitle));
-            subtitle_label.set_xalign(0.0);
-            subtitle_label.set_wrap(true);
-            subtitle_label.add_css_class("dim-label");
-            content.append(&subtitle_label);
-        }
+        let value_label = gtk::Label::new(Some(value));
+        value_label.set_xalign(0.0);
+        value_label.set_selectable(true);
+        value_label.add_css_class("title-2");
+        value_label.add_css_class("pg-metric-value");
+        content.append(&value_label);
+
+        let subtitle_label = gtk::Label::new(Some(subtitle));
+        subtitle_label.set_xalign(0.0);
+        subtitle_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        subtitle_label.add_css_class("caption");
+        subtitle_label.add_css_class("dim-label");
+        content.append(&subtitle_label);
+
         card.append(&content);
         let child = gtk::FlowBoxChild::new();
+        child.set_hexpand(true);
         child.set_child(Some(&card));
         grid.insert(&child, -1);
         self.imp()
@@ -1722,66 +1979,122 @@ impl PgwatchWindow {
         self.add_performance_row(
             &metrics_grid,
             "Database size",
-            Some(format_bytes(overview.database_size_bytes)),
-            None,
+            &format_bytes(overview.database_size_bytes),
+            "Total size on disk",
         );
         self.add_performance_row(
             &metrics_grid,
             "User tables",
-            Some(overview.user_tables.to_string()),
-            None,
+            &overview.user_tables.to_string(),
+            "Non-system schemas",
         );
         self.add_performance_row(
             &metrics_grid,
-            "Estimated user-table rows",
-            Some(format!("~{}", overview.estimated_table_rows)),
-            Some("Catalog estimate; not an exact count.".into()),
+            "Estimated rows",
+            &format!("~{}", overview.estimated_table_rows),
+            "Catalog estimate",
         );
         self.add_performance_row(
             &metrics_grid,
-            "Visible connections",
-            Some(overview.connections.to_string()),
-            None,
+            "Connections",
+            &overview.connections.to_string(),
+            "Visible sessions",
         );
         self.add_performance_row(
             &metrics_grid,
             "Active queries",
-            Some(overview.active_queries.to_string()),
-            None,
+            &overview.active_queries.to_string(),
+            "Running right now",
         );
         self.add_performance_row(
             &metrics_grid,
-            "Transactions older than 5 minutes",
-            Some(overview.long_running_transactions.to_string()),
-            None,
+            "Long transactions",
+            &overview.long_running_transactions.to_string(),
+            "Older than 5 minutes",
         );
-        self.add_performance_row(
-            &indexes_grid,
-            "Table scans since statistics reset",
-            Some(format!(
-                "{} sequential · {} index",
-                overview.sequential_table_scans, overview.index_table_scans
-            )),
-            Some("Counts are cumulative since the statistics reset.".into()),
-        );
+
+        // Visual index vs sequential scan ratio card.
+        let total_scans = overview.index_table_scans + overview.sequential_table_scans;
+        let index_fraction = if total_scans > 0 {
+            (overview.index_table_scans as f64 / total_scans as f64).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let scan_card = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        scan_card.add_css_class("pg-metric-card");
+        scan_card.set_hexpand(true);
+        let scan_inner = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        scan_inner.set_margin_top(14);
+        scan_inner.set_margin_bottom(14);
+        scan_inner.set_margin_start(16);
+        scan_inner.set_margin_end(16);
+
+        let top_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let scan_title = gtk::Label::new(Some("Index vs sequential table scans"));
+        scan_title.set_xalign(0.0);
+        scan_title.set_hexpand(true);
+        scan_title.add_css_class("dim-label");
+        scan_title.add_css_class("pg-metric-title");
+        top_row.append(&scan_title);
+
+        let ratio_text = if total_scans > 0 {
+            format!("{:.1}% index", index_fraction * 100.0)
+        } else {
+            "No scans yet".to_string()
+        };
+        let ratio_pill = gtk::Label::new(Some(&ratio_text));
+        ratio_pill.add_css_class("pg-pill");
+        if total_scans == 0 {
+            ratio_pill.add_css_class("pg-pill-neutral");
+        } else if index_fraction >= 0.7 {
+            ratio_pill.add_css_class("pg-pill-success");
+        } else if index_fraction >= 0.4 {
+            ratio_pill.add_css_class("pg-pill-accent");
+        } else {
+            ratio_pill.add_css_class("pg-pill-warning");
+        }
+        top_row.append(&ratio_pill);
+        scan_inner.append(&top_row);
+
+        let scan_bar = gtk::ProgressBar::new();
+        scan_bar.set_fraction(index_fraction);
+        scan_bar.add_css_class("pg-scan-progress");
+        scan_inner.append(&scan_bar);
+
+        let meta_row = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+        let counts_label = gtk::Label::new(Some(&format!(
+            "{} index  ·  {} sequential",
+            overview.index_table_scans, overview.sequential_table_scans
+        )));
+        counts_label.set_xalign(0.0);
+        counts_label.set_hexpand(true);
+        counts_label.add_css_class("pg-metric-value");
+        counts_label.set_selectable(true);
+        let reset_label = gtk::Label::new(Some(&format!("Stats reset: {reset_time}")));
+        reset_label.set_xalign(1.0);
+        reset_label.add_css_class("caption");
+        reset_label.add_css_class("dim-label");
+        meta_row.append(&counts_label);
+        meta_row.append(&reset_label);
+        scan_inner.append(&meta_row);
+
+        scan_card.append(&scan_inner);
+        imp.performance_scan_card_box.append(&scan_card);
+
         self.add_performance_row(
             &indexes_grid,
             "User indexes",
-            Some(overview.user_indexes.to_string()),
-            None,
+            &overview.user_indexes.to_string(),
+            "Total in user schemas",
         );
         self.add_performance_row(
             &indexes_grid,
-            "Indexes with zero recorded scans",
-            Some(overview.zero_scan_indexes.to_string()),
-            Some(format!("Statistics reset: {reset_time}")),
+            "Zero-scan indexes",
+            &overview.zero_scan_indexes.to_string(),
+            "Since last statistics reset",
         );
-        self.add_performance_row(
-            &indexes_grid,
-            "How to read this",
-            None,
-            Some("Zero scans alone do not prove that an index is unused.".into()),
-        );
+
+        imp.performance_note_label.set_visible(true);
         self.set_performance_status(
             "Snapshot refreshed · row totals are estimates, not exact counts.",
             "dim-label",
@@ -2546,30 +2859,16 @@ impl PgwatchWindow {
         auth_group.add(&ro_row);
         page.add(&auth_group);
 
-        let status_group = adw::PreferencesGroup::builder()
-            .title("Connection Test")
+        let status_banner = ConnectionStatusBanner::new();
+        let status_clamp = adw::Clamp::builder()
+            .maximum_size(600)
+            .tightening_threshold(400)
+            .margin_start(12)
+            .margin_end(12)
+            .margin_top(12)
+            .margin_bottom(2)
             .build();
-        let status_row = adw::ActionRow::builder()
-            .title("Not tested")
-            .subtitle("Run Test Connection to verify this profile.")
-            .subtitle_lines(3)
-            .use_markup(false)
-            .build();
-        let status_spinner = gtk::Spinner::new();
-        status_spinner.set_visible(false);
-        status_spinner.set_tooltip_text(Some("Connection test in progress"));
-        status_row.add_prefix(&status_spinner);
-        let status_badge = gtk::Label::new(Some("NOT TESTED"));
-        status_badge.add_css_class("pg-pill");
-        status_badge.add_css_class("pg-pill-accent");
-        status_badge.set_valign(gtk::Align::Center);
-        status_row.add_suffix(&status_badge);
-        status_group.add(&status_row);
-        status_badge.remove_css_class("pg-pill-accent");
-        status_badge.add_css_class("dim-label");
-        let status_page = adw::PreferencesPage::new();
-        status_page.set_vexpand(false);
-        status_page.add(&status_group);
+        status_clamp.set_child(Some(status_banner.widget()));
 
         let scroller = gtk::ScrolledWindow::builder()
             .vexpand(true)
@@ -2581,7 +2880,7 @@ impl PgwatchWindow {
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         content.set_vexpand(true);
-        content.append(&status_page);
+        content.append(&status_clamp);
         content.append(&scroller);
         toolbar.set_content(Some(&content));
 
@@ -2612,9 +2911,7 @@ impl PgwatchWindow {
         let test_button_cancel = test_btn.clone();
         let connect_button_cancel = connect_btn.clone();
         let cancel_button_cancel = cancel_btn.clone();
-        let status_row_cancel = status_row.clone();
-        let status_badge_cancel = status_badge.clone();
-        let status_spinner_cancel = status_spinner.clone();
+        let status_banner_cancel = status_banner.clone();
         let operation_generation_cancel = dialog_operation_generation.clone();
         let operation_busy_cancel = dialog_operation_busy.clone();
         let operation_is_connection_cancel = dialog_operation_is_connection.clone();
@@ -2626,8 +2923,6 @@ impl PgwatchWindow {
                 if let Some(sender) = network_cancellation_cancel.borrow_mut().take() {
                     let _ = sender.send(true);
                 }
-                status_spinner_cancel.stop();
-                status_spinner_cancel.set_visible(false);
                 if operation_is_connection_cancel.replace(false) {
                     let imp = obj_cancel.imp();
                     imp.connection_attempt_id
@@ -2636,15 +2931,28 @@ impl PgwatchWindow {
                     imp.is_reconnecting.set(false);
                     imp.pending_connection_target.borrow_mut().take();
                     obj_cancel.render_connection_status();
-                    status_row_cancel.set_title("Connection attempt cancelled");
-                    status_row_cancel
-                        .set_subtitle("Edit the connection profile or retry when ready.");
+                    status_banner_cancel.set_state(
+                        Some("pg-conn-banner-warning"),
+                        "dialog-warning-symbolic",
+                        "Connection attempt cancelled",
+                        "Edit the connection profile or retry when ready.",
+                        "CANCELLED",
+                        "pg-pill-warning",
+                        None,
+                        false,
+                    );
                 } else {
-                    status_row_cancel.set_title("Connection test cancelled");
-                    status_row_cancel
-                        .set_subtitle("Update the profile or test the connection again.");
+                    status_banner_cancel.set_state(
+                        Some("pg-conn-banner-warning"),
+                        "dialog-warning-symbolic",
+                        "Connection test cancelled",
+                        "Update the profile or test the connection again.",
+                        "CANCELLED",
+                        "pg-pill-warning",
+                        None,
+                        false,
+                    );
                 }
-                set_connection_badge(&status_badge_cancel, "CANCELLED", "pg-pill-warning");
                 set_connection_dialog_busy(
                     &dlg_cancel,
                     &target_group_cancel,
@@ -2725,9 +3033,7 @@ impl PgwatchWindow {
         {
             let obj = self.clone();
             let collect_form = collect_form.clone();
-            let status_row = status_row.clone();
-            let status_badge = status_badge.clone();
-            let status_spinner = status_spinner.clone();
+            let status_banner = status_banner.clone();
             let test_btn_w = test_btn.clone();
             let connect_btn_w = connect_btn.clone();
             let remember_pw_row_w = remember_pw_row.clone();
@@ -2747,9 +3053,16 @@ impl PgwatchWindow {
                 let (cfg, pw_opt) = match collect_form() {
                     Ok(v) => v,
                     Err(msg) => {
-                        status_row.set_title("Invalid configuration");
-                        status_row.set_subtitle(msg);
-                        set_connection_badge(&status_badge, "INVALID", "pg-pill-error");
+                        status_banner.set_state(
+                            Some("pg-conn-banner-error"),
+                            "dialog-error-symbolic",
+                            "Invalid configuration",
+                            msg,
+                            "INVALID",
+                            "pg-pill-error",
+                            None,
+                            false,
+                        );
                         obj.imp().toast_overlay.add_toast(adw::Toast::new(msg));
                         return;
                     }
@@ -2771,15 +3084,18 @@ impl PgwatchWindow {
                     true,
                     "Cancel test",
                 );
-                status_row.set_title("Testing");
-                status_row.set_subtitle(&cfg.display_target());
-                set_connection_badge(&status_badge, "TESTING", "pg-pill-accent");
-                status_spinner.set_visible(true);
-                status_spinner.start();
+                status_banner.set_state(
+                    Some("pg-conn-banner-testing"),
+                    "network-server-symbolic",
+                    "Testing connection…",
+                    &cfg.display_target(),
+                    "TESTING",
+                    "pg-pill-accent",
+                    None,
+                    true,
+                );
 
-                let status_row_cb = status_row.clone();
-                let status_badge_cb = status_badge.clone();
-                let status_spinner_cb = status_spinner.clone();
+                let status_banner_cb = status_banner.clone();
                 let test_btn_cb = test_btn_w.clone();
                 let connect_btn_cb = connect_btn_w.clone();
                 let dialog_cb = dialog.clone();
@@ -2815,28 +3131,49 @@ impl PgwatchWindow {
                     network_cancellation_cb.borrow_mut().take();
                     match result {
                         Ok(Ok(schemas)) => {
-                            status_row_cb.set_title("Success");
-                            status_row_cb.set_subtitle(&format!(
-                                "Authenticated successfully • {} visible schemas",
-                                schemas.len()
-                            ));
-                            set_connection_badge(&status_badge_cb, "SUCCESS", "pg-pill-success");
+                            status_banner_cb.set_state(
+                                Some("pg-conn-banner-success"),
+                                "object-select-symbolic",
+                                "Connection verified",
+                                &format!(
+                                    "Authenticated successfully • {} visible schemas",
+                                    schemas.len()
+                                ),
+                                "PASSED",
+                                "pg-pill-success",
+                                None,
+                                false,
+                            );
                         }
                         Ok(Err(err_msg)) => {
-                            status_row_cb.set_title("Failure");
-                            status_row_cb.set_subtitle(&err_msg);
-                            set_connection_badge(&status_badge_cb, "FAILURE", "pg-pill-error");
+                            let (guidance, details) = split_connection_error_message(&err_msg);
+                            status_banner_cb.set_state(
+                                Some("pg-conn-banner-error"),
+                                "dialog-error-symbolic",
+                                "Connection failed",
+                                guidance,
+                                "FAILED",
+                                "pg-pill-error",
+                                details,
+                                false,
+                            );
                         }
                         Err(join_err) => {
-                            status_row_cb.set_title("Failure");
-                            status_row_cb.set_subtitle(&format!("{join_err:?}"));
-                            set_connection_badge(&status_badge_cb, "FAILURE", "pg-pill-error");
+                            let detail = format!("{join_err:?}");
+                            status_banner_cb.set_state(
+                                Some("pg-conn-banner-error"),
+                                "dialog-error-symbolic",
+                                "Connection test error",
+                                "The background connection test task failed unexpectedly.",
+                                "ERROR",
+                                "pg-pill-error",
+                                Some(&detail),
+                                false,
+                            );
                         }
                     }
 
                     operation_busy_cb.set(false);
-                    status_spinner_cb.stop();
-                    status_spinner_cb.set_visible(false);
                     set_connection_dialog_busy(
                         &dialog_cb,
                         &target_group_cb,
@@ -2854,9 +3191,7 @@ impl PgwatchWindow {
         {
             let obj = self.clone();
             let dlg_connect = dialog.clone();
-            let status_row = status_row.clone();
-            let status_badge = status_badge.clone();
-            let status_spinner = status_spinner.clone();
+            let status_banner = status_banner.clone();
             let test_btn_w = test_btn.clone();
             let connect_btn_w = connect_btn.clone();
             let remember_pw_row_w = remember_pw_row.clone();
@@ -2877,9 +3212,16 @@ impl PgwatchWindow {
                 let (cfg, pw_opt) = match collect_form() {
                     Ok(v) => v,
                     Err(msg) => {
-                        status_row.set_title("Invalid configuration");
-                        status_row.set_subtitle(msg);
-                        set_connection_badge(&status_badge, "INVALID", "pg-pill-error");
+                        status_banner.set_state(
+                            Some("pg-conn-banner-error"),
+                            "dialog-error-symbolic",
+                            "Invalid configuration",
+                            msg,
+                            "INVALID",
+                            "pg-pill-error",
+                            None,
+                            false,
+                        );
                         obj.imp().toast_overlay.add_toast(adw::Toast::new(msg));
                         return;
                     }
@@ -2913,32 +3255,31 @@ impl PgwatchWindow {
                     true,
                     "Cancel attempt",
                 );
-                status_row.set_title(if reconnecting {
-                    "Reconnecting..."
-                } else {
-                    "Connecting..."
-                });
-                status_row.set_subtitle(&cfg.display_target());
-                set_connection_badge(
-                    &status_badge,
+                status_banner.set_state(
+                    Some("pg-conn-banner-testing"),
+                    "network-server-symbolic",
+                    if reconnecting {
+                        "Reconnecting…"
+                    } else {
+                        "Connecting…"
+                    },
+                    &cfg.display_target(),
                     if reconnecting {
                         "RECONNECTING"
                     } else {
                         "CONNECTING"
                     },
                     "pg-pill-accent",
+                    None,
+                    true,
                 );
-                status_spinner.set_visible(true);
-                status_spinner.start();
                 obj.imp().is_connecting.set(true);
                 obj.imp().is_reconnecting.set(reconnecting);
                 obj.render_connection_status();
 
                 let obj_cb = obj.clone();
                 let dlg_cb = dlg_connect.clone();
-                let status_row_cb = status_row.clone();
-                let status_badge_cb = status_badge.clone();
-                let status_spinner_cb = status_spinner.clone();
+                let status_banner_cb = status_banner.clone();
                 let test_btn_cb = test_btn_w.clone();
                 let connect_btn_cb = connect_btn_w.clone();
                 let dialog_cb = dialog.clone();
@@ -3030,8 +3371,16 @@ impl PgwatchWindow {
                             obj_cb.imp().is_connecting.set(false);
                             obj_cb.imp().is_reconnecting.set(false);
                             obj_cb.imp().is_connected.set(true);
-                            status_spinner_cb.stop();
-                            status_spinner_cb.set_visible(false);
+                            status_banner_cb.set_state(
+                                Some("pg-conn-banner-success"),
+                                "object-select-symbolic",
+                                "Connected",
+                                &format!("Authenticated successfully • {} visible schemas", schemas.len()),
+                                "PASSED",
+                                "pg-pill-success",
+                                None,
+                                false,
+                            );
 
                             obj_cb.render_connection_status();
                             obj_cb.replace_explorer_schemas(schemas.clone());
@@ -3048,6 +3397,7 @@ impl PgwatchWindow {
                         Ok(Err(ConnectError::Database(err_msg, resolved_password))) => {
                             let message =
                                 format_connection_error(&err_msg, resolved_password.as_deref());
+                            let (guidance, details) = split_connection_error_message(&message);
                             obj_cb.imp().pending_connection_target.borrow_mut().take();
                             if obj_cb.imp().is_connected.get() {
                                 obj_cb.imp().is_connecting.set(false);
@@ -3067,29 +3417,39 @@ impl PgwatchWindow {
                                 obj_cb.mark_disconnected_with_error(Some(message.clone()));
                             }
 
-                            status_row_cb.set_title("Connection failed");
-                            status_row_cb.set_subtitle(&message);
-                            set_connection_badge(&status_badge_cb, "FAILED", "pg-pill-error");
-                            status_spinner_cb.stop();
-                            status_spinner_cb.set_visible(false);
+                            status_banner_cb.set_state(
+                                Some("pg-conn-banner-error"),
+                                "dialog-error-symbolic",
+                                "Connection failed",
+                                guidance,
+                                "FAILED",
+                                "pg-pill-error",
+                                details,
+                                false,
+                            );
                             test_btn_cb.set_sensitive(true);
                             connect_btn_cb.set_sensitive(true);
 
                             obj_cb
                                 .imp()
                                 .toast_overlay
-                                .add_toast(adw::Toast::new(&message));
+                                .add_toast(adw::Toast::new(guidance));
                         }
                         Ok(Err(ConnectError::SecureStorage(err_msg))) => {
                             obj_cb.imp().pending_connection_target.borrow_mut().take();
                             obj_cb.imp().is_connecting.set(false);
                             obj_cb.imp().is_reconnecting.set(false);
                             obj_cb.render_connection_status();
-                            status_row_cb.set_title("Secure password storage failed");
-                            status_row_cb.set_subtitle(&err_msg);
-                            set_connection_badge(&status_badge_cb, "ERROR", "pg-pill-error");
-                            status_spinner_cb.stop();
-                            status_spinner_cb.set_visible(false);
+                            status_banner_cb.set_state(
+                                Some("pg-conn-banner-error"),
+                                "dialog-error-symbolic",
+                                "Secure password storage failed",
+                                &err_msg,
+                                "ERROR",
+                                "pg-pill-error",
+                                None,
+                                false,
+                            );
                             test_btn_cb.set_sensitive(true);
                             connect_btn_cb.set_sensitive(true);
                             obj_cb
@@ -3098,8 +3458,9 @@ impl PgwatchWindow {
                                 .add_toast(adw::Toast::new(&err_msg));
                         }
                         Err(join_err) => {
+                            let detail = format!("{join_err:?}");
                             let msg = format!(
-                                "worker/runtime: background connection task failed: {join_err:?}"
+                                "worker/runtime: background connection task failed: {detail}"
                             );
                             obj_cb.imp().pending_connection_target.borrow_mut().take();
                             if obj_cb.imp().is_connected.get() {
@@ -3109,14 +3470,21 @@ impl PgwatchWindow {
                             } else {
                                 obj_cb.mark_disconnected_with_error(Some(msg.clone()));
                             }
-                            status_row_cb.set_title("Worker error");
-                            status_row_cb.set_subtitle(&msg);
-                            set_connection_badge(&status_badge_cb, "ERROR", "pg-pill-error");
-                            status_spinner_cb.stop();
-                            status_spinner_cb.set_visible(false);
+                            status_banner_cb.set_state(
+                                Some("pg-conn-banner-error"),
+                                "dialog-error-symbolic",
+                                "Worker error",
+                                "The background connection task failed unexpectedly.",
+                                "ERROR",
+                                "pg-pill-error",
+                                Some(&detail),
+                                false,
+                            );
                             test_btn_cb.set_sensitive(true);
                             connect_btn_cb.set_sensitive(true);
-                            obj_cb.imp().toast_overlay.add_toast(adw::Toast::new(&msg));
+                            obj_cb.imp().toast_overlay.add_toast(adw::Toast::new(
+                                "The background connection task failed unexpectedly.",
+                            ));
                         }
                     }
                 });

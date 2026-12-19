@@ -61,6 +61,23 @@ const PGWATCH_CSS: &str = r#"
     border: 1px solid alpha(@borders, 0.55);
     border-radius: 12px;
 }
+.pg-metric-title {
+    font-size: 0.86em;
+    font-weight: 500;
+}
+.pg-metric-value {
+    font-variant-numeric: tabular-nums;
+    font-weight: 700;
+}
+.pg-scan-progress trough {
+    min-height: 8px;
+    border-radius: 999px;
+    background-color: alpha(@view_fg_color, 0.12);
+}
+.pg-scan-progress progress {
+    min-height: 8px;
+    border-radius: 999px;
+}
 textview.pg-editor-view,
 textview.pg-editor-view text {
     font-family: monospace;
@@ -119,8 +136,12 @@ columnview row:hover {
 .pg-history-status {
     min-width: 78px;
 }
+.pg-history-count {
+    min-width: 44px;
+    font-family: "JetBrains Mono", monospace;
+}
 .pg-history-row row.header {
-    min-height: 58px;
+    min-height: 54px;
 }
 .pg-plan-progress trough {
     min-height: 6px;
@@ -236,6 +257,39 @@ paned.pg-workspace-paned > separator:hover {
 button.pg-run-btn {
     padding: 3px 12px;
     min-height: 28px;
+}
+
+/* Connection dialog status banner */
+.pg-conn-banner {
+    padding: 12px 14px;
+    border-radius: 10px;
+    border: 1px solid alpha(@borders, 0.7);
+    background-color: alpha(@view_fg_color, 0.04);
+    transition: background-color 150ms ease, border-color 150ms ease;
+}
+.pg-conn-banner-testing {
+    background-color: color-mix(in srgb, @accent_bg_color 10%, transparent);
+    border-color: color-mix(in srgb, @accent_color 35%, transparent);
+}
+.pg-conn-banner-success {
+    background-color: color-mix(in srgb, @success_bg_color 12%, transparent);
+    border-color: color-mix(in srgb, @success_color 40%, transparent);
+}
+.pg-conn-banner-warning {
+    background-color: color-mix(in srgb, @warning_bg_color 12%, transparent);
+    border-color: color-mix(in srgb, @warning_color 40%, transparent);
+}
+.pg-conn-banner-error {
+    background-color: color-mix(in srgb, @error_bg_color 12%, transparent);
+    border-color: color-mix(in srgb, @error_color 42%, transparent);
+}
+.pg-conn-detail-box {
+    padding: 8px 10px;
+    border-radius: 6px;
+    background-color: alpha(@window_bg_color, 0.55);
+    border: 1px solid alpha(@borders, 0.5);
+    font-family: "JetBrains Mono", monospace;
+    font-size: 0.85em;
 }
 "#;
 
