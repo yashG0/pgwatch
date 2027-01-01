@@ -39,6 +39,16 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.3.4" date="2027-01-01">
+      <description>
+        <p>
+          Polishes the About dialog with GNOME-standard links, release notes, system
+          diagnostics, license details, and technology acknowledgements. Adds GitHub
+          Actions CI, contributor guidelines, security policy, issue templates, and
+          cleaner repository layout.
+        </p>
+      </description>
+    </release>
     <release version="1.3.3" date="2026-12-19">
       <description>
         <p>

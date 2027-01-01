@@ -1,0 +1,18 @@
+name: Feature request
+description: Suggest an improvement or new capability for PgWatch
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow or PostgreSQL task would this improve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe how you envision this working within PgWatch's native GTK 4 / Libadwaita interface.
+    validations:
+      required: true

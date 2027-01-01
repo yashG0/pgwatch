@@ -445,17 +445,74 @@ impl PgwatchApplication {
     }
 
     fn show_about(&self) {
-        let window = self.active_window().unwrap();
+        let Some(window) = self.active_window() else {
+            return;
+        };
+
+        let debug_info = format!(
+            "PgWatch: {VERSION}\nGTK: {}.{}.{}\nLibadwaita: {}.{}.{}\nGtkSourceView: {}.{}.{}\nOS: {} ({})\nSession: {}\n",
+            gtk::major_version(),
+            gtk::minor_version(),
+            gtk::micro_version(),
+            adw::major_version(),
+            adw::minor_version(),
+            adw::micro_version(),
+            sourceview5::major_version(),
+            sourceview5::minor_version(),
+            sourceview5::micro_version(),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".to_string()),
+        );
+
+        let release_notes = concat!(
+            "<p>PgWatch 1.3.4 delivers a polished About dialog, repository hygiene updates, and CI automation.</p>",
+            "<ul>",
+            "<li>Expanded the About dialog with release notes, links, diagnostics, license details, and technology acknowledgements following GNOME conventions.</li>",
+            "<li>Added GitHub Actions CI for formatting, Clippy, unit tests, and Meson release builds.</li>",
+            "<li>Added contributor guidelines, security policy, issue templates, and editor formatting configuration.</li>",
+            "<li>Organized packaging metadata and planning docs out of the repository root.</li>",
+            "</ul>",
+        );
+
         let about = adw::AboutDialog::builder()
             .application_name("PgWatch")
             .application_icon("pgwatch-mark")
             .developer_name("Yash Gaurkar")
             .version(VERSION)
+            .website("https://github.com/yashG0/pgwatch")
+            .issue_url("https://github.com/yashG0/pgwatch/issues")
+            .support_url("https://github.com/yashG0/pgwatch/issues")
+            .comments(
+                "A native PostgreSQL workspace for GNOME. Explore schemas, write SQL, \
+                 inspect query plans, monitor sessions and locks, and review performance metrics.",
+            )
+            .license_type(gtk::License::Gpl30)
+            .copyright("© 2026–2027 Yash Gaurkar")
             .developers(vec!["Yash Gaurkar"])
+            .designers(vec!["Yash Gaurkar"])
             // Translators: Replace "translator-credits" with your name/username, and optionally an email or URL.
             .translator_credits(&gettext("translator-credits"))
-            .copyright("© 2026 Yash Gaurkar")
+            .release_notes_version(VERSION)
+            .release_notes(release_notes)
+            .debug_info(debug_info)
+            .debug_info_filename("pgwatch-debug-info.txt")
             .build();
+
+        about.add_link("Source Code", "https://github.com/yashG0/pgwatch");
+        about.add_link("Releases", "https://github.com/yashG0/pgwatch/releases");
+        about.add_acknowledgement_section(
+            Some("Built With"),
+            &[
+                "GTK 4",
+                "Libadwaita",
+                "GtkSourceView 5",
+                "tokio-postgres",
+                "sqlparser",
+                "Tokio",
+                "JetBrains Mono",
+            ],
+        );
 
         about.present(Some(&window));
     }

@@ -8,8 +8,8 @@
   <p>Explore databases, write SQL, inspect query plans, monitor sessions and locks, and understand PostgreSQL performance.</p>
 
   <p>
-    <img src="https://img.shields.io/badge/Version-1.3.3-blue" alt="Version 1.3.3" />
-    <img src="https://img.shields.io/badge/Rust-Edition%202024-orange?logo=rust" alt="Rust" />
+    <img src="https://img.shields.io/badge/Version-1.3.4-blue" alt="Version 1.3.4" />
+    <img src="https://img.shields.io/badge/Rust-Edition%202021-orange?logo=rust" alt="Rust" />
     <img src="https://img.shields.io/badge/PostgreSQL-tokio--postgres-336791?logo=postgresql&logoColor=white" alt="PostgreSQL" />
     <img src="https://img.shields.io/badge/GTK-4-4A86CF?logo=gtk" alt="GTK 4" />
     <img src="https://img.shields.io/badge/Libadwaita-GNOME-1C71D8?logo=gnome" alt="Libadwaita" />
@@ -213,27 +213,42 @@ flowchart TB
 ### Project Structure
 
 ```text
-PgWatch/
+pgwatch/
 ├── Cargo.toml
 ├── Cargo.lock
 ├── meson.build
+├── assets/images/
+├── build-aux/
+│   └── me.yashgaurkar.PgWatch.json
 ├── data/
 │   ├── icons/
+│   ├── me.yashgaurkar.PgWatch.desktop.in
+│   ├── me.yashgaurkar.PgWatch.gschema.xml
 │   ├── me.yashgaurkar.PgWatch.metainfo.xml.in
-│   └── me.yashgaurkar.PgWatch.gschema.xml
+│   └── me.yashgaurkar.PgWatch.service.in
+├── docs/
+│   ├── PgWatch_1.2.0_Roadmap.md
+│   └── PgWatch_Website_Plan.md
 ├── crates/
 │   └── pg-core/
 │       ├── Cargo.toml
-│       └── src/
-│           └── lib.rs
+│       └── src/lib.rs
 └── src/
     ├── main.rs
     ├── application.rs
     ├── window.rs
     ├── window.ui
+    ├── shortcuts-dialog.ui
+    ├── explain.rs
+    ├── format.rs
+    ├── results.rs
+    ├── secrets.rs
+    ├── sessions.rs
     ├── settings.rs
-    ├── config.rs
+    ├── sql_editor.rs
+    ├── styles.rs
     ├── fonts/
+    ├── icons/
     └── pgwatch.gresource.xml
 ```
 
