@@ -1455,11 +1455,11 @@ impl PgwatchWindow {
                     .unwrap_or_default();
                 let compact_summary = sql_preview(&entry.summary, 96);
                 let row = adw::ExpanderRow::builder()
+                    .use_markup(false)
                     .title(sql_preview(&entry.sql, 110))
                     .title_lines(1)
                     .subtitle(format!("{entry_time} · {compact_summary}{duration}"))
                     .subtitle_lines(1)
-                    .use_markup(false)
                     .build();
                 row.add_css_class("pg-history-row");
 
@@ -1560,6 +1560,7 @@ impl PgwatchWindow {
                 row.add_row(&sql_frame);
 
                 let last_run_row = adw::ActionRow::builder()
+                    .use_markup(false)
                     .title("Execution")
                     .subtitle(format!(
                         "{} {} · Last run {} at {entry_time}",
@@ -1567,17 +1568,16 @@ impl PgwatchWindow {
                         if entry.run_count == 1 { "time" } else { "times" },
                         format_date_dmy(entry_date)
                     ))
-                    .use_markup(false)
                     .activatable(false)
                     .build();
                 row.add_row(&last_run_row);
 
                 let summary_row = adw::ActionRow::builder()
+                    .use_markup(false)
                     .title("Result")
                     .subtitle(entry.summary.clone())
                     .subtitle_lines(0)
                     .subtitle_selectable(true)
-                    .use_markup(false)
                     .activatable(false)
                     .build();
                 row.add_row(&summary_row);
@@ -2807,7 +2807,7 @@ impl PgwatchWindow {
         page.add(&target_group);
 
         let auth_group = adw::PreferencesGroup::builder()
-            .title("Authentication & Session")
+            .title("Authentication &amp; Session")
             .build();
 
         let user_row = adw::EntryRow::builder()
