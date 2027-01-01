@@ -1,7 +1,7 @@
 {
     "id": "me.yashgaurkar.PgWatch",
     "runtime": "org.gnome.Platform",
-    "runtime-version": "50",
+    "runtime-version": "51",
     "sdk": "org.gnome.Sdk",
     "sdk-extensions": [
         "org.freedesktop.Sdk.Extension.rust-stable"
@@ -12,7 +12,8 @@
         "--share=ipc",
         "--device=dri",
         "--socket=fallback-x11",
-        "--socket=wayland"
+        "--socket=wayland",
+        "--talk-name=org.freedesktop.secrets"
     ],
     "build-options": {
         "append-path": "/usr/lib/sdk/rust-stable/bin",
@@ -41,7 +42,7 @@
                 {
                     "type": "git",
                     "url": "https://github.com/yashG0/pgwatch.git",
-                    "tag": "v1.3.0"
+                    "tag": "v1.3.4"
                 },
                 "cargo-sources.json"
             ]
