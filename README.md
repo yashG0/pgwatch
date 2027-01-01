@@ -4,7 +4,7 @@
   </p>
 
   <h1>PgWatch</h1>
-  <p><strong>A native PostgreSQL workspace for GNOME.</strong></p>
+  <p><strong>A native PostgreSQL workspace for Linux.</strong></p>
   <p>Explore databases, write SQL, inspect query plans, monitor sessions and locks, and understand PostgreSQL performance.</p>
 
   <p>
@@ -37,7 +37,7 @@
 
 It provides an integrated workspace for SQL development, database exploration, query analysis, session monitoring, and PostgreSQL performance insights.
 
-PgWatch is designed around GNOME conventions: a focused interface, native desktop integration, lightweight architecture, and clear presentation of database information.
+PgWatch is designed for the Linux desktop: a focused interface, native desktop integration, lightweight architecture, and clear presentation of database information.
 
 ---
 
@@ -129,7 +129,7 @@ Performance observations are diagnostic information, not guaranteed optimization
 - Separate query and monitoring connection lifecycles.
 - Sensitive values excluded from structured connection logs.
 
-### 9. Preferences & GNOME Integration
+### 9. Preferences & Linux Desktop Integration
 
 - Native GTK4 and Libadwaita interface.
 - Appearance preferences.
@@ -139,7 +139,7 @@ Performance observations are diagnostic information, not guaranteed optimization
 - Persisted application settings.
 - Keyboard shortcuts and shortcut reference.
 - Responsive navigation and workspace layout.
-- GNOME application launcher and desktop integration.
+- Desktop application launcher and native Linux integration.
 
 ---
 
@@ -298,7 +298,7 @@ After installation, launch PgWatch using:
 pgwatch
 ```
 
-Or search for **PgWatch** in GNOME Activities.
+Or search for **PgWatch** in your application launcher.
 
 ### Development Workflow
 
@@ -317,7 +317,7 @@ PgWatch is not intended to replicate the complexity of large database administra
 
 Its goals are:
 
-- Keep the interface native to GNOME.
+- Keep the interface native to Linux desktops using GTK4 and Libadwaita.
 - Make PostgreSQL information easy to inspect.
 - Keep query execution and monitoring independent.
 - Avoid unnecessary background database activity.

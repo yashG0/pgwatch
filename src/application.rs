@@ -484,7 +484,7 @@ impl PgwatchApplication {
             .issue_url("https://github.com/yashG0/pgwatch/issues")
             .support_url("https://github.com/yashG0/pgwatch/issues")
             .comments(
-                "A native PostgreSQL workspace for GNOME. Explore schemas, write SQL, \
+                "A native PostgreSQL workspace for Linux. Explore schemas, write SQL, \
                  inspect query plans, monitor sessions and locks, and review performance metrics.",
             )
             .license_type(gtk::License::Gpl30)
