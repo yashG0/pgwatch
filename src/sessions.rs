@@ -8,6 +8,7 @@
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use gtk::gdk;
+use gtk::gio;
 use gtk::glib;
 use pgwatch_core::ActiveSessionInfo;
 use sourceview5::prelude::BufferExt;
@@ -41,6 +42,7 @@ pub(crate) enum SessionColumn {
     WaitEvent,
     Locks,
     Query,
+    Actions,
 }
 
 impl SessionColumn {
@@ -54,6 +56,7 @@ impl SessionColumn {
             Self::WaitEvent => "Wait",
             Self::Locks => "Locks",
             Self::Query => "Query",
+            Self::Actions => "Actions",
         }
     }
 
@@ -67,6 +70,7 @@ impl SessionColumn {
             Self::WaitEvent => 168,
             Self::Locks => 86,
             Self::Query => -1,
+            Self::Actions => 78,
         }
     }
 
@@ -170,7 +174,11 @@ pub(crate) fn monitoring_success_status(session_count: usize, time: &str) -> Str
     format!("Monitoring available · {session_summary} · Last successful refresh at {time}")
 }
 
-pub(crate) fn monitoring_failure_status(prefix: &str, error: &str, last_success: Option<&str>) -> String {
+pub(crate) fn monitoring_failure_status(
+    prefix: &str,
+    error: &str,
+    last_success: Option<&str>,
+) -> String {
     let last_success = last_success
         .map(|time| format!("Showing data from last successful refresh at {time}"))
         .unwrap_or_else(|| "No successful refresh yet".into());
@@ -224,9 +232,12 @@ pub(crate) fn open_session_inspector_dialog(window: &PgwatchWindow, row: &Sessio
             }
             btn.set_label("Copied");
             if let Some(win) = win_weak.upgrade() {
-                win.imp()
-                    .toast_overlay
-                    .add_toast(adw::Toast::new("Copied session query"));
+                win.imp().toast_overlay.add_toast(
+                    adw::Toast::builder()
+                        .title("Copied session query")
+                        .timeout(2)
+                        .build(),
+                );
             }
         });
         header.pack_end(&copy_btn);
@@ -404,16 +415,12 @@ pub(crate) fn session_column_factory(column: SessionColumn) -> gtk::SignalListIt
             SessionColumn::Locks => {
                 let mut parts = Vec::new();
                 if !session.blocked_by_pids.is_empty() {
-                    let pids: Vec<String> = session
-                        .blocked_by_pids
-                        .iter()
-                        .map(i32::to_string)
-                        .collect();
+                    let pids: Vec<String> =
+                        session.blocked_by_pids.iter().map(i32::to_string).collect();
                     parts.push(format!("Wait: {}", pids.join(", ")));
                 }
                 if !row.blocking_pids.is_empty() {
-                    let pids: Vec<String> =
-                        row.blocking_pids.iter().map(i32::to_string).collect();
+                    let pids: Vec<String> = row.blocking_pids.iter().map(i32::to_string).collect();
                     parts.push(format!("Blocks: {}", pids.join(", ")));
                 }
                 if parts.is_empty() {
@@ -429,6 +436,7 @@ pub(crate) fn session_column_factory(column: SessionColumn) -> gtk::SignalListIt
                     (query.chars().count() > 160 || query.contains('\n')).then(|| query.clone());
                 (sql_preview(&query, 160), tooltip)
             }
+            SessionColumn::Actions => (String::new(), None),
         };
 
         let tooltip = tooltip.or_else(|| (text.len() > 80).then(|| text.clone()));
@@ -451,6 +459,151 @@ pub(crate) fn session_column_factory(column: SessionColumn) -> gtk::SignalListIt
     factory
 }
 
+pub(crate) fn session_actions_factory(window: &PgwatchWindow) -> gtk::SignalListItemFactory {
+    let factory = gtk::SignalListItemFactory::new();
+    let win_weak = window.downgrade();
+    factory.connect_setup(move |_, object| {
+        let Some(list_item) = object.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        row_box.set_halign(gtk::Align::Center);
+        row_box.set_valign(gtk::Align::Center);
+
+        let cancel_btn = gtk::Button::builder()
+            .icon_name("process-stop-symbolic")
+            .tooltip_text("Cancel Query (pg_cancel_backend)")
+            .build();
+        cancel_btn.add_css_class("flat");
+        cancel_btn.add_css_class("pg-session-action-btn");
+
+        let terminate_btn = gtk::Button::builder()
+            .icon_name("window-close-symbolic")
+            .tooltip_text("Terminate Session (pg_terminate_backend)")
+            .build();
+        terminate_btn.add_css_class("flat");
+        terminate_btn.add_css_class("error");
+        terminate_btn.add_css_class("pg-session-action-btn");
+
+        {
+            let win_weak = win_weak.clone();
+            let list_item_weak = list_item.downgrade();
+            cancel_btn.connect_clicked(move |_| {
+                let Some(win) = win_weak.upgrade() else {
+                    return;
+                };
+                let Some(item) = list_item_weak
+                    .upgrade()
+                    .and_then(|li| li.item())
+                    .and_downcast::<glib::BoxedAnyObject>()
+                else {
+                    return;
+                };
+                let pid = item.borrow::<SessionTableRow>().session.pid;
+                let Some(session) = win.imp().active_session.borrow().clone() else {
+                    return;
+                };
+                let win_cb = win.clone();
+                glib::spawn_future_local(async move {
+                    let res = gio::spawn_blocking(move || session.cancel_backend_blocking(pid)).await;
+                    let msg = match res {
+                        Ok(Ok(true)) => format!("Cancelled query on PID {pid}"),
+                        Ok(Ok(false)) => format!("PID {pid} had no active query to cancel"),
+                        Ok(Err(err)) => format!("Cancel failed for PID {pid}: {err}"),
+                        Err(_) => "Cancel request worker failed".to_string(),
+                    };
+                    win_cb.imp().toast_overlay.add_toast(
+                        adw::Toast::builder().title(&msg).timeout(2).build(),
+                    );
+                });
+            });
+        }
+
+        {
+            let win_weak = win_weak.clone();
+            let list_item_weak = list_item.downgrade();
+            terminate_btn.connect_clicked(move |_| {
+                let Some(win) = win_weak.upgrade() else {
+                    return;
+                };
+                let Some(item) = list_item_weak
+                    .upgrade()
+                    .and_then(|li| li.item())
+                    .and_downcast::<glib::BoxedAnyObject>()
+                else {
+                    return;
+                };
+                let row = item.borrow::<SessionTableRow>().clone();
+                let pid = row.session.pid;
+                let dialog = adw::AlertDialog::builder()
+                    .heading(format!("Terminate session PID {pid}?"))
+                    .body(format!(
+                        "This calls pg_terminate_backend({pid}) and closes the PostgreSQL connection for user '{}'. Uncommitted transactions will be rolled back.",
+                        row.session.user
+                    ))
+                    .build();
+                dialog.add_response("cancel", "Keep Session");
+                dialog.add_response("terminate", "Terminate");
+                dialog.set_response_appearance("terminate", adw::ResponseAppearance::Destructive);
+                dialog.set_default_response(Some("cancel"));
+                dialog.set_close_response("cancel");
+                let win_cb = win.clone();
+                dialog.connect_response(None, move |_, response| {
+                    if response != "terminate" {
+                        return;
+                    }
+                    let Some(session) = win_cb.imp().active_session.borrow().clone() else {
+                        return;
+                    };
+                    let win_after = win_cb.clone();
+                    glib::spawn_future_local(async move {
+                        let res =
+                            gio::spawn_blocking(move || session.terminate_backend_blocking(pid))
+                                .await;
+                        let msg = match res {
+                            Ok(Ok(true)) => format!("Terminated session PID {pid}"),
+                            Ok(Ok(false)) => format!("Session PID {pid} was already closed"),
+                            Ok(Err(err)) => format!("Terminate failed for PID {pid}: {err}"),
+                            Err(_) => "Terminate request worker failed".to_string(),
+                        };
+                        win_after.imp().toast_overlay.add_toast(
+                            adw::Toast::builder().title(&msg).timeout(2).build(),
+                        );
+                        win_after.refresh_sessions_now();
+                    });
+                });
+                dialog.present(Some(&win));
+            });
+        }
+
+        row_box.append(&cancel_btn);
+        row_box.append(&terminate_btn);
+        list_item.set_child(Some(&row_box));
+    });
+
+    factory.connect_bind(|_, object| {
+        let Some(list_item) = object.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let Some(row_box) = list_item.child().and_downcast::<gtk::Box>() else {
+            return;
+        };
+        let Some(cancel_btn) = row_box.first_child().and_downcast::<gtk::Button>() else {
+            return;
+        };
+        let Some(row) = list_item.item().and_downcast::<glib::BoxedAnyObject>() else {
+            return;
+        };
+        let row = row.borrow::<SessionTableRow>();
+        let is_active = matches!(
+            row.activity,
+            SessionActivity::Active | SessionActivity::Waiting | SessionActivity::Blocked
+        );
+        cancel_btn.set_sensitive(is_active);
+    });
+
+    factory
+}
 
 #[cfg(test)]
 mod tests {

@@ -341,6 +341,14 @@ pub struct DatabasePerformanceOverview {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZeroScanIndexInfo {
+    pub schema_name: String,
+    pub table_name: String,
+    pub index_name: String,
+    pub size_bytes: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveSessionInfo {
     pub pid: i32,
     pub database: String,
@@ -713,6 +721,93 @@ impl PgSession {
         })
     }
 
+    pub fn list_zero_scan_indexes_blocking(&self) -> Result<Vec<ZeroScanIndexInfo>, String> {
+        let monitor_connection = Arc::clone(&self.monitor_connection);
+        let mut cfg = self.connection_config.clone();
+        cfg.read_only = true;
+        let password = self.password.clone();
+        runtime()?.block_on(async move {
+            let mut monitor = monitor_connection.lock().await;
+            let connection_failed = monitor
+                .events
+                .as_ref()
+                .is_some_and(|events| events.has_changed().unwrap_or(true));
+            if monitor.client.is_none() || connection_failed {
+                monitor.client.take();
+                monitor.events.take();
+                let (client, events) =
+                    connect_postgres_with_events(&cfg, password.as_deref(), "monitoring")
+                        .await
+                        .map_err(|error| {
+                            format!(
+                                "{}: monitoring-only: connection unavailable: {error}",
+                                error.category()
+                            )
+                        })?;
+                monitor.client = Some(client);
+                monitor.events = Some(events);
+            }
+
+            let client = monitor
+                .client
+                .as_ref()
+                .expect("monitor client is connected");
+            let rows = client
+                .query(
+                    "SELECT
+                        schemaname,
+                        relname,
+                        indexrelname,
+                        pg_relation_size(indexrelid)::bigint
+                     FROM pg_stat_user_indexes
+                     WHERE idx_scan = 0
+                     ORDER BY pg_relation_size(indexrelid) DESC, schemaname, indexrelname",
+                    &[],
+                )
+                .await
+                .map_err(|error| {
+                    let error = PgCoreError::Postgres(error);
+                    format!(
+                        "{}: monitoring-only: zero-scan indexes query failed: {error}",
+                        error.category()
+                    )
+                })?;
+            Ok(rows
+                .into_iter()
+                .map(|row| ZeroScanIndexInfo {
+                    schema_name: row.get(0),
+                    table_name: row.get(1),
+                    index_name: row.get(2),
+                    size_bytes: row.get(3),
+                })
+                .collect())
+        })
+    }
+
+    pub fn cancel_backend_blocking(&self, pid: i32) -> Result<bool, String> {
+        let client = Arc::clone(&self.client);
+        runtime()?.block_on(async move {
+            let guard = client.lock().await;
+            let row = guard
+                .query_one("SELECT pg_cancel_backend($1)", &[&pid])
+                .await
+                .map_err(|error| PgCoreError::Postgres(error).classified_message())?;
+            Ok(row.get(0))
+        })
+    }
+
+    pub fn terminate_backend_blocking(&self, pid: i32) -> Result<bool, String> {
+        let client = Arc::clone(&self.client);
+        runtime()?.block_on(async move {
+            let guard = client.lock().await;
+            let row = guard
+                .query_one("SELECT pg_terminate_backend($1)", &[&pid])
+                .await
+                .map_err(|error| PgCoreError::Postgres(error).classified_message())?;
+            Ok(row.get(0))
+        })
+    }
+
     pub fn execute_text_query_blocking(&self, sql: &str) -> Result<TextResultSet, String> {
         self.execute_text_query_with_limit_blocking(sql, GRID_MAX_ROWS)
     }
@@ -734,12 +829,14 @@ impl PgSession {
         let client = Arc::clone(&self.client);
         let sql = sql.to_string();
         let max_rows = max_rows.clamp(1, GRID_MAX_ROWS);
-        runtime().map_err(PgExecutionError::from_message)?.block_on(async move {
-            let guard = client.lock().await;
-            execute_simple_text_query(&guard, &sql, max_rows)
-                .await
-                .map_err(PgExecutionError::from)
-        })
+        runtime()
+            .map_err(PgExecutionError::from_message)?
+            .block_on(async move {
+                let guard = client.lock().await;
+                execute_simple_text_query(&guard, &sql, max_rows)
+                    .await
+                    .map_err(PgExecutionError::from)
+            })
     }
 
     /// Runs EXPLAIN on a separate connection so it cannot change the user's transaction.
@@ -757,19 +854,21 @@ impl PgSession {
         let explain_lock = Arc::clone(&self.explain_lock);
         let explain_cancel_token = Arc::clone(&self.explain_cancel_token);
         let sql = sql.to_string();
-        runtime().map_err(PgExecutionError::from_message)?.block_on(async move {
-            let _guard = explain_lock.lock().await;
-            let client = connect_postgres(&cfg, password.as_deref())
-                .await
-                .map_err(PgExecutionError::from)?;
-            *explain_cancel_token.lock().await = Some(client.cancel_token());
+        runtime()
+            .map_err(PgExecutionError::from_message)?
+            .block_on(async move {
+                let _guard = explain_lock.lock().await;
+                let client = connect_postgres(&cfg, password.as_deref())
+                    .await
+                    .map_err(PgExecutionError::from)?;
+                *explain_cancel_token.lock().await = Some(client.cancel_token());
 
-            let result = run_explain_analyze(&client, &sql)
-                .await
-                .map_err(PgExecutionError::from);
-            *explain_cancel_token.lock().await = None;
-            result
-        })
+                let result = run_explain_analyze(&client, &sql)
+                    .await
+                    .map_err(PgExecutionError::from);
+                *explain_cancel_token.lock().await = None;
+                result
+            })
     }
 
     pub fn fetch_active_sessions_blocking(&self) -> Result<Vec<ActiveSessionInfo>, String> {
@@ -1608,8 +1707,7 @@ pub fn classify_statement_risk(sql: &str) -> StatementRisk {
                 let has_word = |target: &str| {
                     tokens.iter().any(|token| match token {
                         Token::Word(word) => {
-                            word.quote_style.is_none()
-                                && word.value.eq_ignore_ascii_case(target)
+                            word.quote_style.is_none() && word.value.eq_ignore_ascii_case(target)
                         }
                         _ => false,
                     })
@@ -1764,7 +1862,8 @@ fn cell_to_json_value(cell: &Option<String>) -> serde_json::Value {
             if (trimmed.starts_with('{') || trimmed.starts_with('['))
                 && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
             {
-                serde_json::from_str(trimmed).unwrap_or_else(|_| serde_json::Value::String(s.clone()))
+                serde_json::from_str(trimmed)
+                    .unwrap_or_else(|_| serde_json::Value::String(s.clone()))
             } else {
                 serde_json::Value::String(s.clone())
             }
@@ -2247,11 +2346,7 @@ mod tests {
 
         let grid = TextResultSet {
             columns: vec!["id".into(), "meta".into(), "note".into()],
-            rows: vec![vec![
-                Some("1".into()),
-                Some(r#"{"ok":true}"#.into()),
-                None,
-            ]],
+            rows: vec![vec![Some("1".into()), Some(r#"{"ok":true}"#.into()), None]],
             command_rows: None,
             truncated: false,
         };

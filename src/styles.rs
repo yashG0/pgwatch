@@ -163,6 +163,37 @@ columnview row:selected {
     opacity: 0.55;
     font-style: italic;
 }
+.pg-null-pill {
+    padding: 1px 7px;
+    margin: 4px 10px;
+    border-radius: 999px;
+    font-size: 0.78em;
+    font-style: italic;
+    font-weight: 500;
+    background-color: alpha(@view_fg_color, 0.08);
+    color: alpha(@view_fg_color, 0.58);
+}
+.pg-cell-inspector {
+    background-color: @view_bg_color;
+    border-left: 1px solid @borders;
+}
+.pg-scratchpad-tabbar {
+    background: transparent;
+    border-bottom: 1px solid alpha(@borders, 0.6);
+}
+.pg-metric-card-interactive {
+    transition: background-color 140ms ease, border-color 140ms ease;
+}
+.pg-metric-card-interactive:hover {
+    background-color: color-mix(in srgb, @accent_bg_color 9%, transparent);
+    border-color: color-mix(in srgb, @accent_color 45%, transparent);
+}
+button.pg-session-action-btn {
+    min-width: 26px;
+    min-height: 26px;
+    padding: 2px;
+    border-radius: 6px;
+}
 .pg-bool-badge {
     color: @accent_color;
     font-weight: 600;
@@ -306,4 +337,3 @@ pub(crate) fn install_css() {
         }
     });
 }
-

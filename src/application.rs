@@ -243,11 +243,8 @@ impl PgwatchApplication {
             }
         });
 
-        let line_height_row = adw::SpinRow::with_range(
-            MIN_EDITOR_LINE_HEIGHT,
-            MAX_EDITOR_LINE_HEIGHT,
-            0.1,
-        );
+        let line_height_row =
+            adw::SpinRow::with_range(MIN_EDITOR_LINE_HEIGHT, MAX_EDITOR_LINE_HEIGHT, 0.1);
         line_height_row.set_digits(1);
         line_height_row.set_title("Line height");
         line_height_row.set_subtitle("Vertical line spacing multiplier (default: 1.2)");

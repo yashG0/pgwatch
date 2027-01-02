@@ -26,20 +26,20 @@ use std::time::{Duration, Instant};
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use gtk::{gdk, gio, glib};
-use sourceview5::prelude::{BufferExt, ViewExt};
 use pgwatch_core::{
     classify_statement_risk, redact_sensitive_sql, split_sql_statements, ActiveSessionInfo,
     ColumnInfo, ConstraintInfo, DatabasePerformanceOverview, IndexInfo, PgConnectionConfig,
-    PgSession, RelationInfo, SslMode, StatementRisk, TextResultSet, INSPECTOR_PREVIEW_LIMIT,
+    PgSession, RelationInfo, SslMode, StatementRisk, TextResultSet, ZeroScanIndexInfo,
+    INSPECTOR_PREVIEW_LIMIT,
 };
+use sourceview5::prelude::{BufferExt, ViewExt};
 
 use crate::secrets;
-use crate::settings::{forget_saved_password, load_settings, persist_connection};
+use crate::settings::{all_profiles, forget_saved_password, load_settings, persist_connection};
 use crate::sql_editor::{attach_sql_editor, SqlCompletionCatalog, SqlEditorController};
 
 const MAX_SIDEBAR_RENDER_ROWS: usize = 150;
 const MAX_HISTORY_ITEMS: usize = 250;
-
 
 use crate::explain::{build_plan_table, count_plan_nodes};
 use crate::format::{
@@ -56,8 +56,8 @@ use crate::results::{
 };
 use crate::sessions::{
     build_session_table_rows, monitoring_failure_status, monitoring_refreshing_status,
-    monitoring_success_status, open_session_inspector_dialog, session_activity_label,
-    session_column_factory, SessionColumn, SessionTableRow,
+    monitoring_success_status, open_session_inspector_dialog, session_actions_factory,
+    session_activity_label, session_column_factory, SessionColumn, SessionTableRow,
 };
 use crate::styles::install_css;
 
@@ -255,10 +255,18 @@ fn set_connection_dialog_busy(
     dialog.set_can_close(!busy);
 }
 
+pub(crate) struct ScratchpadTab {
+    page: adw::TabPage,
+    sql: String,
+    cursor_offset: i32,
+    status_pill: Option<(String, String)>,
+    result_child: Option<gtk::Widget>,
+    has_results: bool,
+}
+
 fn connection_dialog_content_height(window_height: i32) -> i32 {
     window_height.saturating_sub(80).clamp(240, 640)
 }
-
 
 mod imp {
     use super::*;
@@ -301,7 +309,7 @@ mod imp {
         #[template_child]
         pub database_sidebar: TemplateChild<gtk::Box>,
         #[template_child]
-        pub connection_status_button: TemplateChild<gtk::Button>,
+        pub connection_status_button: TemplateChild<gtk::MenuButton>,
         #[template_child]
         pub connection_status_icon: TemplateChild<gtk::Image>,
         #[template_child]
@@ -326,6 +334,12 @@ mod imp {
         pub empty_connect_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub workspace_stack: TemplateChild<adw::ViewStack>,
+        #[template_child]
+        pub sql_tab_bar: TemplateChild<adw::TabBar>,
+        #[template_child]
+        pub sql_tab_view: TemplateChild<adw::TabView>,
+        #[template_child]
+        pub new_sql_tab_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub run_sql_button: TemplateChild<gtk::Button>,
         #[template_child]
@@ -448,6 +462,12 @@ mod imp {
         pub initial_split_applied: Cell<bool>,
         pub syncing_nav: Cell<bool>,
         pub sidebar_saved_width: Cell<i32>,
+        pub(super) scratchpad_tabs: RefCell<Vec<ScratchpadTab>>,
+        pub active_scratchpad_idx: Cell<Option<usize>>,
+        pub next_scratchpad_id: Cell<u64>,
+        pub sql_has_results: Cell<bool>,
+        pub syncing_scratchpad: Cell<bool>,
+        pub split_anim_timer: RefCell<Option<glib::SourceId>>,
     }
 
     impl Default for PgwatchWindow {
@@ -485,6 +505,9 @@ mod imp {
                 workspace_stack: TemplateChild::default(),
                 inspector_empty_state: TemplateChild::default(),
                 inspector_header: TemplateChild::default(),
+                sql_tab_bar: TemplateChild::default(),
+                sql_tab_view: TemplateChild::default(),
+                new_sql_tab_button: TemplateChild::default(),
                 run_sql_button: TemplateChild::default(),
                 sql_more_button: TemplateChild::default(),
                 explain_sql_button: TemplateChild::default(),
@@ -567,6 +590,12 @@ mod imp {
                 initial_split_applied: Cell::new(false),
                 syncing_nav: Cell::new(false),
                 sidebar_saved_width: Cell::new(crate::settings::DEFAULT_SIDEBAR_WIDTH),
+                scratchpad_tabs: RefCell::new(Vec::new()),
+                active_scratchpad_idx: Cell::new(None),
+                next_scratchpad_id: Cell::new(1),
+                sql_has_results: Cell::new(false),
+                syncing_scratchpad: Cell::new(false),
+                split_anim_timer: RefCell::new(None),
             }
         }
     }
@@ -674,9 +703,8 @@ mod imp {
                 glib::Propagation::Proceed,
                 move |_, key, _, state| {
                     if state.contains(gdk::ModifierType::CONTROL_MASK)
-                        && !state.intersects(
-                            gdk::ModifierType::ALT_MASK | gdk::ModifierType::SHIFT_MASK,
-                        )
+                        && !state
+                            .intersects(gdk::ModifierType::ALT_MASK | gdk::ModifierType::SHIFT_MASK)
                         && matches!(key, gdk::Key::b | gdk::Key::B)
                         && obj.imp().is_connected.get()
                     {
@@ -684,10 +712,86 @@ mod imp {
                         obj.apply_sidebar_state(next, true);
                         return glib::Propagation::Stop;
                     }
+                    if state.contains(gdk::ModifierType::CONTROL_MASK)
+                        && !state
+                            .intersects(gdk::ModifierType::ALT_MASK | gdk::ModifierType::SHIFT_MASK)
+                        && matches!(key, gdk::Key::t | gdk::Key::T)
+                        && obj.imp().is_connected.get()
+                    {
+                        obj.imp().workspace_stack.set_visible_child_name("sql");
+                        obj.open_new_scratchpad_tab(None);
+                        return glib::Propagation::Stop;
+                    }
+                    if state.contains(gdk::ModifierType::CONTROL_MASK)
+                        && !state
+                            .intersects(gdk::ModifierType::ALT_MASK | gdk::ModifierType::SHIFT_MASK)
+                        && matches!(key, gdk::Key::w | gdk::Key::W)
+                        && obj.imp().is_connected.get()
+                        && obj.imp().workspace_stack.visible_child_name().as_deref() == Some("sql")
+                    {
+                        obj.close_active_scratchpad_tab();
+                        return glib::Propagation::Stop;
+                    }
                     glib::Propagation::Proceed
                 }
             ));
             obj.add_controller(win_key_ctrl);
+
+            // Ctrl+1..Ctrl+5 workspace switching via GtkShortcutController.
+            let nav_shortcuts = gtk::ShortcutController::new();
+            nav_shortcuts.set_scope(gtk::ShortcutScope::Local);
+            for (accel, page_name) in [
+                ("<Primary>1", "sql"),
+                ("<Primary>2", "inspector"),
+                ("<Primary>3", "sessions"),
+                ("<Primary>4", "performance"),
+                ("<Primary>5", "history"),
+            ] {
+                let target_page = page_name.to_string();
+                let obj_for_sc = obj.clone();
+                let action = gtk::CallbackAction::new(move |_, _| {
+                    if obj_for_sc.imp().is_connected.get() {
+                        obj_for_sc
+                            .imp()
+                            .workspace_stack
+                            .set_visible_child_name(&target_page);
+                        return glib::Propagation::Stop;
+                    }
+                    glib::Propagation::Proceed
+                });
+                let trigger = gtk::ShortcutTrigger::parse_string(accel);
+                nav_shortcuts.add_shortcut(gtk::Shortcut::new(trigger, Some(action)));
+            }
+            obj.add_controller(nav_shortcuts);
+
+            // Initialize multi-query scratchpad tabs.
+            obj.open_new_scratchpad_tab(None);
+            self.new_sql_tab_button.connect_clicked(glib::clone!(
+                #[weak]
+                obj,
+                move |_| {
+                    obj.open_new_scratchpad_tab(None);
+                }
+            ));
+            self.sql_tab_view.connect_selected_page_notify(glib::clone!(
+                #[weak]
+                obj,
+                move |view| {
+                    if obj.imp().syncing_scratchpad.get() {
+                        return;
+                    }
+                    if let Some(page) = view.selected_page() {
+                        obj.switch_to_scratchpad_page(&page);
+                    }
+                }
+            ));
+            self.sql_tab_view.connect_close_page(glib::clone!(
+                #[weak]
+                obj,
+                #[upgrade_or]
+                glib::Propagation::Stop,
+                move |_, page| obj.handle_close_scratchpad_page(page)
+            ));
 
             // Wire top tab buttons and left Activity Rail buttons to workspace_stack.
             let nav_pairs: [(&gtk::ToggleButton, &gtk::ToggleButton, &str); 5] = [
@@ -798,18 +902,10 @@ mod imp {
                         let handle = gio::spawn_blocking(move || session.cancel_query_blocking());
                         match handle.await {
                             Ok(Ok(())) => {
-                                obj_cb
-                                    .imp()
-                                    .toast_overlay
-                                    .add_toast(adw::Toast::new("Cancellation requested"));
+                                obj_cb.show_toast("Cancellation requested");
                             }
                             Ok(Err(err)) => {
-                                obj_cb
-                                    .imp()
-                                    .toast_overlay
-                                    .add_toast(adw::Toast::new(&format!(
-                                        "Cancellation failed: {err}"
-                                    )));
+                                obj_cb.show_toast(&format!("Cancellation failed: {err}"));
                             }
                             Err(_) => {}
                         }
@@ -845,14 +941,6 @@ mod imp {
                 obj,
                 move |paned| {
                     obj.schedule_initial_split(paned);
-                }
-            ));
-
-            self.connection_status_button.connect_clicked(glib::clone!(
-                #[weak]
-                obj,
-                move |_| {
-                    obj.open_connection_dialog();
                 }
             ));
 
@@ -1049,9 +1137,7 @@ mod imp {
                                     obj.imp().history_search_entry.set_text("");
                                     obj.imp().history_status_filter.set_selected(0);
                                     obj.render_history();
-                                    obj.imp()
-                                        .toast_overlay
-                                        .add_toast(adw::Toast::new("Query history cleared"));
+                                    obj.show_toast("Query history cleared");
                                 }
                             }
                         ),
@@ -1078,28 +1164,28 @@ mod imp {
                     #[weak]
                     obj,
                     move |stack| {
-                    obj.sync_workspace_nav(stack.visible_child_name().as_deref());
-                    match stack.visible_child_name().as_deref() {
-                        Some("sql") => {
-                            let paned = obj.imp().sql_output_paned.get();
-                            obj.schedule_initial_split(&paned);
-                        }
-                        Some("inspector") => {
-                            obj.update_preview_scroller_height();
-                        }
-                        Some("sessions") => {
-                            obj.refresh_sessions_async();
-                            if obj.imp().auto_refresh_sessions_toggle.is_active() {
-                                obj.start_session_auto_refresh_timer();
+                        obj.sync_workspace_nav(stack.visible_child_name().as_deref());
+                        match stack.visible_child_name().as_deref() {
+                            Some("sql") => {
+                                let paned = obj.imp().sql_output_paned.get();
+                                obj.schedule_initial_split(&paned);
                             }
+                            Some("inspector") => {
+                                obj.update_preview_scroller_height();
+                            }
+                            Some("sessions") => {
+                                obj.refresh_sessions_async();
+                                if obj.imp().auto_refresh_sessions_toggle.is_active() {
+                                    obj.start_session_auto_refresh_timer();
+                                }
+                            }
+                            Some("performance") => obj.refresh_performance_async(),
+                            Some("history") => {
+                                obj.render_history();
+                            }
+                            _ => obj.stop_session_auto_refresh_timer(),
                         }
-                        Some("performance") => obj.refresh_performance_async(),
-                        Some("history") => {
-                            obj.render_history();
-                        }
-                        _ => obj.stop_session_auto_refresh_timer(),
                     }
-                }
                 ));
         }
 
@@ -1108,6 +1194,9 @@ mod imp {
                 id.remove();
             }
             if let Some(id) = self.search_debounce_timer.borrow_mut().take() {
+                id.remove();
+            }
+            if let Some(id) = self.split_anim_timer.borrow_mut().take() {
                 id.remove();
             }
             *self.active_session.borrow_mut() = None;
@@ -1135,11 +1224,7 @@ impl PgwatchWindow {
                 .expect("valid compact window breakpoint"),
         );
         let hide_tabs = false.to_value();
-        compact.add_setter(
-            &*self.imp().workspace_tab_bar,
-            "visible",
-            Some(&hide_tabs),
-        );
+        compact.add_setter(&*self.imp().workspace_tab_bar, "visible", Some(&hide_tabs));
         self.add_breakpoint(compact);
 
         let narrow = adw::Breakpoint::new(
@@ -1165,6 +1250,243 @@ impl PgwatchWindow {
         glib::Object::builder()
             .property("application", application)
             .build()
+    }
+
+    fn show_toast(&self, msg: &str) {
+        self.imp()
+            .toast_overlay
+            .add_toast(adw::Toast::builder().title(msg).timeout(2).build());
+    }
+
+    fn open_new_scratchpad_tab(&self, initial_sql: Option<&str>) {
+        let imp = self.imp();
+        self.snapshot_active_scratchpad();
+
+        let id = imp.next_scratchpad_id.get();
+        imp.next_scratchpad_id.set(id + 1);
+        let title = format!("Query {id}");
+        let placeholder = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let page = imp.sql_tab_view.append(&placeholder);
+        page.set_title(&title);
+
+        let sql = initial_sql.unwrap_or("").to_string();
+        let tab = ScratchpadTab {
+            page: page.clone(),
+            sql: sql.clone(),
+            cursor_offset: sql.chars().count() as i32,
+            status_pill: None,
+            result_child: None,
+            has_results: false,
+        };
+        let new_idx = {
+            let mut tabs = imp.scratchpad_tabs.borrow_mut();
+            tabs.push(tab);
+            tabs.len() - 1
+        };
+
+        imp.syncing_scratchpad.set(true);
+        imp.sql_tab_view.set_selected_page(&page);
+        imp.syncing_scratchpad.set(false);
+        self.restore_scratchpad_at(new_idx);
+    }
+
+    fn snapshot_active_scratchpad(&self) {
+        let imp = self.imp();
+        let Some(active_idx) = imp.active_scratchpad_idx.get() else {
+            return;
+        };
+        let buf = imp.sql_text_view.buffer();
+        let (start, end) = buf.bounds();
+        let sql = buf.text(&start, &end, false).to_string();
+        let cursor_offset = buf.iter_at_mark(&buf.get_insert()).offset();
+
+        let status_pill = if imp.query_status_pill.is_visible() {
+            let text = imp.query_status_pill.text().to_string();
+            let class = [
+                "pg-pill-success",
+                "pg-pill-warning",
+                "pg-pill-error",
+                "pg-pill-accent",
+            ]
+            .into_iter()
+            .find(|c| imp.query_status_pill.has_css_class(c))
+            .unwrap_or("pg-pill-accent")
+            .to_string();
+            Some((text, class))
+        } else {
+            None
+        };
+
+        let result_child = imp.query_result_scroller.child();
+        if result_child.is_some() {
+            imp.query_result_scroller.set_child(None::<&gtk::Widget>);
+        }
+        let has_results = imp.sql_has_results.get();
+
+        if let Some(tab) = imp.scratchpad_tabs.borrow_mut().get_mut(active_idx) {
+            tab.sql = sql;
+            tab.cursor_offset = cursor_offset;
+            tab.status_pill = status_pill;
+            tab.result_child = result_child;
+            tab.has_results = has_results;
+        }
+    }
+
+    fn restore_scratchpad_at(&self, idx: usize) {
+        let imp = self.imp();
+        let snapshot = {
+            let mut tabs = imp.scratchpad_tabs.borrow_mut();
+            let Some(tab) = tabs.get_mut(idx) else {
+                return;
+            };
+            (
+                tab.sql.clone(),
+                tab.cursor_offset,
+                tab.status_pill.clone(),
+                tab.result_child.take(),
+                tab.has_results,
+            )
+        };
+        imp.active_scratchpad_idx.set(Some(idx));
+
+        let (sql, cursor_offset, status_pill, result_child, has_results) = snapshot;
+        self.replace_editor_text(&sql);
+        let buf = imp.sql_text_view.buffer();
+        let iter = buf.iter_at_offset(cursor_offset.clamp(0, buf.char_count()));
+        buf.place_cursor(&iter);
+
+        match status_pill {
+            Some((text, class)) => self.set_status_pill(&text, &class),
+            None => imp.query_status_pill.set_visible(false),
+        }
+
+        if let Some(child) = result_child {
+            imp.query_result_scroller.set_child(Some(&child));
+        } else {
+            self.show_empty_result_state();
+        }
+        imp.sql_has_results.set(has_results);
+        self.animate_sql_split(if has_results { 0.40 } else { 0.75 });
+    }
+
+    fn switch_to_scratchpad_page(&self, page: &adw::TabPage) {
+        let target_idx = self
+            .imp()
+            .scratchpad_tabs
+            .borrow()
+            .iter()
+            .position(|t| t.page == *page);
+        let Some(idx) = target_idx else {
+            return;
+        };
+        if self.imp().active_scratchpad_idx.get() == Some(idx) {
+            return;
+        }
+        self.snapshot_active_scratchpad();
+        self.restore_scratchpad_at(idx);
+    }
+
+    fn handle_close_scratchpad_page(&self, page: &adw::TabPage) -> glib::Propagation {
+        let imp = self.imp();
+        let tab_count = imp.scratchpad_tabs.borrow().len();
+        if tab_count <= 1 {
+            // Keep at least one scratchpad tab open; clear it instead.
+            self.replace_editor_text("");
+            self.show_empty_result_state();
+            imp.query_status_pill.set_visible(false);
+            imp.sql_tab_view.close_page_finish(page, false);
+            return glib::Propagation::Stop;
+        }
+
+        let pos = imp
+            .scratchpad_tabs
+            .borrow()
+            .iter()
+            .position(|t| t.page == *page);
+        let Some(idx) = pos else {
+            imp.sql_tab_view.close_page_finish(page, true);
+            return glib::Propagation::Stop;
+        };
+
+        let was_active = imp.active_scratchpad_idx.get() == Some(idx);
+        if was_active {
+            imp.query_result_scroller.set_child(None::<&gtk::Widget>);
+        }
+        imp.scratchpad_tabs.borrow_mut().remove(idx);
+        imp.syncing_scratchpad.set(true);
+        imp.sql_tab_view.close_page_finish(page, true);
+        imp.syncing_scratchpad.set(false);
+
+        let next_len = imp.scratchpad_tabs.borrow().len();
+        let next_active = if was_active {
+            idx.min(next_len.saturating_sub(1))
+        } else {
+            imp.active_scratchpad_idx
+                .get()
+                .map(|cur| if cur > idx { cur - 1 } else { cur })
+                .unwrap_or(0)
+        };
+        imp.active_scratchpad_idx.set(None);
+        if let Some(next_page) = imp
+            .scratchpad_tabs
+            .borrow()
+            .get(next_active)
+            .map(|t| t.page.clone())
+        {
+            imp.syncing_scratchpad.set(true);
+            imp.sql_tab_view.set_selected_page(&next_page);
+            imp.syncing_scratchpad.set(false);
+        }
+        if was_active {
+            self.restore_scratchpad_at(next_active);
+        } else {
+            imp.active_scratchpad_idx.set(Some(next_active));
+        }
+        glib::Propagation::Stop
+    }
+
+    fn close_active_scratchpad_tab(&self) {
+        let page = self.imp().sql_tab_view.selected_page();
+        if let Some(page) = page {
+            self.imp().sql_tab_view.close_page(&page);
+        }
+    }
+
+    fn animate_sql_split(&self, editor_fraction: f64) {
+        let imp = self.imp();
+        if let Some(id) = imp.split_anim_timer.borrow_mut().take() {
+            id.remove();
+        }
+        let paned = imp.sql_output_paned.get();
+        let h = paned.height();
+        if h <= 140 {
+            return;
+        }
+        let target = ((h as f64) * editor_fraction.clamp(0.25, 0.85)).round() as i32;
+        let start = paned.position();
+        if (target - start).abs() < 6 {
+            paned.set_position(target);
+            return;
+        }
+        let steps = 10_i32;
+        let step = Cell::new(0_i32);
+        let obj = self.clone();
+        let id = glib::timeout_add_local(Duration::from_millis(16), move || {
+            let s = step.get() + 1;
+            step.set(s);
+            let t = (s as f64 / steps as f64).clamp(0.0, 1.0);
+            // Smooth cubic ease-out
+            let eased = 1.0 - (1.0 - t).powi(3);
+            let pos = start + (((target - start) as f64) * eased).round() as i32;
+            obj.imp().sql_output_paned.set_position(pos);
+            if s >= steps {
+                obj.imp().split_anim_timer.borrow_mut().take();
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+        *imp.split_anim_timer.borrow_mut() = Some(id);
     }
 
     fn apply_sidebar_state(&self, open: bool, persist: bool) {
@@ -1229,26 +1551,33 @@ impl PgwatchWindow {
     }
 
     fn show_empty_result_state(&self) {
-        let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
         content.set_halign(gtk::Align::Center);
         content.set_valign(gtk::Align::Center);
         content.set_hexpand(true);
         content.set_vexpand(true);
+        content.set_margin_top(16);
+        content.set_margin_bottom(16);
 
         let title = gtk::Label::new(Some("Ready to Run SQL"));
-        title.add_css_class("title-3");
+        title.add_css_class("heading");
         content.append(&title);
 
         let description = gtk::Label::new(Some(
-            "Write a query above and press Run Query (Ctrl+Enter), or click ▶ on any table in the sidebar.",
+            "Write a query above and press Run (Ctrl+Enter), or click ▶ on any table in the sidebar.",
         ));
         description.set_wrap(true);
         description.set_justify(gtk::Justification::Center);
         description.set_max_width_chars(64);
         description.add_css_class("dim-label");
+        description.add_css_class("caption");
         content.append(&description);
 
+        self.imp().sql_has_results.set(false);
         self.imp().query_result_scroller.set_child(Some(&content));
+        if self.imp().initial_split_applied.get() {
+            self.animate_sql_split(0.75);
+        }
     }
 
     fn show_query_cancelled_state(&self) {
@@ -1368,9 +1697,8 @@ impl PgwatchWindow {
         let matching_runs: u32 = matching_entries.iter().map(|e| e.run_count).sum();
 
         if entries.is_empty() {
-            imp.history_summary_label.set_text(
-                "This session only · Repeated queries are grouped with run counts.",
-            );
+            imp.history_summary_label
+                .set_text("This session only · Repeated queries are grouped with run counts.");
         } else if matching_entries.len() == entries.len() {
             imp.history_summary_label.set_text(&format!(
                 "This session · {} unique queries · {} total runs",
@@ -1492,9 +1820,7 @@ impl PgwatchWindow {
                 copy_button.connect_clicked(move |_| {
                     if let Some(display) = gdk::Display::default() {
                         display.clipboard().set_text(&sql_to_copy);
-                        obj.imp()
-                            .toast_overlay
-                            .add_toast(adw::Toast::new("Redacted query copied"));
+                        obj.show_toast("Redacted query copied");
                     } else {
                         obj.imp()
                             .toast_overlay
@@ -1565,7 +1891,11 @@ impl PgwatchWindow {
                     .subtitle(format!(
                         "{} {} · Last run {} at {entry_time}",
                         entry.run_count,
-                        if entry.run_count == 1 { "time" } else { "times" },
+                        if entry.run_count == 1 {
+                            "time"
+                        } else {
+                            "times"
+                        },
                         format_date_dmy(entry_date)
                     ))
                     .activatable(false)
@@ -1603,7 +1933,12 @@ impl PgwatchWindow {
             let h = paned_clone.height();
             if h > 100 {
                 obj.imp().initial_split_applied.set(true);
-                let editor_px = ((h as f64) * 0.48).round() as i32;
+                let frac = if obj.imp().sql_has_results.get() {
+                    0.40
+                } else {
+                    0.75
+                };
+                let editor_px = ((h as f64) * frac).round() as i32;
                 paned_clone.set_position(editor_px);
             }
         });
@@ -1690,56 +2025,65 @@ impl PgwatchWindow {
             SessionColumn::WaitEvent,
             SessionColumn::Locks,
             SessionColumn::Query,
+            SessionColumn::Actions,
         ] {
-            let factory = session_column_factory(column_kind);
+            let factory = if matches!(column_kind, SessionColumn::Actions) {
+                session_actions_factory(self)
+            } else {
+                session_column_factory(column_kind)
+            };
             let column = gtk::ColumnViewColumn::new(Some(column_kind.title()), Some(factory));
             if column_kind.width() > 0 {
                 column.set_fixed_width(column_kind.width());
             }
-            column.set_resizable(true);
+            column.set_resizable(!matches!(column_kind, SessionColumn::Actions));
             column.set_expand(matches!(column_kind, SessionColumn::Query));
 
-            let sorter = gtk::CustomSorter::new(move |a, b| {
-                let Some(a_box) = a.downcast_ref::<glib::BoxedAnyObject>() else {
-                    return gtk::Ordering::Equal;
-                };
-                let Some(b_box) = b.downcast_ref::<glib::BoxedAnyObject>() else {
-                    return gtk::Ordering::Equal;
-                };
-                let a_row = a_box.borrow::<SessionTableRow>();
-                let b_row = b_box.borrow::<SessionTableRow>();
-                let ord = match column_kind {
-                    SessionColumn::Pid => a_row.session.pid.cmp(&b_row.session.pid),
-                    SessionColumn::State => session_activity_label(&a_row)
-                        .cmp(&session_activity_label(&b_row)),
-                    SessionColumn::User => a_row.session.user.cmp(&b_row.session.user),
-                    SessionColumn::Database => {
-                        a_row.session.database.cmp(&b_row.session.database)
-                    }
-                    SessionColumn::Duration => a_row
-                        .session
-                        .duration_ms
-                        .unwrap_or(-1)
-                        .cmp(&b_row.session.duration_ms.unwrap_or(-1)),
-                    SessionColumn::WaitEvent => a_row
-                        .session
-                        .wait_event
-                        .as_deref()
-                        .unwrap_or("")
-                        .cmp(b_row.session.wait_event.as_deref().unwrap_or("")),
-                    SessionColumn::Locks => (a_row.session.blocked_by_pids.len()
-                        + a_row.blocking_pids.len())
-                    .cmp(&(b_row.session.blocked_by_pids.len() + b_row.blocking_pids.len())),
-                    SessionColumn::Query => a_row
-                        .session
-                        .query
-                        .as_deref()
-                        .unwrap_or("")
-                        .cmp(b_row.session.query.as_deref().unwrap_or("")),
-                };
-                ord.into()
-            });
-            column.set_sorter(Some(&sorter));
+            if !matches!(column_kind, SessionColumn::Actions) {
+                let sorter = gtk::CustomSorter::new(move |a, b| {
+                    let Some(a_box) = a.downcast_ref::<glib::BoxedAnyObject>() else {
+                        return gtk::Ordering::Equal;
+                    };
+                    let Some(b_box) = b.downcast_ref::<glib::BoxedAnyObject>() else {
+                        return gtk::Ordering::Equal;
+                    };
+                    let a_row = a_box.borrow::<SessionTableRow>();
+                    let b_row = b_box.borrow::<SessionTableRow>();
+                    let ord = match column_kind {
+                        SessionColumn::Pid => a_row.session.pid.cmp(&b_row.session.pid),
+                        SessionColumn::State => {
+                            session_activity_label(&a_row).cmp(&session_activity_label(&b_row))
+                        }
+                        SessionColumn::User => a_row.session.user.cmp(&b_row.session.user),
+                        SessionColumn::Database => {
+                            a_row.session.database.cmp(&b_row.session.database)
+                        }
+                        SessionColumn::Duration => a_row
+                            .session
+                            .duration_ms
+                            .unwrap_or(-1)
+                            .cmp(&b_row.session.duration_ms.unwrap_or(-1)),
+                        SessionColumn::WaitEvent => a_row
+                            .session
+                            .wait_event
+                            .as_deref()
+                            .unwrap_or("")
+                            .cmp(b_row.session.wait_event.as_deref().unwrap_or("")),
+                        SessionColumn::Locks => (a_row.session.blocked_by_pids.len()
+                            + a_row.blocking_pids.len())
+                        .cmp(&(b_row.session.blocked_by_pids.len() + b_row.blocking_pids.len())),
+                        SessionColumn::Query => a_row
+                            .session
+                            .query
+                            .as_deref()
+                            .unwrap_or("")
+                            .cmp(b_row.session.query.as_deref().unwrap_or("")),
+                        SessionColumn::Actions => std::cmp::Ordering::Equal,
+                    };
+                    ord.into()
+                });
+                column.set_sorter(Some(&sorter));
+            }
             view.append_column(&column);
         }
 
@@ -1791,8 +2135,12 @@ impl PgwatchWindow {
                 self.refresh_sessions_async();
                 self.start_session_auto_refresh_timer();
             }
-            imp.toast_overlay
-                .add_toast(adw::Toast::new("Auto-refresh enabled for Sessions & Locks"));
+            imp.toast_overlay.add_toast(
+                adw::Toast::builder()
+                    .title("Auto-refresh enabled for Sessions & Locks")
+                    .timeout(2)
+                    .build(),
+            );
         } else if enabled {
             imp.auto_refresh_sessions_toggle.set_active(false);
         }
@@ -1864,13 +2212,7 @@ impl PgwatchWindow {
         imp.performance_note_label.set_visible(false);
     }
 
-    fn add_performance_row(
-        &self,
-        grid: &gtk::FlowBox,
-        title: &str,
-        value: &str,
-        subtitle: &str,
-    ) {
+    fn add_performance_row(&self, grid: &gtk::FlowBox, title: &str, value: &str, subtitle: &str) {
         let card = gtk::Box::new(gtk::Orientation::Vertical, 0);
         card.add_css_class("pg-metric-card");
         card.set_hexpand(true);
@@ -2087,18 +2429,158 @@ impl PgwatchWindow {
             &overview.user_indexes.to_string(),
             "Total in user schemas",
         );
-        self.add_performance_row(
-            &indexes_grid,
-            "Zero-scan indexes",
-            &overview.zero_scan_indexes.to_string(),
-            "Since last statistics reset",
-        );
+        self.add_zero_scan_indexes_card(&indexes_grid, overview.zero_scan_indexes);
 
         imp.performance_note_label.set_visible(true);
         self.set_performance_status(
             "Snapshot refreshed · row totals are estimates, not exact counts.",
             "dim-label",
         );
+    }
+
+    fn add_zero_scan_indexes_card(&self, grid: &gtk::FlowBox, count: i64) {
+        let card_btn = gtk::Button::new();
+        card_btn.add_css_class("flat");
+        card_btn.add_css_class("pg-metric-card");
+        card_btn.add_css_class("pg-metric-card-interactive");
+        card_btn.set_hexpand(true);
+        card_btn.set_halign(gtk::Align::Fill);
+        card_btn.set_tooltip_text(Some("Click to list zero-scan indexes and their sizes"));
+
+        let inner = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        inner.set_margin_top(14);
+        inner.set_margin_bottom(14);
+        inner.set_margin_start(16);
+        inner.set_margin_end(16);
+
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let title_label = gtk::Label::new(Some("Zero-scan indexes"));
+        title_label.set_xalign(0.0);
+        title_label.set_hexpand(true);
+        title_label.add_css_class("dim-label");
+        title_label.add_css_class("pg-metric-title");
+        top.append(&title_label);
+
+        let view_hint = gtk::Label::new(Some("View List →"));
+        view_hint.add_css_class("caption");
+        view_hint.add_css_class("accent");
+        top.append(&view_hint);
+
+        let value_label = gtk::Label::new(Some(&count.to_string()));
+        value_label.set_xalign(0.0);
+        value_label.add_css_class("title-2");
+        value_label.add_css_class("pg-metric-value");
+
+        let sub_label = gtk::Label::new(Some("Since last statistics reset"));
+        sub_label.set_xalign(0.0);
+        sub_label.add_css_class("caption");
+        sub_label.add_css_class("dim-label");
+
+        inner.append(&top);
+        inner.append(&value_label);
+        inner.append(&sub_label);
+        card_btn.set_child(Some(&inner));
+
+        let obj = self.clone();
+        card_btn.connect_clicked(move |_| {
+            obj.open_zero_scan_indexes_dialog();
+        });
+
+        let flow_child = gtk::FlowBoxChild::new();
+        flow_child.set_focusable(false);
+        flow_child.set_child(Some(&card_btn));
+        grid.insert(&flow_child, -1);
+        self.imp()
+            .performance_rows
+            .borrow_mut()
+            .push((grid.clone(), flow_child));
+    }
+
+    fn open_zero_scan_indexes_dialog(&self) {
+        let Some(session) = self.imp().active_session.borrow().clone() else {
+            self.show_toast("Not connected to PostgreSQL");
+            return;
+        };
+        let dialog = adw::Dialog::builder()
+            .title("Zero-Scan Indexes")
+            .content_width(600)
+            .content_height(self.height().saturating_sub(140).clamp(360, 620))
+            .build();
+
+        let toolbar = adw::ToolbarView::new();
+        let header = adw::HeaderBar::new();
+        toolbar.add_top_bar(&header);
+
+        let status = adw::StatusPage::builder()
+            .icon_name("content-loading-symbolic")
+            .title("Loading indexes…")
+            .description("Querying pg_stat_user_indexes for indexes with 0 scans.")
+            .build();
+        let scroller = gtk::ScrolledWindow::builder()
+            .vexpand(true)
+            .hexpand(true)
+            .child(&status)
+            .build();
+        toolbar.set_content(Some(&scroller));
+        dialog.set_child(Some(&toolbar));
+        dialog.present(Some(self));
+
+        let scroller_cb = scroller.clone();
+        glib::spawn_future_local(async move {
+            let res: Result<Vec<ZeroScanIndexInfo>, String> =
+                gio::spawn_blocking(move || session.list_zero_scan_indexes_blocking())
+                    .await
+                    .unwrap_or_else(|e| Err(format!("worker failed: {e:?}")));
+            match res {
+                Ok(indexes) if indexes.is_empty() => {
+                    let empty = adw::StatusPage::builder()
+                        .icon_name("object-select-symbolic")
+                        .title("No zero-scan indexes")
+                        .description("Every index in user schemas has recorded at least one scan since the last statistics reset.")
+                        .build();
+                    scroller_cb.set_child(Some(&empty));
+                }
+                Ok(indexes) => {
+                    let list_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
+                    list_box.set_margin_top(14);
+                    list_box.set_margin_bottom(14);
+                    list_box.set_margin_start(16);
+                    list_box.set_margin_end(16);
+
+                    let group = adw::PreferencesGroup::builder()
+                        .title(format!("{} Zero-Scan Indexes", indexes.len()))
+                        .description("Ordered by index size descending. Zero scans alone do not prove an index is unused (e.g. unique constraints).")
+                        .build();
+                    for idx in indexes {
+                        let row = adw::ActionRow::builder()
+                            .title(format!("{}.{}", idx.schema_name, idx.index_name))
+                            .subtitle(format!("Table: {}.{}", idx.schema_name, idx.table_name))
+                            .use_markup(false)
+                            .build();
+                        let size_lbl = gtk::Label::new(Some(&format_bytes(idx.size_bytes)));
+                        size_lbl.add_css_class("monospace");
+                        size_lbl.add_css_class("dim-label");
+                        size_lbl.set_valign(gtk::Align::Center);
+                        row.add_suffix(&size_lbl);
+                        group.add(&row);
+                    }
+                    list_box.append(&group);
+                    scroller_cb.set_child(Some(&list_box));
+                }
+                Err(err) => {
+                    let fail = adw::StatusPage::builder()
+                        .icon_name("dialog-warning-symbolic")
+                        .title("Could not load zero-scan indexes")
+                        .description(&err)
+                        .build();
+                    scroller_cb.set_child(Some(&fail));
+                }
+            }
+        });
+    }
+
+    pub(crate) fn refresh_sessions_now(&self) {
+        self.refresh_sessions_async();
     }
 
     fn schedule_sidebar_filter(&self) {
@@ -2413,6 +2895,10 @@ impl PgwatchWindow {
                             obj.imp().query_result_scroller.set_child(Some(&sections));
                             sections
                         });
+                        if !obj.imp().sql_has_results.get() {
+                            obj.imp().sql_has_results.set(true);
+                            obj.animate_sql_split(0.40);
+                        }
                         if total > 1 {
                             let heading = gtk::Label::new(Some(&format!("Statement {}", idx + 1)));
                             heading.set_xalign(0.0);
@@ -2459,9 +2945,7 @@ impl PgwatchWindow {
                                 Some(elapsed),
                                 status,
                             );
-                            obj.imp()
-                                .toast_overlay
-                                .add_toast(adw::Toast::new("Query cancelled"));
+                            obj.show_toast("Query cancelled");
                         } else {
                             if let Some(pos) = error.position {
                                 if let Some(ctrl) = obj.imp().editor_controller.borrow().as_ref() {
@@ -2547,6 +3031,10 @@ impl PgwatchWindow {
                     let count = count_plan_nodes(&plan.root);
                     let plan_grid = build_plan_table(&plan);
                     obj.imp().query_result_scroller.set_child(Some(&plan_grid));
+                    if !obj.imp().sql_has_results.get() {
+                        obj.imp().sql_has_results.set(true);
+                        obj.animate_sql_split(0.40);
+                    }
                     let msg = format!("EXPLAIN Plan • {count} nodes • {elapsed}");
                     obj.set_status_pill(&msg, "pg-pill-success");
                     obj.record_history(
@@ -2573,9 +3061,7 @@ impl PgwatchWindow {
                             Some(elapsed),
                             status,
                         );
-                        obj.imp()
-                            .toast_overlay
-                            .add_toast(adw::Toast::new("EXPLAIN cancelled"));
+                        obj.show_toast("EXPLAIN cancelled");
                     } else {
                         if let Some(pos) = error.position {
                             let explain_prefix_len =
@@ -2782,24 +3268,58 @@ impl PgwatchWindow {
             .description("Enter connection parameters for this session.")
             .build();
 
+        let saved_profiles = all_profiles(&load_settings());
+        let mut profile_labels: Vec<String> = saved_profiles
+            .iter()
+            .map(|p| format!("{} ({})", p.name, p.display_target()))
+            .collect();
+        profile_labels.push("New / Custom Connection".to_string());
+        let profile_label_refs: Vec<&str> = profile_labels.iter().map(String::as_str).collect();
+        let profile_model = gtk::StringList::new(&profile_label_refs);
+        let initial_profile_idx = saved_profiles
+            .iter()
+            .position(|p| {
+                p.name == default_cfg.name
+                    && p.host == default_cfg.host
+                    && p.port == default_cfg.port
+                    && p.dbname == default_cfg.dbname
+                    && p.user == default_cfg.user
+            })
+            .unwrap_or(0) as u32;
+        let profile_row = adw::ComboRow::builder()
+            .title("Saved Profile")
+            .subtitle("Choose a saved profile or enter custom details below")
+            .model(&profile_model)
+            .selected(initial_profile_idx)
+            .build();
+
         let name_row = adw::EntryRow::builder()
             .title("Connection Name")
             .text(&default_cfg.name)
+            .editable(true)
+            .show_apply_button(false)
             .build();
         let host_row = adw::EntryRow::builder()
             .title("Host")
             .text(&default_cfg.host)
+            .editable(true)
+            .show_apply_button(false)
             .build();
         let port_row = adw::EntryRow::builder()
             .title("Port")
-            .text(&default_cfg.port.to_string())
+            .text(default_cfg.port.to_string())
             .input_purpose(gtk::InputPurpose::Digits)
+            .editable(true)
+            .show_apply_button(false)
             .build();
         let db_row = adw::EntryRow::builder()
             .title("Database")
             .text(&default_cfg.dbname)
+            .editable(true)
+            .show_apply_button(false)
             .build();
 
+        target_group.add(&profile_row);
         target_group.add(&name_row);
         target_group.add(&host_row);
         target_group.add(&port_row);
@@ -2813,8 +3333,14 @@ impl PgwatchWindow {
         let user_row = adw::EntryRow::builder()
             .title("Username")
             .text(&default_cfg.user)
+            .editable(true)
+            .show_apply_button(false)
             .build();
-        let pass_row = adw::PasswordEntryRow::builder().title("Password").build();
+        let pass_row = adw::PasswordEntryRow::builder()
+            .title("Password")
+            .editable(true)
+            .show_apply_button(false)
+            .build();
         if let Some(ref pw) = *self.imp().active_password.borrow() {
             pass_row.set_text(pw);
         } else if let Some(ref pw) = saved_conn.legacy_password {
@@ -2846,10 +3372,45 @@ impl PgwatchWindow {
             .build();
 
         let ro_row = adw::SwitchRow::builder()
-            .title("Session Read-Only Mode")
+            .title("Read-Only Session")
             .subtitle("Sets default_transaction_read_only = on for this session")
             .active(default_cfg.read_only)
             .build();
+
+        {
+            let profiles_cb = saved_profiles.clone();
+            let name_r = name_row.clone();
+            let host_r = host_row.clone();
+            let port_r = port_row.clone();
+            let db_r = db_row.clone();
+            let user_r = user_row.clone();
+            let ssl_r = ssl_row.clone();
+            let ro_r = ro_row.clone();
+            profile_row.connect_selected_notify(move |combo| {
+                let idx = combo.selected() as usize;
+                if let Some(p) = profiles_cb.get(idx) {
+                    name_r.set_text(&p.name);
+                    host_r.set_text(&p.host);
+                    port_r.set_text(&p.port.to_string());
+                    db_r.set_text(&p.dbname);
+                    user_r.set_text(&p.user);
+                    ssl_r.set_selected(match p.ssl_mode {
+                        SslMode::Prefer => 0,
+                        SslMode::Require => 1,
+                        SslMode::Disable => 2,
+                    });
+                    ro_r.set_active(p.read_only);
+                } else {
+                    name_r.set_text("");
+                    host_r.set_text("127.0.0.1");
+                    port_r.set_text("5432");
+                    db_r.set_text("postgres");
+                    user_r.set_text("postgres");
+                    ssl_r.set_selected(0);
+                    ro_r.set_active(false);
+                }
+            });
+        }
 
         auth_group.add(&user_row);
         auth_group.add(&pass_row);
@@ -3386,13 +3947,10 @@ impl PgwatchWindow {
                             obj_cb.replace_explorer_schemas(schemas.clone());
 
                             dlg_cb.close();
-                            obj_cb
-                                .imp()
-                                .toast_overlay
-                                .add_toast(adw::Toast::new(&format!(
-                                    "Connected to {target} ({} schemas)",
-                                    schemas.len()
-                                )));
+                            obj_cb.show_toast(&format!(
+                                "Connected to {target} ({} schemas)",
+                                schemas.len()
+                            ));
                         }
                         Ok(Err(ConnectError::Database(err_msg, resolved_password))) => {
                             let message =
@@ -3627,10 +4185,10 @@ impl PgwatchWindow {
                     *obj.imp().last_conn_error.borrow_mut() = None;
                     obj.render_connection_status();
                     obj.replace_explorer_schemas(schemas.clone());
-                    obj.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
+                    obj.show_toast(&format!(
                         "Connected to {target} ({} schemas)",
                         schemas.len()
-                    )));
+                    ));
                 }
                 Ok(Err(err_msg)) => {
                     obj.mark_disconnected_with_error(Some(err_msg.clone()));
@@ -3816,7 +4374,7 @@ impl PgwatchWindow {
                         run_button.add_css_class("flat");
                         run_button.add_css_class("circular");
                         run_button.set_valign(gtk::Align::Center);
-                        run_button.set_tooltip_text(Some("Query the first 100 rows in SQL Editor"));
+                        run_button.set_tooltip_text(Some("Run SELECT * LIMIT 100"));
                         let relation_for_sql = (*relation).clone();
                         let obj_for_sql = self.clone();
                         run_button.connect_clicked(move |_| {
@@ -3998,16 +4556,13 @@ impl PgwatchWindow {
                             if let Ok(Ok(columns)) = col_handle.await {
                                 let still_current = obj_cols.imp().explorer_request_id.get()
                                     == request_id
-                                    && obj_cols
-                                        .imp()
-                                        .active_session
-                                        .borrow()
-                                        .as_ref()
-                                        .is_some_and(|active| {
+                                    && obj_cols.imp().active_session.borrow().as_ref().is_some_and(
+                                        |active| {
                                             active.is_same_session_identity(
                                                 &session_identity_for_cols,
                                             )
-                                        });
+                                        },
+                                    );
                                 if still_current {
                                     obj_cols.imp().sql_catalog.set_columns(columns);
                                 }
@@ -4613,6 +5168,201 @@ impl PgwatchWindow {
         });
     }
 
+    fn rebuild_connection_popover(&self, active_cfg: Option<&PgConnectionConfig>) {
+        let popover = gtk::Popover::new();
+        let menu_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        menu_box.set_margin_top(8);
+        menu_box.set_margin_bottom(8);
+        menu_box.set_margin_start(8);
+        menu_box.set_margin_end(8);
+        menu_box.set_width_request(260);
+
+        if let Some(cfg) = active_cfg {
+            let header_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            header_box.set_margin_start(6);
+            header_box.set_margin_end(6);
+            header_box.set_margin_bottom(4);
+
+            let name_lbl = gtk::Label::new(Some(&cfg.name));
+            name_lbl.set_xalign(0.0);
+            name_lbl.add_css_class("heading");
+            header_box.append(&name_lbl);
+
+            let target = format!(
+                "{}{}",
+                cfg.display_target(),
+                if cfg.read_only { " · Read-only" } else { "" }
+            );
+            let target_lbl = gtk::Label::new(Some(&target));
+            target_lbl.set_xalign(0.0);
+            target_lbl.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            target_lbl.add_css_class("caption");
+            target_lbl.add_css_class("dim-label");
+            target_lbl.add_css_class("monospace");
+            header_box.append(&target_lbl);
+
+            menu_box.append(&header_box);
+            menu_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        }
+
+        let profiles = all_profiles(&load_settings());
+        let other_profiles: Vec<PgConnectionConfig> = profiles
+            .into_iter()
+            .filter(|p| {
+                active_cfg.is_none_or(|cur| {
+                    !(cur.name == p.name
+                        && cur.host == p.host
+                        && cur.port == p.port
+                        && cur.dbname == p.dbname
+                        && cur.user == p.user)
+                })
+            })
+            .take(6)
+            .collect();
+
+        if !other_profiles.is_empty() {
+            let switch_lbl = gtk::Label::new(Some("Switch Profile"));
+            switch_lbl.set_xalign(0.0);
+            switch_lbl.set_margin_start(6);
+            switch_lbl.set_margin_top(4);
+            switch_lbl.add_css_class("caption");
+            switch_lbl.add_css_class("dim-label");
+            menu_box.append(&switch_lbl);
+
+            for prof in other_profiles {
+                let btn_box = gtk::Box::new(gtk::Orientation::Vertical, 1);
+                let title = gtk::Label::new(Some(&prof.name));
+                title.set_xalign(0.0);
+                let sub = gtk::Label::new(Some(&prof.display_target()));
+                sub.set_xalign(0.0);
+                sub.add_css_class("caption");
+                sub.add_css_class("dim-label");
+                sub.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+                btn_box.append(&title);
+                btn_box.append(&sub);
+
+                let btn = gtk::Button::builder().child(&btn_box).build();
+                btn.add_css_class("flat");
+                btn.set_halign(gtk::Align::Fill);
+                let obj = self.clone();
+                let pop = popover.clone();
+                btn.connect_clicked(move |_| {
+                    pop.popdown();
+                    obj.connect_profile_async(prof.clone());
+                });
+                menu_box.append(&btn);
+            }
+            menu_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        }
+
+        let edit_btn = gtk::Button::with_label("Edit Connection…");
+        edit_btn.add_css_class("flat");
+        edit_btn.set_halign(gtk::Align::Fill);
+        if let Some(lbl) = edit_btn.child().and_downcast::<gtk::Label>() {
+            lbl.set_xalign(0.0);
+        }
+        {
+            let obj = self.clone();
+            let pop = popover.clone();
+            edit_btn.connect_clicked(move |_| {
+                pop.popdown();
+                obj.open_connection_dialog();
+            });
+        }
+        menu_box.append(&edit_btn);
+
+        let disconnect_btn = gtk::Button::with_label("Disconnect");
+        disconnect_btn.add_css_class("flat");
+        disconnect_btn.add_css_class("error");
+        disconnect_btn.set_halign(gtk::Align::Fill);
+        if let Some(lbl) = disconnect_btn.child().and_downcast::<gtk::Label>() {
+            lbl.set_xalign(0.0);
+        }
+        {
+            let obj = self.clone();
+            let pop = popover.clone();
+            disconnect_btn.connect_clicked(move |_| {
+                pop.popdown();
+                obj.mark_disconnected_with_error(None);
+                obj.show_toast("Disconnected from PostgreSQL");
+            });
+        }
+        menu_box.append(&disconnect_btn);
+
+        popover.set_child(Some(&menu_box));
+        self.imp()
+            .connection_status_button
+            .set_popover(Some(&popover));
+    }
+
+    fn connect_profile_async(&self, cfg: PgConnectionConfig) {
+        if self.imp().is_connecting.get() {
+            return;
+        }
+        let target = cfg.display_target();
+        let attempt_id = self.imp().connection_attempt_id.get().wrapping_add(1);
+        self.imp().connection_attempt_id.set(attempt_id);
+        self.imp().is_connecting.set(true);
+        self.imp().is_reconnecting.set(false);
+        self.imp()
+            .pending_connection_target
+            .replace(Some(target.clone()));
+        self.render_connection_status();
+
+        let remember_pw = load_settings().saved_connection.remember_password;
+        let obj = self.clone();
+        glib::spawn_future_local(async move {
+            let cfg_work = cfg.clone();
+            let res = gio::spawn_blocking(move || {
+                let password = if remember_pw {
+                    secrets::load_password(&cfg_work).ok().flatten()
+                } else {
+                    None
+                };
+                let session = PgSession::connect_blocking(&cfg_work, password.as_deref())
+                    .map_err(|err| format_connection_error(&err, password.as_deref()))?;
+                let schemas = session
+                    .fetch_schemas_blocking()
+                    .map_err(|err| format_connection_error(&err, password.as_deref()))?;
+                Ok::<_, String>((session, schemas, password))
+            })
+            .await;
+
+            if obj.imp().connection_attempt_id.get() != attempt_id {
+                return;
+            }
+            obj.imp().is_connecting.set(false);
+            obj.imp().pending_connection_target.borrow_mut().take();
+
+            match res {
+                Ok(Ok((session, schemas, password))) => {
+                    obj.reset_sessions_monitoring_status();
+                    obj.observe_connection(&session);
+                    *obj.imp().active_config.borrow_mut() = Some(cfg.clone());
+                    *obj.imp().active_password.borrow_mut() = password;
+                    *obj.imp().active_session.borrow_mut() = Some(session);
+                    obj.imp().is_connected.set(true);
+                    *obj.imp().last_conn_error.borrow_mut() = None;
+                    let _ = persist_connection(&cfg, remember_pw);
+                    obj.render_connection_status();
+                    obj.replace_explorer_schemas(schemas.clone());
+                    obj.show_toast(&format!(
+                        "Connected to {target} ({} schemas)",
+                        schemas.len()
+                    ));
+                }
+                Ok(Err(err)) => {
+                    obj.render_connection_status();
+                    obj.show_toast(&format!("Profile switch failed: {err}"));
+                }
+                Err(err) => {
+                    obj.render_connection_status();
+                    obj.show_toast(&format!("Profile switch worker failed: {err:?}"));
+                }
+            }
+        });
+    }
+
     fn render_connection_status(&self) {
         let imp = self.imp();
 
@@ -4635,6 +5385,8 @@ impl PgwatchWindow {
         imp.connection_status_icon.set_visible(!connecting);
         imp.connection_status_label
             .set_visible(connecting || !connected);
+        imp.connection_status_button
+            .set_visible(connected || connecting);
         imp.connection_status_button.set_sensitive(!connecting);
 
         if connecting {
@@ -4654,13 +5406,8 @@ impl PgwatchWindow {
                 }));
         } else if connected {
             imp.connection_status_label.set_text("Connected");
-            imp.connection_status_button.set_tooltip_text(Some(
-                active_cfg
-                    .as_ref()
-                    .map(|cfg| format!("Connected to {}. Click to edit the connection.", cfg.name))
-                    .unwrap_or_else(|| "Connected to PostgreSQL".to_string())
-                    .as_str(),
-            ));
+            imp.connection_status_button
+                .set_tooltip_text(Some("Connection & Profiles"));
         } else if last_err.is_some() {
             imp.connection_status_label.set_text("Connection error");
             imp.connection_status_button.set_tooltip_text(Some(
@@ -4670,6 +5417,13 @@ impl PgwatchWindow {
             imp.connection_status_label.set_text("Connect");
             imp.connection_status_button
                 .set_tooltip_text(Some("Connect to PostgreSQL"));
+        }
+
+        if connected {
+            self.rebuild_connection_popover(active_cfg.as_ref());
+        } else {
+            imp.connection_status_button
+                .set_popover(None::<&gtk::Popover>);
         }
 
         for class in ["success", "error"] {
@@ -4875,5 +5629,4 @@ mod tests {
         assert_eq!(connection_dialog_content_height(900), 640);
         assert_eq!(connection_dialog_content_height(320), 240);
     }
-
 }

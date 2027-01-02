@@ -41,7 +41,11 @@ pub(crate) enum ConnectionUiState {
     Failed,
 }
 
-pub(crate) fn connection_ui_state(connected: bool, connecting: bool, has_error: bool) -> ConnectionUiState {
+pub(crate) fn connection_ui_state(
+    connected: bool,
+    connecting: bool,
+    has_error: bool,
+) -> ConnectionUiState {
     match (connected, connecting, has_error) {
         (true, true, _) => ConnectionUiState::Switching,
         (true, false, _) => ConnectionUiState::Connected,
@@ -108,7 +112,9 @@ pub(crate) fn record_history_entry(
             .position(|existing| history_sql_key(&existing.sql) == key)
         {
             let existing = entries.remove(pos);
-            new_entry.run_count = existing.run_count.saturating_add(new_entry.run_count.max(1));
+            new_entry.run_count = existing
+                .run_count
+                .saturating_add(new_entry.run_count.max(1));
         }
     }
     entries.insert(0, new_entry);
@@ -249,7 +255,10 @@ fn replace_word_bounded(input: &str, needle: &str, replacement: &str) -> String 
     while let Some(rel_idx) = input[cursor..].find(needle) {
         let start = cursor + rel_idx;
         let end = start + needle.len();
-        let prev_ok = input[..start].chars().next_back().is_none_or(|c| !is_word_char(c));
+        let prev_ok = input[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_word_char(c));
         let next_ok = input[end..].chars().next().is_none_or(|c| !is_word_char(c));
 
         out.push_str(&input[cursor..start]);
@@ -288,7 +297,6 @@ pub(crate) fn execution_error_details(error: &PgExecutionError, password: Option
     details.join("\n")
 }
 
-
 pub(crate) fn format_bytes(bytes: i64) -> String {
     if bytes <= 0 {
         return "0 B".to_string();
@@ -306,7 +314,6 @@ pub(crate) fn format_bytes(bytes: i64) -> String {
         format!("{val:.1} {}", UNITS[idx])
     }
 }
-
 
 #[cfg(test)]
 mod tests {

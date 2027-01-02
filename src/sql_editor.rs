@@ -105,27 +105,140 @@ fn install_completion_css() {
 }
 
 const SQL_KEYWORDS: &[&str] = &[
-    "SELECT", "FROM", "WHERE", "ORDER", "GROUP", "LIMIT", "OFFSET", "JOIN", "LEFT",
-    "INNER", "RIGHT", "FULL", "OUTER", "CROSS", "ON", "AND", "OR", "NOT", "IN", "IS",
-    "NULL", "AS", "DISTINCT", "HAVING", "INSERT", "INTO", "VALUES", "UPDATE", "SET",
-    "DELETE", "CREATE", "ALTER", "DROP", "TABLE", "VIEW", "MATERIALIZED", "INDEX",
-    "SCHEMA", "USING", "BY", "ASC", "DESC", "NULLS", "FIRST", "LAST", "TRUE", "FALSE",
-    "CASE", "WHEN", "THEN", "ELSE", "END", "BETWEEN", "LIKE", "ILIKE", "EXISTS",
-    "UNION", "ALL", "INTERSECT", "EXCEPT", "WITH", "RECURSIVE", "RETURNING",
-    "ON CONFLICT", "DO", "NOTHING", "BEGIN", "COMMIT", "ROLLBACK", "EXPLAIN",
-    "ANALYZE", "BUFFERS", "TRUNCATE", "CASCADE", "PRIMARY", "KEY", "FOREIGN",
-    "REFERENCES", "UNIQUE", "DEFAULT", "CHECK", "CONSTRAINT", "OVER", "PARTITION",
-    "WINDOW", "CAST", "COALESCE", "NULLIF", "GREATEST", "LEAST",
+    "SELECT",
+    "FROM",
+    "WHERE",
+    "ORDER",
+    "GROUP",
+    "LIMIT",
+    "OFFSET",
+    "JOIN",
+    "LEFT",
+    "INNER",
+    "RIGHT",
+    "FULL",
+    "OUTER",
+    "CROSS",
+    "ON",
+    "AND",
+    "OR",
+    "NOT",
+    "IN",
+    "IS",
+    "NULL",
+    "AS",
+    "DISTINCT",
+    "HAVING",
+    "INSERT",
+    "INTO",
+    "VALUES",
+    "UPDATE",
+    "SET",
+    "DELETE",
+    "CREATE",
+    "ALTER",
+    "DROP",
+    "TABLE",
+    "VIEW",
+    "MATERIALIZED",
+    "INDEX",
+    "SCHEMA",
+    "USING",
+    "BY",
+    "ASC",
+    "DESC",
+    "NULLS",
+    "FIRST",
+    "LAST",
+    "TRUE",
+    "FALSE",
+    "CASE",
+    "WHEN",
+    "THEN",
+    "ELSE",
+    "END",
+    "BETWEEN",
+    "LIKE",
+    "ILIKE",
+    "EXISTS",
+    "UNION",
+    "ALL",
+    "INTERSECT",
+    "EXCEPT",
+    "WITH",
+    "RECURSIVE",
+    "RETURNING",
+    "ON CONFLICT",
+    "DO",
+    "NOTHING",
+    "BEGIN",
+    "COMMIT",
+    "ROLLBACK",
+    "EXPLAIN",
+    "ANALYZE",
+    "BUFFERS",
+    "TRUNCATE",
+    "CASCADE",
+    "PRIMARY",
+    "KEY",
+    "FOREIGN",
+    "REFERENCES",
+    "UNIQUE",
+    "DEFAULT",
+    "CHECK",
+    "CONSTRAINT",
+    "OVER",
+    "PARTITION",
+    "WINDOW",
+    "CAST",
+    "COALESCE",
+    "NULLIF",
+    "GREATEST",
+    "LEAST",
 ];
 
 const SQL_FUNCTIONS: &[&str] = &[
-    "count", "sum", "avg", "min", "max", "now", "current_database", "current_user",
-    "current_schema", "current_timestamp", "version", "gen_random_uuid", "lower",
-    "upper", "trim", "length", "substring", "replace", "concat", "string_agg",
-    "array_agg", "json_agg", "jsonb_build_object", "jsonb_pretty", "to_char",
-    "date_trunc", "extract", "age", "round", "ceil", "floor", "abs", "row_number",
-    "rank", "dense_rank", "lag", "lead", "pg_total_relation_size", "pg_size_pretty",
-    "pg_sleep", "pg_blocking_pids",
+    "count",
+    "sum",
+    "avg",
+    "min",
+    "max",
+    "now",
+    "current_database",
+    "current_user",
+    "current_schema",
+    "current_timestamp",
+    "version",
+    "gen_random_uuid",
+    "lower",
+    "upper",
+    "trim",
+    "length",
+    "substring",
+    "replace",
+    "concat",
+    "string_agg",
+    "array_agg",
+    "json_agg",
+    "jsonb_build_object",
+    "jsonb_pretty",
+    "to_char",
+    "date_trunc",
+    "extract",
+    "age",
+    "round",
+    "ceil",
+    "floor",
+    "abs",
+    "row_number",
+    "rank",
+    "dense_rank",
+    "lag",
+    "lead",
+    "pg_total_relation_size",
+    "pg_size_pretty",
+    "pg_sleep",
+    "pg_blocking_pids",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -831,9 +944,7 @@ fn update_accent_keyword_highlight(buffer: &gtk::TextBuffer) {
                 let tag: Vec<char> = chars[i..=j].to_vec();
                 i = j + 1;
                 while i < len {
-                    if chars[i] == '$'
-                        && i + tag.len() <= len
-                        && chars[i..i + tag.len()] == tag[..]
+                    if chars[i] == '$' && i + tag.len() <= len && chars[i..i + tag.len()] == tag[..]
                     {
                         i += tag.len();
                         break;
@@ -1445,11 +1556,8 @@ pub fn attach_sql_editor(
             set_selected_index(&list_box, 0);
 
             let rect = text_view.iter_location(&word_start);
-            let (wx, wy) = text_view.buffer_to_window_coords(
-                gtk::TextWindowType::Widget,
-                rect.x(),
-                rect.y(),
-            );
+            let (wx, wy) =
+                text_view.buffer_to_window_coords(gtk::TextWindowType::Widget, rect.x(), rect.y());
             popover.set_pointing_to(Some(&gdk::Rectangle::new(
                 wx.max(4),
                 wy,
@@ -1529,9 +1637,8 @@ pub fn attach_sql_editor(
             }
 
             if !popover.is_visible() {
-                if !state.intersects(
-                    gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK,
-                ) {
+                if !state.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK)
+                {
                     if key == gdk::Key::BackSpace && handle_smart_backspace(&buffer) {
                         return glib::Propagation::Stop;
                     }
@@ -1792,9 +1899,7 @@ fn tokenize_sql_for_format(sql: &str) -> Vec<SqlToken> {
                 let start = i;
                 i = j + 1;
                 while i < len {
-                    if chars[i] == '$'
-                        && i + tag.len() <= len
-                        && chars[i..i + tag.len()] == tag[..]
+                    if chars[i] == '$' && i + tag.len() <= len && chars[i..i + tag.len()] == tag[..]
                     {
                         i += tag.len();
                         break;
@@ -1899,33 +2004,34 @@ pub fn format_sql(sql: &str) -> String {
                 _ => None,
             };
 
-            let multi_clause: Option<(&str, usize)> = match (u1.as_str(), u2.as_deref(), u3.as_deref()) {
-                ("LEFT" | "RIGHT" | "FULL", Some("OUTER"), Some("JOIN")) => Some((
-                    match u1.as_str() {
-                        "LEFT" => "LEFT OUTER JOIN",
-                        "RIGHT" => "RIGHT OUTER JOIN",
-                        _ => "FULL OUTER JOIN",
-                    },
-                    3,
-                )),
-                ("LEFT" | "RIGHT" | "INNER" | "FULL" | "CROSS", Some("JOIN"), _) => Some((
-                    match u1.as_str() {
-                        "LEFT" => "LEFT JOIN",
-                        "RIGHT" => "RIGHT JOIN",
-                        "INNER" => "INNER JOIN",
-                        "FULL" => "FULL JOIN",
-                        _ => "CROSS JOIN",
-                    },
-                    2,
-                )),
-                ("GROUP", Some("BY"), _) => Some(("GROUP BY", 2)),
-                ("ORDER", Some("BY"), _) => Some(("ORDER BY", 2)),
-                ("UNION", Some("ALL"), _) => Some(("UNION ALL", 2)),
-                ("INSERT", Some("INTO"), _) => Some(("INSERT INTO", 2)),
-                ("DELETE", Some("FROM"), _) => Some(("DELETE FROM", 2)),
-                ("ON", Some("CONFLICT"), _) => Some(("ON CONFLICT", 2)),
-                _ => None,
-            };
+            let multi_clause: Option<(&str, usize)> =
+                match (u1.as_str(), u2.as_deref(), u3.as_deref()) {
+                    ("LEFT" | "RIGHT" | "FULL", Some("OUTER"), Some("JOIN")) => Some((
+                        match u1.as_str() {
+                            "LEFT" => "LEFT OUTER JOIN",
+                            "RIGHT" => "RIGHT OUTER JOIN",
+                            _ => "FULL OUTER JOIN",
+                        },
+                        3,
+                    )),
+                    ("LEFT" | "RIGHT" | "INNER" | "FULL" | "CROSS", Some("JOIN"), _) => Some((
+                        match u1.as_str() {
+                            "LEFT" => "LEFT JOIN",
+                            "RIGHT" => "RIGHT JOIN",
+                            "INNER" => "INNER JOIN",
+                            "FULL" => "FULL JOIN",
+                            _ => "CROSS JOIN",
+                        },
+                        2,
+                    )),
+                    ("GROUP", Some("BY"), _) => Some(("GROUP BY", 2)),
+                    ("ORDER", Some("BY"), _) => Some(("ORDER BY", 2)),
+                    ("UNION", Some("ALL"), _) => Some(("UNION ALL", 2)),
+                    ("INSERT", Some("INTO"), _) => Some(("INSERT INTO", 2)),
+                    ("DELETE", Some("FROM"), _) => Some(("DELETE FROM", 2)),
+                    ("ON", Some("CONFLICT"), _) => Some(("ON CONFLICT", 2)),
+                    _ => None,
+                };
 
             if let Some((clause, consumed)) = multi_clause {
                 in_select_list = false;
@@ -1961,7 +2067,8 @@ pub fn format_sql(sql: &str) -> String {
                     | "WITH"
             );
 
-            let is_sub_clause = matches!(u1.as_str(), "AND" | "OR" | "ON") && paren_stack.is_empty();
+            let is_sub_clause =
+                matches!(u1.as_str(), "AND" | "OR" | "ON") && paren_stack.is_empty();
 
             if is_major_clause {
                 in_select_list = u1 == "SELECT";
@@ -2073,9 +2180,20 @@ pub fn format_sql(sql: &str) -> String {
                     tokens.get(i + 1),
                     Some(SqlToken::Word(w)) if w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("WITH")
                 );
-                let is_func_call = prev_word_upper
-                    .as_deref()
-                    .is_some_and(|w| !is_kw(w) || matches!(w, "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "COALESCE" | "NULLIF" | "CAST"));
+                let is_func_call = prev_word_upper.as_deref().is_some_and(|w| {
+                    !is_kw(w)
+                        || matches!(
+                            w,
+                            "COUNT"
+                                | "SUM"
+                                | "AVG"
+                                | "MIN"
+                                | "MAX"
+                                | "COALESCE"
+                                | "NULLIF"
+                                | "CAST"
+                        )
+                });
 
                 if !prev_was_newline && !prev_was_open_paren && !is_func_call {
                     out.push(' ');
@@ -2168,7 +2286,9 @@ mod tests {
             ("public".into(), "orders".into(), "total".into()),
         ]);
 
-        let aliases = extract_table_aliases("SELECT u. FROM public.users u JOIN orders o ON o.user_id = u.id");
+        let aliases = extract_table_aliases(
+            "SELECT u. FROM public.users u JOIN orders o ON o.user_id = u.id",
+        );
         assert_eq!(aliases.get("u").map(String::as_str), Some("public.users"));
 
         let direct = catalog.suggestions("em", false, Some("users"), &aliases);

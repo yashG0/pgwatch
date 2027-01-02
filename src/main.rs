@@ -44,10 +44,7 @@ use gtk::{gio, glib};
 
 #[link(name = "fontconfig")]
 unsafe extern "C" {
-    fn FcConfigAppFontAddFile(
-        config: *mut std::ffi::c_void,
-        file: *const std::ffi::c_char,
-    ) -> i32;
+    fn FcConfigAppFontAddFile(config: *mut std::ffi::c_void, file: *const std::ffi::c_char) -> i32;
 }
 
 fn install_bundled_fonts() {
@@ -101,8 +98,12 @@ fn main() -> glib::ExitCode {
 
     // Load and register compiled GResources (local build dir first, then PKGDATADIR)
     let resource_path = resolve_gresource_path();
-    let resources = gio::Resource::load(&resource_path)
-        .unwrap_or_else(|e| panic!("Could not load resources from {}: {e}", resource_path.display()));
+    let resources = gio::Resource::load(&resource_path).unwrap_or_else(|e| {
+        panic!(
+            "Could not load resources from {}: {e}",
+            resource_path.display()
+        )
+    });
     gio::resources_register(&resources);
 
     // Register bundled JetBrains Mono font before UI creation

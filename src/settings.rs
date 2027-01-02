@@ -148,6 +148,8 @@ impl Default for SavedConnection {
     }
 }
 
+pub const MAX_SAVED_PROFILES: usize = 20;
+
 #[derive(Debug, Clone)]
 pub struct AppSettings {
     pub theme: AppTheme,
@@ -161,10 +163,12 @@ pub struct AppSettings {
     pub sidebar_open: bool,
     pub sidebar_width: i32,
     pub saved_connection: SavedConnection,
+    pub saved_profiles: Vec<PgConnectionConfig>,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
+        let saved_connection = SavedConnection::default();
         Self {
             theme: AppTheme::System,
             editor_font_family: EditorFontFamily::SystemMonospace,
@@ -176,7 +180,8 @@ impl Default for AppSettings {
             monitor_refresh_seconds: DEFAULT_MONITOR_REFRESH_SECONDS,
             sidebar_open: true,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
-            saved_connection: SavedConnection::default(),
+            saved_connection,
+            saved_profiles: Vec::new(),
         }
     }
 }
@@ -235,6 +240,8 @@ fn parse_settings(content: &str) -> AppSettings {
     let mut conn_ro = settings.saved_connection.config.read_only;
     let mut remember_pw = settings.saved_connection.remember_password;
     let mut legacy_password: Option<String> = None;
+    let mut profiles: std::collections::BTreeMap<usize, PgConnectionConfig> =
+        std::collections::BTreeMap::new();
 
     for line in content.lines() {
         let Some((k, v)) = line.split_once('=') else {
@@ -243,9 +250,7 @@ fn parse_settings(content: &str) -> AppSettings {
         let val = unescape_val(v);
         match k.trim() {
             "theme" => settings.theme = AppTheme::from_str(&val),
-            "editor_font_family" => {
-                settings.editor_font_family = EditorFontFamily::from_str(&val)
-            }
+            "editor_font_family" => settings.editor_font_family = EditorFontFamily::from_str(&val),
             "editor_font_size" => {
                 if let Ok(sz) = val.trim().parse::<u32>() {
                     settings.editor_font_size = sz.clamp(10, 26);
@@ -308,6 +313,50 @@ fn parse_settings(content: &str) -> AppSettings {
             "conn_read_only" => conn_ro = val.trim() == "true" || val.trim() == "1",
             "remember_password" => remember_pw = val.trim() == "true" || val.trim() == "1",
             "conn_password" if !val.is_empty() => legacy_password = Some(val),
+            key if key.starts_with("profile_") => {
+                if let Some(rest) = key.strip_prefix("profile_") {
+                    if let Some((idx_str, field)) = rest.split_once('_') {
+                        if let Ok(idx) = idx_str.parse::<usize>() {
+                            if idx < MAX_SAVED_PROFILES {
+                                let entry = profiles.entry(idx).or_insert_with(|| {
+                                    PgConnectionConfig::new(
+                                        "",
+                                        "127.0.0.1",
+                                        5432,
+                                        "postgres",
+                                        "postgres",
+                                    )
+                                });
+                                match field {
+                                    "name" => entry.name = val,
+                                    "host" if !val.trim().is_empty() => entry.host = val,
+                                    "port" => {
+                                        if let Ok(p) = val.trim().parse::<u16>() {
+                                            if p > 0 {
+                                                entry.port = p;
+                                            }
+                                        }
+                                    }
+                                    "db" if !val.trim().is_empty() => entry.dbname = val,
+                                    "user" if !val.trim().is_empty() => entry.user = val,
+                                    "ssl" => {
+                                        entry.ssl_mode =
+                                            match val.trim().to_ascii_lowercase().as_str() {
+                                                "require" => SslMode::Require,
+                                                "disable" => SslMode::Disable,
+                                                _ => SslMode::Prefer,
+                                            };
+                                    }
+                                    "read_only" => {
+                                        entry.read_only = val.trim() == "true" || val.trim() == "1";
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -321,6 +370,10 @@ fn parse_settings(content: &str) -> AppSettings {
         remember_password: remember_pw,
         legacy_password: legacy_password.filter(|_| remember_pw),
     };
+    settings.saved_profiles = profiles
+        .into_values()
+        .filter(|p| !p.name.trim().is_empty() && !p.host.trim().is_empty())
+        .collect();
 
     settings
 }
@@ -333,7 +386,7 @@ fn settings_body(settings: &AppSettings, legacy_password: Option<&str>) -> Strin
     };
     let pw_str = legacy_password.unwrap_or("");
 
-    format!(
+    let mut out = format!(
         "theme={}\neditor_font_family={}\neditor_font_size={}\neditor_line_height={:.1}\neditor_line_numbers={}\neditor_word_wrap={}\nsidebar_open={}\nsidebar_width={}\nresult_row_limit={}\nmonitor_refresh_seconds={}\nconn_name={}\nconn_host={}\nconn_port={}\nconn_db={}\nconn_user={}\nconn_ssl={}\nconn_read_only={}\nremember_password={}\nconn_password={}\n",
         settings.theme.as_str(),
         settings.editor_font_family.as_str(),
@@ -363,7 +416,29 @@ fn settings_body(settings: &AppSettings, legacy_password: Option<&str>) -> Strin
         settings.saved_connection.config.read_only,
         settings.saved_connection.remember_password,
         escape_val(pw_str),
-    )
+    );
+    for (idx, profile) in settings
+        .saved_profiles
+        .iter()
+        .take(MAX_SAVED_PROFILES)
+        .enumerate()
+    {
+        let p_ssl = match profile.ssl_mode {
+            SslMode::Prefer => "prefer",
+            SslMode::Require => "require",
+            SslMode::Disable => "disable",
+        };
+        out.push_str(&format!(
+            "profile_{idx}_name={}\nprofile_{idx}_host={}\nprofile_{idx}_port={}\nprofile_{idx}_db={}\nprofile_{idx}_user={}\nprofile_{idx}_ssl={p_ssl}\nprofile_{idx}_read_only={}\n",
+            escape_val(&profile.name),
+            escape_val(&profile.host),
+            profile.port,
+            escape_val(&profile.dbname),
+            escape_val(&profile.user),
+            profile.read_only,
+        ));
+    }
+    out
 }
 
 fn legacy_password_on_disk() -> Result<Option<String>, String> {
@@ -445,6 +520,24 @@ pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
     write_settings(settings, legacy_password.as_deref())
 }
 
+pub fn all_profiles(settings: &AppSettings) -> Vec<PgConnectionConfig> {
+    let mut profiles = Vec::new();
+    profiles.push(settings.saved_connection.config.clone());
+    for p in &settings.saved_profiles {
+        let dup = profiles.iter().any(|existing| {
+            existing.name == p.name
+                && existing.host == p.host
+                && existing.port == p.port
+                && existing.dbname == p.dbname
+                && existing.user == p.user
+        });
+        if !dup {
+            profiles.push(p.clone());
+        }
+    }
+    profiles
+}
+
 pub fn persist_connection(cfg: &PgConnectionConfig, remember_password: bool) -> Result<(), String> {
     legacy_password_on_disk()?;
     let mut current = load_settings();
@@ -453,6 +546,16 @@ pub fn persist_connection(cfg: &PgConnectionConfig, remember_password: bool) -> 
         remember_password,
         legacy_password: None,
     };
+    if let Some(existing) = current
+        .saved_profiles
+        .iter_mut()
+        .find(|p| p.name.eq_ignore_ascii_case(&cfg.name))
+    {
+        *existing = cfg.clone();
+    } else {
+        current.saved_profiles.insert(0, cfg.clone());
+        current.saved_profiles.truncate(MAX_SAVED_PROFILES);
+    }
     write_settings(&current, None)
 }
 

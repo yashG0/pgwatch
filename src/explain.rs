@@ -63,10 +63,9 @@ pub(crate) fn build_plan_node_widget(
         (Some(actual), None) => {
             details.push(format!("Rows: {} actual", format_plan_count(Some(actual))))
         }
-        (None, Some(estimated)) => details.push(format!(
-            "Rows: {} est.",
-            format_plan_count(Some(estimated))
-        )),
+        (None, Some(estimated)) => {
+            details.push(format!("Rows: {} est.", format_plan_count(Some(estimated))))
+        }
         (None, None) => {}
     }
     if let Some(time) = node.actual_total_time_ms {
@@ -251,7 +250,6 @@ pub(crate) fn build_plan_table(plan: &ExplainPlan) -> gtk::Box {
     container.append(&build_plan_node_widget(&plan.root, 0, total_ms));
     container
 }
-
 
 #[cfg(test)]
 mod tests {

@@ -54,7 +54,7 @@
                       <object class="GtkToggleButton" id="tab_sql_button">
                         <property name="label" translatable="yes">SQL</property>
                         <property name="active">True</property>
-                        <property name="tooltip-text" translatable="yes">SQL Editor</property>
+                        <property name="tooltip-text" translatable="yes">SQL Editor (Ctrl+1)</property>
                         <style>
                           <class name="flat"/>
                           <class name="pg-tab-btn"/>
@@ -65,7 +65,7 @@
                       <object class="GtkToggleButton" id="tab_inspector_button">
                         <property name="label" translatable="yes">Tables</property>
                         <property name="group">tab_sql_button</property>
-                        <property name="tooltip-text" translatable="yes">Schema &amp; Table Inspector</property>
+                        <property name="tooltip-text" translatable="yes">Schema &amp; Table Inspector (Ctrl+2)</property>
                         <style>
                           <class name="flat"/>
                           <class name="pg-tab-btn"/>
@@ -76,7 +76,7 @@
                       <object class="GtkToggleButton" id="tab_sessions_button">
                         <property name="label" translatable="yes">Sessions</property>
                         <property name="group">tab_sql_button</property>
-                        <property name="tooltip-text" translatable="yes">Active Sessions &amp; Locks</property>
+                        <property name="tooltip-text" translatable="yes">Active Sessions &amp; Locks (Ctrl+3)</property>
                         <style>
                           <class name="flat"/>
                           <class name="pg-tab-btn"/>
@@ -87,7 +87,7 @@
                       <object class="GtkToggleButton" id="tab_performance_button">
                         <property name="label" translatable="yes">Performance</property>
                         <property name="group">tab_sql_button</property>
-                        <property name="tooltip-text" translatable="yes">Database Performance Overview</property>
+                        <property name="tooltip-text" translatable="yes">Database Performance Overview (Ctrl+4)</property>
                         <style>
                           <class name="flat"/>
                           <class name="pg-tab-btn"/>
@@ -98,7 +98,7 @@
                       <object class="GtkToggleButton" id="tab_history_button">
                         <property name="label" translatable="yes">History</property>
                         <property name="group">tab_sql_button</property>
-                        <property name="tooltip-text" translatable="yes">Query History</property>
+                        <property name="tooltip-text" translatable="yes">Query History (Ctrl+5)</property>
                         <style>
                           <class name="flat"/>
                           <class name="pg-tab-btn"/>
@@ -121,8 +121,10 @@
                 </child>
 
                 <child type="end">
-                  <object class="GtkButton" id="connection_status_button">
-                    <property name="tooltip-text" translatable="yes">Connect to PostgreSQL</property>
+                  <object class="GtkMenuButton" id="connection_status_button">
+                    <property name="visible">False</property>
+                    <property name="always-show-arrow">True</property>
+                    <property name="tooltip-text" translatable="yes">Connection &amp; Profiles</property>
                     <style>
                       <class name="flat"/>
                       <class name="pg-conn-btn"/>
@@ -142,7 +144,8 @@
                         </child>
                         <child>
                           <object class="GtkLabel" id="connection_status_label">
-                            <property name="label" translatable="yes">Connect</property>
+                            <property name="visible">False</property>
+                            <property name="label" translatable="yes">Connected</property>
                           </object>
                         </child>
                       </object>
@@ -249,7 +252,7 @@
                               <object class="GtkToggleButton" id="rail_sql_button">
                                 <property name="icon-name">utilities-terminal-symbolic</property>
                                 <property name="active">True</property>
-                                <property name="tooltip-text" translatable="yes">SQL Editor</property>
+                                <property name="tooltip-text" translatable="yes">SQL Editor (Ctrl+1)</property>
                                 <style>
                                   <class name="flat"/>
                                   <class name="pg-rail-btn"/>
@@ -260,7 +263,7 @@
                               <object class="GtkToggleButton" id="rail_inspector_button">
                                 <property name="icon-name">view-grid-symbolic</property>
                                 <property name="group">rail_sql_button</property>
-                                <property name="tooltip-text" translatable="yes">Tables &amp; Schema Inspector</property>
+                                <property name="tooltip-text" translatable="yes">Tables &amp; Schema Inspector (Ctrl+2)</property>
                                 <style>
                                   <class name="flat"/>
                                   <class name="pg-rail-btn"/>
@@ -271,7 +274,7 @@
                               <object class="GtkToggleButton" id="rail_sessions_button">
                                 <property name="icon-name">network-transmit-receive-symbolic</property>
                                 <property name="group">rail_sql_button</property>
-                                <property name="tooltip-text" translatable="yes">Sessions &amp; Locks</property>
+                                <property name="tooltip-text" translatable="yes">Sessions &amp; Locks (Ctrl+3)</property>
                                 <style>
                                   <class name="flat"/>
                                   <class name="pg-rail-btn"/>
@@ -282,7 +285,7 @@
                               <object class="GtkToggleButton" id="rail_performance_button">
                                 <property name="icon-name">utilities-system-monitor-symbolic</property>
                                 <property name="group">rail_sql_button</property>
-                                <property name="tooltip-text" translatable="yes">Performance Overview</property>
+                                <property name="tooltip-text" translatable="yes">Performance Overview (Ctrl+4)</property>
                                 <style>
                                   <class name="flat"/>
                                   <class name="pg-rail-btn"/>
@@ -293,7 +296,7 @@
                               <object class="GtkToggleButton" id="rail_history_button">
                                 <property name="icon-name">document-open-recent-symbolic</property>
                                 <property name="group">rail_sql_button</property>
-                                <property name="tooltip-text" translatable="yes">Query History</property>
+                                <property name="tooltip-text" translatable="yes">Query History (Ctrl+5)</property>
                                 <style>
                                   <class name="flat"/>
                                   <class name="pg-rail-btn"/>
@@ -423,10 +426,37 @@
                                       <object class="GtkBox">
                                         <property name="orientation">vertical</property>
                                         <property name="spacing">6</property>
-                                        <property name="margin-top">6</property>
+                                        <property name="margin-top">2</property>
                                         <property name="margin-bottom">8</property>
                                         <property name="margin-start">10</property>
                                         <property name="margin-end">10</property>
+
+                                        <!-- Multi-query scratchpad tabs -->
+                                        <child>
+                                          <object class="AdwTabBar" id="sql_tab_bar">
+                                            <property name="view">sql_tab_view</property>
+                                            <property name="autohide">False</property>
+                                            <property name="expand-tabs">False</property>
+                                            <style>
+                                              <class name="pg-scratchpad-tabbar"/>
+                                            </style>
+                                            <property name="end-action-widget">
+                                              <object class="GtkButton" id="new_sql_tab_button">
+                                                <property name="icon-name">tab-new-symbolic</property>
+                                                <property name="tooltip-text" translatable="yes">New Query Tab (Ctrl+T)</property>
+                                                <style>
+                                                  <class name="flat"/>
+                                                </style>
+                                              </object>
+                                            </property>
+                                          </object>
+                                        </child>
+                                        <child>
+                                          <object class="AdwTabView" id="sql_tab_view">
+                                            <property name="visible">False</property>
+                                            <property name="vexpand">False</property>
+                                          </object>
+                                        </child>
 
                                         <!-- Compact IDE Action Bar -->
                                         <child>
@@ -762,7 +792,7 @@
                                           <object class="GtkScrolledWindow" id="sessions_table_scroller">
                                             <property name="vexpand">True</property>
                                             <property name="hexpand">True</property>
-                                            <property name="hscrollbar-policy">never</property>
+                                            <property name="hscrollbar-policy">automatic</property>
                                             <property name="vscrollbar-policy">automatic</property>
                                           </object>
                                         </child>

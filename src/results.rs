@@ -20,12 +20,50 @@ pub(crate) const MAX_GRID_RENDER_ROWS: usize = 200;
 
 pub(crate) fn format_cell_display(cell: &Option<String>) -> (String, &'static str, bool) {
     match cell {
-        None => ("NULL".to_string(), "pg-null-badge", true),
+        None => ("NULL".to_string(), "pg-null-pill", true),
         Some(s) if s.is_empty() => ("\"\" (empty)".to_string(), "pg-null-badge", true),
         Some(s) if s == "true" || s == "false" || s == "t" || s == "f" => {
             (s.clone(), "pg-bool-badge", false)
         }
         Some(s) => (s.clone(), "", false),
+    }
+}
+
+fn quick_toast(window: &PgwatchWindow, msg: &str) {
+    window
+        .imp()
+        .toast_overlay
+        .add_toast(adw::Toast::builder().title(msg).timeout(2).build());
+}
+
+fn looks_like_timestamp(val: &str) -> bool {
+    let bytes = val.as_bytes();
+    bytes.len() >= 19
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && (bytes[10] == b' ' || bytes[10] == b'T')
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+}
+
+fn classify_cell_kind(cell: &Option<String>) -> (&'static str, &'static str, Option<String>) {
+    match cell {
+        None => ("NULL", "pg-pill-neutral", None),
+        Some(raw) if raw.is_empty() => ("Empty", "pg-pill-neutral", None),
+        Some(raw) => {
+            if let Some(pretty) = pretty_json_if_valid(raw) {
+                ("JSON", "pg-pill-accent", Some(pretty))
+            } else if raw == "true" || raw == "false" || raw == "t" || raw == "f" {
+                ("Boolean", "pg-pill-accent", None)
+            } else if looks_like_timestamp(raw) {
+                ("Timestamp", "pg-pill-success", None)
+            } else if raw.trim().parse::<f64>().is_ok() {
+                ("Number", "pg-pill-neutral", None)
+            } else {
+                ("Text", "pg-pill-neutral", None)
+            }
+        }
     }
 }
 
@@ -172,7 +210,11 @@ pub(crate) enum ExportFormat {
     Json,
 }
 
-pub(crate) fn export_grid_to_file(window: &PgwatchWindow, grid_data: &TextResultSet, format: ExportFormat) {
+pub(crate) fn export_grid_to_file(
+    window: &PgwatchWindow,
+    grid_data: &TextResultSet,
+    format: ExportFormat,
+) {
     let (content, ext) = match format {
         ExportFormat::Csv => (grid_to_csv(grid_data), "csv"),
         ExportFormat::Tsv => (grid_to_tsv(grid_data), "tsv"),
@@ -195,15 +237,13 @@ pub(crate) fn export_grid_to_file(window: &PgwatchWindow, grid_data: &TextResult
                 if let Some(path) = file.path() {
                     match std::fs::write(&path, content.as_bytes()) {
                         Ok(()) => {
-                            win.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
-                                "Exported {row_count} rows to {}",
-                                path.display()
-                            )));
+                            quick_toast(
+                                &win,
+                                &format!("Exported {row_count} rows to {}", path.display()),
+                            );
                         }
                         Err(err) => {
-                            win.imp()
-                                .toast_overlay
-                                .add_toast(adw::Toast::new(&format!("Export failed: {err}")));
+                            quick_toast(&win, &format!("Export failed: {err}"));
                         }
                     }
                 }
@@ -211,9 +251,7 @@ pub(crate) fn export_grid_to_file(window: &PgwatchWindow, grid_data: &TextResult
 
             Err(err) if err.matches(gtk::DialogError::Dismissed) => {}
             Err(err) => {
-                win.imp()
-                    .toast_overlay
-                    .add_toast(adw::Toast::new(&format!("Save dialog error: {err}")));
+                quick_toast(&win, &format!("Save dialog error: {err}"));
             }
         }
     });
@@ -293,9 +331,7 @@ pub(crate) fn open_row_inspector_dialog(
             let scheme_mgr = sourceview5::StyleSchemeManager::default();
             let scheme = scheme_mgr
                 .scheme(if is_dark { "Adwaita-dark" } else { "Adwaita" })
-                .or_else(|| {
-                    scheme_mgr.scheme(if is_dark { "classic-dark" } else { "classic" })
-                });
+                .or_else(|| scheme_mgr.scheme(if is_dark { "classic-dark" } else { "classic" }));
 
             for (col_idx, col_name) in grid_data.columns.iter().enumerate() {
                 let cell = row.get(col_idx).cloned().unwrap_or(None);
@@ -346,7 +382,8 @@ pub(crate) fn open_row_inspector_dialog(
                         top_row.append(&copy_btn);
                         card_inner.append(&top_row);
 
-                        if is_json || display_val.contains('\n') || display_val.chars().count() > 80 {
+                        if is_json || display_val.contains('\n') || display_val.chars().count() > 80
+                        {
                             let buf = sourceview5::Buffer::new(None);
                             buf.set_highlight_syntax(is_json);
                             if is_json {
@@ -426,9 +463,7 @@ pub(crate) fn open_row_inspector_dialog(
                 }
                 btn.set_label("Copied");
                 if let Some(win) = win_weak.upgrade() {
-                    win.imp()
-                        .toast_overlay
-                        .add_toast(adw::Toast::new("Copied row as JSON"));
+                    quick_toast(&win, "Copied row as JSON");
                 }
             }
         });
@@ -565,9 +600,7 @@ pub(crate) fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResul
             display.clipboard().set_text(&tsv);
         }
         if let Some(win) = win_weak_copy.upgrade() {
-            win.imp()
-                .toast_overlay
-                .add_toast(adw::Toast::new("Copied result set as TSV"));
+            quick_toast(&win, "Copied result set as TSV");
         }
     });
 
@@ -614,14 +647,10 @@ pub(crate) fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResul
                 display.clipboard().set_text(&tsv);
             }
             if let Some(win) = win_weak_selected.upgrade() {
-                win.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
-                    "Copied {count} selected rows as TSV"
-                )));
+                quick_toast(&win, &format!("Copied {count} selected rows as TSV"));
             }
         } else if let Some(win) = win_weak_selected.upgrade() {
-            win.imp()
-                .toast_overlay
-                .add_toast(adw::Toast::new("Select one or more result rows first"));
+            quick_toast(&win, "Select one or more result rows first");
         }
     });
     copy_menu_box.append(&copy_all_btn);
@@ -742,6 +771,185 @@ pub(crate) fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResul
     row_number_column.set_resizable(true);
     column_view.append_column(&row_number_column);
 
+    let split_view = adw::OverlaySplitView::builder()
+        .sidebar_position(gtk::PackType::End)
+        .collapsed(true)
+        .show_sidebar(false)
+        .min_sidebar_width(280.0)
+        .max_sidebar_width(460.0)
+        .sidebar_width_fraction(0.36)
+        .enable_hide_gesture(true)
+        .enable_show_gesture(true)
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+
+    let inspector_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    inspector_box.add_css_class("pg-cell-inspector");
+    inspector_box.set_hexpand(true);
+    inspector_box.set_vexpand(true);
+
+    let inspector_header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    inspector_header.add_css_class("pg-result-toolbar");
+
+    let inspector_col_label = gtk::Label::new(Some("Cell Inspector"));
+    inspector_col_label.set_xalign(0.0);
+    inspector_col_label.set_hexpand(true);
+    inspector_col_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    inspector_col_label.add_css_class("heading");
+
+    let inspector_kind_pill = gtk::Label::new(None);
+    inspector_kind_pill.add_css_class("pg-pill");
+    inspector_kind_pill.add_css_class("pg-pill-neutral");
+    inspector_kind_pill.set_visible(false);
+
+    let inspector_copy_btn = gtk::Button::with_label("Copy Value");
+    inspector_copy_btn.add_css_class("flat");
+    inspector_copy_btn.set_sensitive(false);
+
+    let inspector_close_btn = gtk::Button::builder()
+        .icon_name("window-close-symbolic")
+        .tooltip_text("Close Cell Inspector (Esc)")
+        .build();
+    inspector_close_btn.add_css_class("flat");
+
+    inspector_header.append(&inspector_col_label);
+    inspector_header.append(&inspector_kind_pill);
+    inspector_header.append(&inspector_copy_btn);
+    inspector_header.append(&inspector_close_btn);
+    inspector_box.append(&inspector_header);
+
+    let inspector_meta_label = gtk::Label::new(None);
+    inspector_meta_label.set_xalign(0.0);
+    inspector_meta_label.set_margin_start(12);
+    inspector_meta_label.set_margin_end(12);
+    inspector_meta_label.set_margin_top(6);
+    inspector_meta_label.add_css_class("caption");
+    inspector_meta_label.add_css_class("dim-label");
+    inspector_box.append(&inspector_meta_label);
+
+    let inspector_body = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .hexpand(true)
+        .margin_top(6)
+        .margin_bottom(10)
+        .margin_start(12)
+        .margin_end(12)
+        .build();
+    inspector_box.append(&inspector_body);
+
+    let inspector_copy_value: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    {
+        let sv_close = split_view.clone();
+        inspector_close_btn.connect_clicked(move |_| {
+            sv_close.set_show_sidebar(false);
+        });
+    }
+    {
+        let copy_slot = Rc::clone(&inspector_copy_value);
+        let win_weak_cell_copy = window.downgrade();
+        inspector_copy_btn.connect_clicked(move |btn| {
+            let Some(val) = copy_slot.borrow().clone() else {
+                return;
+            };
+            if let Some(display) = gdk::Display::default() {
+                display.clipboard().set_text(&val);
+            }
+            btn.set_label("Copied");
+            if let Some(win) = win_weak_cell_copy.upgrade() {
+                quick_toast(&win, "Copied cell value");
+            }
+        });
+    }
+
+    let open_cell_inspector: Rc<dyn Fn(usize, usize)> = {
+        let data = Rc::clone(&grid_data);
+        let sv = split_view.clone();
+        let col_lbl = inspector_col_label.clone();
+        let kind_pill = inspector_kind_pill.clone();
+        let meta_lbl = inspector_meta_label.clone();
+        let body = inspector_body.clone();
+        let copy_btn = inspector_copy_btn.clone();
+        let copy_slot = Rc::clone(&inspector_copy_value);
+        Rc::new(move |row_idx: usize, col_idx: usize| {
+            let Some(col_name) = data.columns.get(col_idx) else {
+                return;
+            };
+            let cell = data
+                .rows
+                .get(row_idx)
+                .and_then(|r| r.get(col_idx))
+                .cloned()
+                .unwrap_or(None);
+            let (kind, kind_class, pretty_json) = classify_cell_kind(&cell);
+            col_lbl.set_text(col_name);
+            kind_pill.set_text(kind);
+            kind_pill.set_visible(true);
+            for cls in ["pg-pill-neutral", "pg-pill-accent", "pg-pill-success"] {
+                kind_pill.remove_css_class(cls);
+            }
+            kind_pill.add_css_class(kind_class);
+            copy_btn.set_label("Copy Value");
+
+            match cell {
+                None => {
+                    *copy_slot.borrow_mut() = Some("NULL".to_string());
+                    copy_btn.set_sensitive(true);
+                    meta_lbl.set_text(&format!("Row {} · SQL NULL value", row_idx + 1));
+                    let lbl = gtk::Label::new(Some("NULL"));
+                    lbl.set_halign(gtk::Align::Start);
+                    lbl.set_valign(gtk::Align::Start);
+                    lbl.set_margin_top(6);
+                    lbl.add_css_class("pg-null-pill");
+                    body.set_child(Some(&lbl));
+                }
+                Some(raw) => {
+                    let is_json = pretty_json.is_some();
+                    let display_val = pretty_json.unwrap_or_else(|| raw.clone());
+                    let char_len = raw.chars().count();
+                    meta_lbl.set_text(&format!("Row {} · {char_len} characters", row_idx + 1));
+                    *copy_slot.borrow_mut() = Some(display_val.clone());
+                    copy_btn.set_sensitive(true);
+
+                    let is_dark = adw::StyleManager::default().is_dark();
+                    let buf = sourceview5::Buffer::new(None);
+                    buf.set_highlight_syntax(is_json);
+                    if is_json {
+                        if let Some(lang) = sourceview5::LanguageManager::default().language("json")
+                        {
+                            buf.set_language(Some(&lang));
+                        }
+                    }
+                    let scheme_mgr = sourceview5::StyleSchemeManager::default();
+                    if let Some(scheme) = scheme_mgr
+                        .scheme(if is_dark { "Adwaita-dark" } else { "Adwaita" })
+                        .or_else(|| {
+                            scheme_mgr.scheme(if is_dark { "classic-dark" } else { "classic" })
+                        })
+                    {
+                        buf.set_style_scheme(Some(&scheme));
+                    }
+                    let text_buf: &gtk::TextBuffer = buf.upcast_ref();
+                    text_buf.set_text(&display_val);
+
+                    let sv_view = sourceview5::View::with_buffer(&buf);
+                    sv_view.set_editable(false);
+                    sv_view.set_monospace(true);
+                    sv_view.set_wrap_mode(gtk::WrapMode::WordChar);
+                    sv_view.set_top_margin(8);
+                    sv_view.set_bottom_margin(8);
+                    sv_view.set_left_margin(8);
+                    sv_view.set_right_margin(8);
+                    sv_view.add_css_class("pg-result-value");
+                    body.set_child(Some(&sv_view));
+                }
+            }
+            sv.set_show_sidebar(true);
+        })
+    };
+
+    let active_cell: Rc<Cell<(usize, usize)>> = Rc::new(Cell::new((0, 0)));
+
     let numeric_columns = (0..grid_data.columns.len())
         .map(|column_index| is_numeric_column(&grid_data, column_index))
         .collect::<Vec<_>>();
@@ -750,6 +958,8 @@ pub(crate) fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResul
     for (column_index, column_name) in grid_data.columns.iter().enumerate() {
         let numeric = numeric_columns[column_index];
         let factory = gtk::SignalListItemFactory::new();
+        let active_cell_setup = Rc::clone(&active_cell);
+        let open_inspector_setup = Rc::clone(&open_cell_inspector);
         factory.connect_setup(move |_, object| {
             let Some(list_item) = object.downcast_ref::<gtk::ListItem>() else {
                 return;
@@ -761,6 +971,27 @@ pub(crate) fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResul
             label.set_max_width_chars(64);
             label.set_ellipsize(gtk::pango::EllipsizeMode::End);
             label.add_css_class("pg-result-cell");
+
+            let click = gtk::GestureClick::new();
+            click.set_button(gdk::BUTTON_PRIMARY);
+            let active_cell_click = Rc::clone(&active_cell_setup);
+            let open_inspector_click = Rc::clone(&open_inspector_setup);
+            let list_item_weak = list_item.downgrade();
+            click.connect_pressed(move |_, n_press, _, _| {
+                let Some(item) = list_item_weak
+                    .upgrade()
+                    .and_then(|li| li.item())
+                    .and_downcast::<glib::BoxedAnyObject>()
+                else {
+                    return;
+                };
+                let row_index = *item.borrow::<usize>();
+                active_cell_click.set((row_index, column_index));
+                if n_press == 2 {
+                    open_inspector_click(row_index, column_index);
+                }
+            });
+            label.add_controller(click);
             list_item.set_child(Some(&label));
         });
 
@@ -794,10 +1025,23 @@ pub(crate) fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResul
             };
 
             label.set_text(&single_line);
+            label.remove_css_class("pg-null-pill");
             label.remove_css_class("pg-null-badge");
             label.remove_css_class("pg-bool-badge");
-            if !badge_class.is_empty() {
-                label.add_css_class(badge_class);
+            if badge_class == "pg-null-pill" {
+                label.set_halign(gtk::Align::Start);
+                label.set_hexpand(false);
+                label.set_valign(gtk::Align::Center);
+                label.remove_css_class("pg-result-cell");
+                label.add_css_class("pg-null-pill");
+            } else {
+                label.set_halign(gtk::Align::Fill);
+                label.set_hexpand(true);
+                label.set_valign(gtk::Align::Fill);
+                label.add_css_class("pg-result-cell");
+                if !badge_class.is_empty() {
+                    label.add_css_class(badge_class);
+                }
             }
             label.set_tooltip_text(if text.chars().count() > 18 || text.contains('\n') {
                 Some(&text)
@@ -856,9 +1100,9 @@ pub(crate) fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResul
     }
 
     {
-        let inspect_data = Rc::clone(&grid_data);
         let inspect_model = selection_model.clone();
-        let win_weak_inspect = window.downgrade();
+        let active_cell_act = Rc::clone(&active_cell);
+        let open_inspector_act = Rc::clone(&open_cell_inspector);
         column_view.connect_activate(move |_, pos| {
             let Some(item) = inspect_model
                 .item(pos)
@@ -867,9 +1111,9 @@ pub(crate) fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResul
                 return;
             };
             let row_index = *item.borrow::<usize>();
-            if let Some(win) = win_weak_inspect.upgrade() {
-                open_row_inspector_dialog(&win, Rc::clone(&inspect_data), row_index);
-            }
+            let (last_row, last_col) = active_cell_act.get();
+            let col_idx = if last_row == row_index { last_col } else { 0 };
+            open_inspector_act(row_index, col_idx);
         });
     }
 
@@ -877,16 +1121,40 @@ pub(crate) fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResul
     let copy_model = selection_model.clone();
     let copy_data = Rc::clone(&grid_data);
     let win_weak_key = window.downgrade();
+    let active_cell_key = Rc::clone(&active_cell);
+    let open_inspector_key = Rc::clone(&open_cell_inspector);
+    let sv_key = split_view.clone();
     key_controller.connect_key_pressed(move |_, key, _, state| {
+        if key == gdk::Key::Escape && sv_key.shows_sidebar() {
+            sv_key.set_show_sidebar(false);
+            return glib::Propagation::Stop;
+        }
+        if key == gdk::Key::space
+            && !state.intersects(
+                gdk::ModifierType::CONTROL_MASK
+                    | gdk::ModifierType::ALT_MASK
+                    | gdk::ModifierType::SUPER_MASK,
+            )
+        {
+            let sel = copy_model.selection();
+            if !sel.is_empty() {
+                let pos = sel.nth(0);
+                if let Some(item) = copy_model.item(pos).and_downcast::<glib::BoxedAnyObject>() {
+                    let row_index = *item.borrow::<usize>();
+                    let (last_row, last_col) = active_cell_key.get();
+                    let col_idx = if last_row == row_index { last_col } else { 0 };
+                    open_inspector_key(row_index, col_idx);
+                    return glib::Propagation::Stop;
+                }
+            }
+        }
         if key == gdk::Key::c && state.contains(gdk::ModifierType::CONTROL_MASK) {
             if let Some((tsv, count)) = selected_rows_to_tsv(&copy_data, &copy_model) {
                 if let Some(display) = gdk::Display::default() {
                     display.clipboard().set_text(&tsv);
                 }
                 if let Some(win) = win_weak_key.upgrade() {
-                    win.imp().toast_overlay.add_toast(adw::Toast::new(&format!(
-                        "Copied {count} selected rows as TSV"
-                    )));
+                    quick_toast(&win, &format!("Copied {count} selected rows as TSV"));
                 }
                 return glib::Propagation::Stop;
             }
@@ -900,7 +1168,10 @@ pub(crate) fn build_result_panel(window: &PgwatchWindow, grid_data: Rc<TextResul
     result_scroller.set_hexpand(true);
     result_scroller.set_vexpand(true);
     result_scroller.set_child(Some(&column_view));
-    container.append(&result_scroller);
+
+    split_view.set_content(Some(&result_scroller));
+    split_view.set_sidebar(Some(&inspector_box));
+    container.append(&split_view);
     container
 }
 
@@ -917,7 +1188,11 @@ pub(crate) fn initial_column_width(grid_data: &TextResultSet, column: usize, tit
     (title.chars().count().max(widest_value) as i32 * 8 + 32).clamp(120, 360)
 }
 
-pub(crate) fn sort_preview_rows(source: &TextResultSet, column: usize, descending: bool) -> TextResultSet {
+pub(crate) fn sort_preview_rows(
+    source: &TextResultSet,
+    column: usize,
+    descending: bool,
+) -> TextResultSet {
     let mut sorted = source.clone();
     let numeric_column = is_numeric_column(source, column);
     sorted.rows.sort_by(|left, right| {
@@ -994,9 +1269,15 @@ pub(crate) fn build_result_table(
             if text.len() > 48 || text.contains('\n') {
                 lbl.set_tooltip_text(Some(&text));
             }
-            lbl.add_css_class("pg-grid-cell");
-            if !badge_class.is_empty() {
-                lbl.add_css_class(badge_class);
+            if badge_class == "pg-null-pill" {
+                lbl.set_halign(gtk::Align::Start);
+                lbl.set_valign(gtk::Align::Center);
+                lbl.add_css_class("pg-null-pill");
+            } else {
+                lbl.add_css_class("pg-grid-cell");
+                if !badge_class.is_empty() {
+                    lbl.add_css_class(badge_class);
+                }
             }
             table.attach(&lbl, col_idx as i32, (row_idx + 1) as i32, 1, 1);
         }
@@ -1004,7 +1285,6 @@ pub(crate) fn build_result_table(
 
     table
 }
-
 
 #[cfg(test)]
 mod tests {
