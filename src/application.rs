@@ -463,12 +463,12 @@ impl PgwatchApplication {
         );
 
         let release_notes = concat!(
-            "<p>PgWatch 1.3.4 delivers a polished About dialog, repository hygiene updates, and CI automation.</p>",
+            "<p>PgWatch 1.3.5 refines the GTK4 and Libadwaita workspace with multi-query tabs, a Cell Inspector drawer, and actionable monitoring views.</p>",
             "<ul>",
-            "<li>Expanded the About dialog with release notes, links, diagnostics, license details, and technology acknowledgements following GNOME conventions.</li>",
-            "<li>Added GitHub Actions CI for formatting, Clippy, unit tests, and Meson release builds.</li>",
-            "<li>Added contributor guidelines, security policy, issue templates, and editor formatting configuration.</li>",
-            "<li>Organized packaging metadata and planning docs out of the repository root.</li>",
+            "<li>Added multi-query scratchpad tabs (Ctrl+T / Ctrl+W) with per-tab SQL, cursor position, status, and results.</li>",
+            "<li>Added dynamic split sizing (75/25 empty state, 40/60 with results), muted italic NULL pills, and a slide-over Cell Inspector drawer (double-click or Space).</li>",
+            "<li>Added a header connection switcher popover with quick profile switching, saved profile selector in the connection dialog, and Ctrl+1–Ctrl+5 navigation shortcuts.</li>",
+            "<li>Added Cancel Query and Terminate Session actions in Sessions and an interactive Zero-Scan Indexes dialog in Performance.</li>",
             "</ul>",
         );
 

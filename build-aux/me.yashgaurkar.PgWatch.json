@@ -42,7 +42,7 @@
                 {
                     "type": "git",
                     "url": "https://github.com/yashG0/pgwatch.git",
-                    "tag": "v1.3.4"
+                    "tag": "v1.3.5"
                 },
                 "cargo-sources.json"
             ]
